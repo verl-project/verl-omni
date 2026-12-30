@@ -54,6 +54,7 @@ from verl_omni.utils.config import (
     validate_config as validate_omni_config,
 )
 from verl_omni.utils.determinism import (
+    merge_determinism_runtime_env,
     prepare_determinism,
     validate_determinism_runtime_env,
 )
@@ -361,6 +362,7 @@ def launch_ray_task_runner(
             # struct DictConfig where inserting a new env_vars key raises ConfigKeyError.
             default_runtime_env.setdefault("env_vars", {})["TRANSFER_QUEUE_ENABLE"] = "1"
 
+        runtime_env_kwargs = merge_determinism_runtime_env(config, runtime_env_kwargs)
         platform_runtime_env = get_platform().get_ray_init_kwargs().get("runtime_env", {})
         runtime_env = OmegaConf.merge(default_runtime_env, platform_runtime_env, runtime_env_kwargs)
         validate_determinism_runtime_env(config, runtime_env)

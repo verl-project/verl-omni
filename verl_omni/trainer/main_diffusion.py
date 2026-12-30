@@ -42,6 +42,7 @@ from verl_omni.utils.config import (
     validate_config,
 )
 from verl_omni.utils.determinism import (
+    merge_determinism_runtime_env,
     prepare_determinism,
     validate_determinism_runtime_env,
 )
@@ -176,6 +177,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
         default_runtime_env = get_ppo_ray_runtime_env()
         ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
+        runtime_env_kwargs = merge_determinism_runtime_env(config, runtime_env_kwargs)
 
         runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
         validate_determinism_runtime_env(config, runtime_env)

@@ -557,6 +557,74 @@ def test_build_ops_config_accepts_missing_mlp_fields(monkeypatch, diffusion_engi
     assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
 
 
+@pytest.mark.parametrize("requested", ["eager", "veomni_eager"])
+def test_build_ops_config_accepts_eager_attention_backends(
+    monkeypatch, diffusion_engine_module, diffusion_engine_cls, requested
+):
+    monkeypatch.setattr(diffusion_engine_module, "_veomni_supports_veomni_eager", lambda: True)
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation=requested)
+    assert engine._build_ops_config().attn_implementation == requested
+
+
+def test_build_ops_config_rejects_veomni_eager_before_veomni_015(
+    monkeypatch, diffusion_engine_module, diffusion_engine_cls
+):
+    monkeypatch.setattr(diffusion_engine_module, "_veomni_supports_veomni_eager", lambda: False)
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation="veomni_eager")
+    with pytest.raises(ValueError, match="not supported by the VeOmni diffusion engine"):
+        engine._build_ops_config()
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("0.1.14", False),
+        ("0.1.15rc1", False),
+        ("0.1.15.dev0", False),
+        ("0.1.15", True),
+        ("0.1.15.post1", True),
+        ("0.1.16.dev0", True),
+        ("not-a-version", False),
+        (None, False),
+        ("", False),
+        ("0.1.14+" + "9" * 5000, False),
+    ],
+)
+def test_veomni_eager_requires_veomni_015(monkeypatch, diffusion_engine_module, version, expected):
+    monkeypatch.setattr(diffusion_engine_module.importlib.metadata, "version", lambda _: version)
+    assert diffusion_engine_module._veomni_supports_veomni_eager() is expected
+
+
+@pytest.mark.parametrize(("supported", "expected_order"), [(True, ["verl", "veomni"]), (False, ["verl"])])
+def test_apply_veomni_determinism_uses_veomni_helper_only_on_015(
+    monkeypatch, diffusion_engine_module, supported, expected_order
+):
+    impl = diffusion_engine_module
+    calls = []
+    verl_determinism = MagicMock(side_effect=lambda seed: calls.append(("verl", seed)))
+    veomni_determinism = MagicMock(side_effect=lambda seed: calls.append(("veomni", seed)))
+    monkeypatch.setitem(sys.modules, "veomni.utils", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "veomni.utils.helper", SimpleNamespace(enable_full_determinism=veomni_determinism))
+    monkeypatch.setattr(impl, "enable_full_determinism", verl_determinism)
+    seen_versions = []
+
+    def _version_gate(min_version):
+        seen_versions.append(min_version)
+        return supported
+
+    monkeypatch.setattr(impl, "_veomni_version_at_least", _version_gate)
+
+    impl._apply_veomni_determinism(314)
+
+    assert [name for name, _ in calls] == expected_order
+    assert all(seed == 314 for _, seed in calls)
+    assert seen_versions == ["0.1.15"]
+
+
 def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):
     """Check the smoke script's configuration even in CPU jobs without VeOmni."""
     init = MagicMock()

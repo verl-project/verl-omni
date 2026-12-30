@@ -38,6 +38,7 @@ from verl_omni.utils.config import (
     validate_config,
 )
 from verl_omni.utils.determinism import (
+    merge_determinism_runtime_env,
     prepare_determinism,
     validate_determinism_runtime_env,
 )
@@ -120,10 +121,12 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         export_batch_invariant_env()
 
     ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
+    runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
+    runtime_env_kwargs = merge_determinism_runtime_env(config, runtime_env_kwargs)
     # Merge into a fresh config: user-provided env_vars may be in struct mode.
     runtime_env = OmegaConf.merge(
         get_ppo_ray_runtime_env(),
-        ray_init_kwargs.get("runtime_env", {}),
+        runtime_env_kwargs,
     )
     if config.transfer_queue.enable:
         runtime_env = OmegaConf.merge(runtime_env, {"env_vars": {"TRANSFER_QUEUE_ENABLE": "1"}})
