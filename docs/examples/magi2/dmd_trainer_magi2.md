@@ -1,0 +1,1 @@
+../../../examples/dmd_trainer/magi2/README.md

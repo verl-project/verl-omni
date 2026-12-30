@@ -21,6 +21,7 @@ from . import (
     flux_dance_grpo,
     ltx2_flow_grpo,
     ltx2_omni_nft,
+    magi2_dmd2,
     minicpm,
     minimax_h3_diffusion_nft,
     minimax_h3_flow_grpo,
@@ -53,6 +54,7 @@ from .diffusers_generic import *  # noqa: F401, F403
 from .flux_dance_grpo import *  # noqa: F401, F403
 from .ltx2_flow_grpo import *  # noqa: F401, F403
 from .ltx2_omni_nft import *  # noqa: F401, F403
+from .magi2_dmd2 import *  # noqa: F401, F403
 from .minicpm import *  # noqa: F401, F403
 from .minimax_h3_diffusion_nft import *  # noqa: F401, F403
 from .minimax_h3_flow_grpo import *  # noqa: F401, F403
@@ -107,4 +109,5 @@ __all__ += list(boogu_image_diffusion_nft.__all__)
 __all__ += list(cosmos3_flow_grpo.__all__)
 __all__ += list(flux_dance_grpo.__all__)
 __all__ += list(diffusers_generic.__all__)
+__all__ += list(magi2_dmd2.__all__)
 __all__ += list(sd3_tdm.__all__)
