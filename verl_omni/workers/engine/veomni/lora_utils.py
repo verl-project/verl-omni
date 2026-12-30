@@ -21,7 +21,7 @@ import torch
 from filelock import FileLock
 from verl.utils.misc.fs import copy_to_local
 
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 
 

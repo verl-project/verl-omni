@@ -122,6 +122,7 @@ Additional guides:
 - [How to Add a New Omni Model](docs/contributing/integrating_an_omni_model.md)
 - [How to Add Continuous Batching (Step-Execution) Support for a Diffusion Model](docs/contributing/integrating_a_stepwise_continuous_batching_model.md)
 - [Testing Guide](docs/contributing/testing_guide.md)
+- [Testing a New Model Integration](docs/contributing/testing_a_new_model.md)
 - [GPU Smoke Tests](docs/contributing/gpu_smoke_tests.md)
 - [NPU Smoke Tests](docs/contributing/npu_smoke_tests.md)
 - [CI/CD Layers](docs/contributing/ci_cd.md)

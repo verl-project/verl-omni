@@ -28,7 +28,7 @@ from verl_omni.pipelines.rollout_media import (
     select_artifact,
     validate_artifacts,
 )
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.vllm_omni_diffusion_strategy import DiffusionStrategy
 
 
 @pytest.mark.parametrize("layout", ["TCHW", "CTHW", "THWC"])

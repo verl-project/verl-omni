@@ -56,6 +56,7 @@ method = "GET"
 include_headers = False
 paginate = False
 jq_expr = None
+fields = {{}}
 endpoint = None
 
 idx = 0
@@ -63,6 +64,13 @@ while idx < len(args):
     arg = args[idx]
     if arg == "--method":
         method = args[idx + 1]
+        idx += 2
+    elif arg == "-f":
+        key, sep, value = args[idx + 1].partition("=")
+        if not sep:
+            sys.stderr.write(f"invalid -f field: {{args[idx + 1]}}\\n")
+            sys.exit(2)
+        fields[key] = value
         idx += 2
     elif arg == "-i":
         include_headers = True
@@ -88,7 +96,12 @@ prior_calls = [
     if line.strip()
 ] if log_path.exists() else []
 with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"method": method, "endpoint": normalized, "include_headers": include_headers}}) + "\\n")
+    fh.write(
+        json.dumps(
+            {{"method": method, "endpoint": normalized, "include_headers": include_headers, "fields": fields}}
+        )
+        + "\\n"
+    )
 
 def emit_json(payloads):
     if jq_expr is not None:
@@ -112,6 +125,9 @@ path = parts.path
 query = parse_qs(parts.query)
 
 if method == "GET" and path == f"repos/{{state['repo']}}/pulls/{{state['pr_number']}}":
+    if state.get("pr_error"):
+        sys.stderr.write(state["pr_error"] + "\\n")
+        sys.exit(1)
     pr_responses = state.get("pr_responses")
     if pr_responses:
         prior_pr_gets = sum(
@@ -153,6 +169,12 @@ if method == "POST" and path.startswith(f"repos/{{state['repo']}}/actions/runs/"
         sys.exit(1)
     sys.exit(0)
 
+if method == "POST" and path.startswith(f"repos/{{state['repo']}}/statuses/"):
+    if state.get("status_error"):
+        sys.stderr.write(state["status_error"] + "\\n")
+        sys.exit(1)
+    emit_json([{{"state": fields.get("state"), "context": fields.get("context")}}])
+
 if method == "GET" and path.startswith(f"repos/{{state['repo']}}/actions/runs/"):
     run_id = path.rsplit("/", 1)[-1]
     status = state.get("run_statuses", {{}}).get(run_id, "queued")
@@ -163,9 +185,9 @@ sys.exit(1)
 """
 
 
-def _workflow_steps() -> list[dict[str, Any]]:
+def _workflow_steps(job_name: str = "drop_label") -> list[dict[str, Any]]:
     doc = yaml.load(_WORKFLOW_PATH.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    return doc["jobs"]["drop_label"]["steps"]
+    return doc["jobs"][job_name]["steps"]
 
 
 @pytest.fixture
@@ -188,6 +210,8 @@ def _run_step(
     step_index: int,
     state: dict[str, Any],
     env_overrides: dict[str, str],
+    *,
+    job_name: str = "drop_label",
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -213,10 +237,11 @@ def _run_step(
             "HEAD_SHA": "sha-new",
             "HEAD_REPO": _HEAD_REPO,
             "HEAD_BRANCH": _HEAD_BRANCH,
+            "TARGET_URL": f"https://github.com/{_REPO}/blob/main/docs/contributing/ci_cd.md#test-ci-starts-only-after-a-maintainer-opts-in",
             **env_overrides,
         }
     )
-    script = _workflow_steps()[step_index]["run"]
+    script = _workflow_steps(job_name)[step_index]["run"]
     proc = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", script],
         env=env,
@@ -651,3 +676,126 @@ def test_step2_http_date_parsing_and_fail_closed_guards(tmp_path: Path, shell_to
     assert unknown_proc.returncode == 1
     assert "Unsupported pull_request_target action: edited" in unknown_proc.stdout
     assert _cancelled_ids(unknown_calls) == []
+
+
+def _posted_statuses(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {"endpoint": call["endpoint"], **call["fields"]}
+        for call in calls
+        if call["method"] == "POST" and "/statuses/" in call["endpoint"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("live_labels", "expected_state", "expected_description"),
+    [
+        ([], "pending", "Waiting for a maintainer to add ready-for-ci or a CI label"),
+        (["bug", "documentation"], "pending", "Waiting for a maintainer to add ready-for-ci or a CI label"),
+        (["L3-nightly-ci"], "pending", "Waiting for a maintainer to add ready-for-ci or a CI label"),
+        (["L4-npu-ci"], "pending", "Waiting for a maintainer to add ready-for-ci or a CI label"),
+        (["L3-nightly-ci", "L4-npu-ci"], "pending", "Waiting for a maintainer to add ready-for-ci or a CI label"),
+        (["ready-for-ci"], "success", "CI opt-in label applied (ready-for-ci)"),
+        (["READY-FOR-CI"], "success", "CI opt-in label applied (ready-for-ci)"),
+        (["ci-core"], "success", "CI opt-in label applied (ci-core)"),
+        (["ci-e2e-omni"], "success", "CI opt-in label applied (ci-e2e-omni)"),
+        (["ci-e2e-diffusion"], "success", "CI opt-in label applied (ci-e2e-diffusion)"),
+        (["ci-npu"], "success", "CI opt-in label applied (ci-npu)"),
+        (["ci-npu-core"], "success", "CI opt-in label applied (ci-npu-core)"),
+        (["ci-npu-e2e"], "success", "CI opt-in label applied (ci-npu-e2e)"),
+        (["ci-doc"], "success", "CI opt-in label applied (ci-doc)"),
+        (["CI-DOC"], "success", "CI opt-in label applied (ci-doc)"),
+        (["ci-doc", "ready-for-ci"], "success", "CI opt-in label applied (ready-for-ci)"),
+        (["L3-nightly-ci", "ci-core"], "success", "CI opt-in label applied (ci-core)"),
+    ],
+)
+def test_sync_ci_status_posts_expected_state_for_live_labels(
+    tmp_path: Path,
+    shell_tools_available: None,
+    live_labels: list[str],
+    expected_state: str,
+    expected_description: str,
+) -> None:
+    proc, calls = _run_step(
+        tmp_path / "sync",
+        0,
+        {
+            "pr": {
+                "state": "open",
+                "head": {"sha": "sha-new"},
+                "labels": [{"name": name} for name in live_labels],
+            }
+        },
+        {},
+        job_name="sync_ci_status",
+    )
+    assert proc.returncode == 0, proc.stderr
+    statuses = _posted_statuses(calls)
+    assert statuses == [
+        {
+            "endpoint": f"repos/{_REPO}/statuses/sha-new",
+            "state": expected_state,
+            "context": "ci/label-gate",
+            "description": expected_description,
+            "target_url": f"https://github.com/{_REPO}/blob/main/docs/contributing/ci_cd.md#test-ci-starts-only-after-a-maintainer-opts-in",
+        }
+    ]
+    assert len(statuses[0]["description"]) <= 140
+
+
+@pytest.mark.parametrize(
+    ("name", "live_state", "live_head"),
+    [("stale-head", "open", "sha-newer"), ("closed-pr", "closed", "sha-new")],
+)
+def test_sync_ci_status_skips_closed_or_stale_pr(
+    tmp_path: Path,
+    shell_tools_available: None,
+    name: str,
+    live_state: str,
+    live_head: str,
+) -> None:
+    proc, calls = _run_step(
+        tmp_path / name,
+        0,
+        {"pr": {"state": live_state, "head": {"sha": live_head}, "labels": []}},
+        {},
+        job_name="sync_ci_status",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _posted_statuses(calls) == []
+
+
+def test_sync_ci_status_fails_fast_on_missing_sha_or_api_errors(tmp_path: Path, shell_tools_available: None) -> None:
+    missing_sha_proc, missing_sha_calls = _run_step(
+        tmp_path / "missing-sha",
+        0,
+        {"pr": {"state": "open", "head": {"sha": "sha-new"}, "labels": []}},
+        {"HEAD_SHA": ""},
+        job_name="sync_ci_status",
+    )
+    assert missing_sha_proc.returncode == 1
+    assert "::error::Missing pull request head SHA" in missing_sha_proc.stdout
+    assert missing_sha_calls == []
+
+    pr_err_proc, pr_err_calls = _run_step(
+        tmp_path / "pr-err",
+        0,
+        {"pr_error": "gh: Internal Server Error (HTTP 500)"},
+        {},
+        job_name="sync_ci_status",
+    )
+    assert pr_err_proc.returncode == 1
+    assert "::error::Failed to fetch pull request #42 state." in pr_err_proc.stdout
+    assert _posted_statuses(pr_err_calls) == []
+
+    status_err_proc, _ = _run_step(
+        tmp_path / "status-err",
+        0,
+        {
+            "pr": {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
+            "status_error": "gh: Resource not accessible by integration (HTTP 403)",
+        },
+        {},
+        job_name="sync_ci_status",
+    )
+    assert status_err_proc.returncode == 1
+    assert "::error::Failed to post ci/label-gate status (pending) on sha-new" in status_err_proc.stdout

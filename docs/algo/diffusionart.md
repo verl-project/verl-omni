@@ -1,6 +1,6 @@
 # DiffusionART
 
-Last updated: 12/29/2026.
+Last updated: 12/30/2026.
 
 DiffusionART ([paper](https://arxiv.org/abs/2610.12572),
 [code](https://github.com/vanzll/DiffusionART),
@@ -332,7 +332,7 @@ One run of the recipe's 150 steps (2026-12-22 to 2026-12-29; 30 steps, then
 continued from the step-30 checkpoint) was scored on 96 prompts drawn at random
 from the training-file rows that the recipe does not read in its 150 steps:
 
-![Rewards of the LTX-2.3 DiffusionART recipe on 96 unseen prompts over its 150 steps](https://raw.githubusercontent.com/KeWang0622/verl-omni/5ad5ea6ec4517350a77225e8741927033ddf0132/ltx2_diffusionart_heldout150.png)
+![Rewards of the LTX-2.3 DiffusionART recipe on 96 unseen prompts over its 150 steps](https://github.com/user-attachments/assets/6a18c0dd-51b1-4a85-8e2c-4300bdb8f315)
 
 The combined reward goes from 10.33 for the base model to 13.55 at step 30 and
 14.79 at step 150. The mean per-prompt change from the base model is +3.22 at
@@ -343,7 +343,7 @@ zero on its own scale; a bar is the 95% interval of the change from step 0.
 
 The validation that the recipe itself runs uses 16 prompts:
 
-![Validation rewards of the LTX-2.3 DiffusionART recipe over its 150 steps](https://raw.githubusercontent.com/KeWang0622/verl-omni/5ad5ea6ec4517350a77225e8741927033ddf0132/ltx2_diffusionart_val150.png)
+![Validation rewards of the LTX-2.3 DiffusionART recipe over its 150 steps](https://github.com/user-attachments/assets/50ba1b94-32ad-4c7d-ac52-c28cde849c4e)
 
 It goes from 9.26 to 12.90 at step 30 and 13.97 at step 150 (highest 14.34 at
 step 140). From step 60 on it stays between 13.45 and 14.34: 16 prompts are too
