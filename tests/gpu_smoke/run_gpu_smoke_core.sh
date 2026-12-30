@@ -64,4 +64,8 @@ run_test 11 "Boogu-Image adapter tests" \
         tests/utils/test_boogu_image_flops_counter.py \
         tests/utils/test_fsdp_lora_collection_gpu.py
 
+run_test 12 "true on-policy LoRA merge" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
+    python3 -m pytest -s tests/workers/test_lora_export_merge_gpu.py
+
 gpu_smoke_summary
