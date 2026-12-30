@@ -9,7 +9,7 @@
 #
 # GPU layout (async reward needs a reward pool separate from actor/rollout):
 #   - NUM_GPUS_ACTOR:  colocated actor + rollout
-#   - NUM_GPUS_REWARD: UnifiedReward stand-in (tiny Qwen3-VL) via vLLM
+#   - NUM_GPUS_REWARD: OCR GenRM stand-in (tiny Qwen3-VL) via vLLM
 #
 # Requires: vllm-omni, diffusers>=0.43.0,
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
@@ -139,28 +139,32 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.step_execution=False \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
     reward.num_workers=$((NUM_GPUS_REWARD / REWARD_TP)) \
-    reward.reward_model.enable=True \
+    reward.reward_model.enable=False \
     reward.reward_model.enable_resource_pool=True \
-    reward.reward_model.model_path="${REWARD_MODEL_PATH}" \
     reward.reward_model.nnodes=1 \
     reward.reward_model.n_gpus_per_node=${NUM_GPUS_REWARD} \
-    reward.reward_model.rollout.name=${REWARD_ENGINE} \
-    reward.reward_model.rollout.tensor_model_parallel_size=${REWARD_TP} \
-    reward.reward_model.rollout.gpu_memory_utilization=0.4 \
-    reward.reward_model.rollout.free_cache_engine=False \
-    reward.reward_model.rollout.enforce_eager=True \
-    reward.reward_model.rollout.prompt_length=${max_prompt_length} \
-    reward.reward_model.rollout.response_length=32 \
-    reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi \
-    reward.custom_reward_function.name=_multi_reward_placeholder \
     reward.reward_manager.name=MultiVisualRewardManager \
     reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
+    +reward.models.ocr.backend=engine \
+    +reward.models.ocr.offload=False \
+    +reward.models.ocr.model_path="${REWARD_MODEL_PATH}" \
+    +reward.models.ocr.nnodes=1 \
+    +reward.models.ocr.n_gpus_per_node=${NUM_GPUS_REWARD} \
+    +reward.models.ocr.rollout.name=${REWARD_ENGINE} \
+    +reward.models.ocr.rollout.tensor_model_parallel_size=${REWARD_TP} \
+    +reward.models.ocr.rollout.gpu_memory_utilization=0.4 \
+    +reward.models.ocr.rollout.free_cache_engine=False \
+    +reward.models.ocr.rollout.enforce_eager=True \
+    +reward.models.ocr.rollout.prompt_length=${max_prompt_length} \
+    +reward.models.ocr.rollout.response_length=32 \
     "+reward.reward_functions.ar.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility" \
     '+reward.reward_functions.ar.name=compute_score' \
     '+reward.reward_functions.ar.weight=0.0' \
     "+reward.reward_functions.dit.path=pkg://verl_omni.utils.reward_score.genrm_ocr" \
     '+reward.reward_functions.dit.name=compute_score_ocr' \
+    '+reward.reward_functions.dit.model=ocr' \
     '+reward.reward_functions.dit.weight=1.0' \
+    '+reward.reward_functions.dit.use_rollout_sampling_params=True' \
     trainer.logger=console \
     trainer.project_name=verl-test \
     trainer.experiment_name=dualgrpo-qwen-image-async-reward-e2e \
