@@ -15,9 +15,13 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import json
 import sys
+import types
+import weakref
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -577,3 +581,380 @@ def test_resolve_model_revision_and_auto_spec(tmp_path: Path) -> None:
     assert resolve_model_revision(plain_dir, fallback_revision="manual-rev") == "manual-rev"
     with pytest.raises(PromptCacheError, match="Could not resolve model revision"):
         resolve_model_revision(plain_dir)
+
+
+def test_adapter_resolves_module_level_reference_sdpa_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, Any]] = []
+
+    mod = types.ModuleType("_fake_magi2_encoder_mod")
+
+    @contextmanager
+    def _reference_sdpa_backend(device: torch.device):
+        events.append(("enter", device))
+        try:
+            yield
+        finally:
+            events.append(("exit", device))
+
+    mod._reference_sdpa_backend = _reference_sdpa_backend  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+    class _EncoderWithoutMethod:
+        def __init__(self) -> None:
+            self.device = torch.device("cpu")
+
+        def build_inputs(self, prompt: str, groups: list[dict[str, Any]]) -> tuple[dict[str, torch.Tensor], int]:
+            return {
+                "input_ids": torch.tensor([[1, 2, 3, 4]], dtype=torch.int64),
+                "attention_mask": torch.ones((1, 4), dtype=torch.int64),
+            }, 1
+
+        def _embed(self, inputs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+            assert events == [("enter", self.device)]
+            seq = inputs["input_ids"].shape[1]
+            return torch.ones((1, seq, 16), dtype=torch.bfloat16), torch.arange(seq).unsqueeze(0)
+
+        def encode_prepared(self, features: dict[str, Any]) -> torch.Tensor:
+            assert events == [("enter", self.device), ("exit", self.device)]
+            return features["inputs_embeds"][0, features["prompt_start"] :].to(device="cpu", dtype=torch.bfloat16)
+
+    _EncoderWithoutMethod.__module__ = mod.__name__
+    fake = _EncoderWithoutMethod()
+    assert not hasattr(fake, "_reference_sdpa_backend")
+    encoded = Magi2TextEncoderAdapter(fake).encode_with_inputs("hello")
+    assert events == [("enter", fake.device), ("exit", fake.device)]
+    assert encoded.prompt_embeds.shape == (3, 16)
+
+
+def test_streaming_verify_roundtrip_releases_prior_tensors(tmp_path: Path) -> None:
+    refs: list[weakref.ReferenceType[torch.Tensor]] = []
+
+    class _WeakrefCheckingEncoder:
+        def encode_with_inputs(self, prompt: str, groups: list[dict[str, Any]] | None = None) -> EncodedPrompt:
+            gc.collect()
+            for idx, ref in enumerate(refs):
+                assert ref() is None, f"Prior prompt_embeds tensor {idx} was retained before encoding {prompt!r}"
+            embeds = torch.full((3, 16), float(len(refs) + 1), dtype=torch.bfloat16)
+            refs.append(weakref.ref(embeds))
+            return EncodedPrompt(
+                prompt_embeds=embeds,
+                input_ids=torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64),
+                attention_mask=torch.ones((1, 5), dtype=torch.int64),
+                prompt_start=1,
+                prompt_embeds_mask=torch.ones((3,), dtype=torch.bool),
+                prompt_sha256=sha256_text(prompt),
+                reference_digest=compute_reference_digest(groups) if groups else None,
+            )
+
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = [PromptCacheSample(sample_id=f"s-{i}", prompt=f"prompt {i}") for i in range(4)]
+    cache_dir = tmp_path / "streaming_cache"
+
+    produce_prompt_embedding_cache(cache_dir, spec, samples, _WeakrefCheckingEncoder(), verify_roundtrip=True)
+    assert len(refs) == len(samples)
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    assert len(reader) == len(samples)
+    for idx, sample in enumerate(samples):
+        loaded = reader.read(sample.sample_id, expected_prompt=sample.prompt)
+        assert bool((loaded.prompt_embeds == float(idx + 1)).all().item())
+
+
+def test_overwrite_is_non_destructive_and_cleans_superseded_shards(tmp_path: Path) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()
+    cache_dir = tmp_path / "cache"
+    entries_dir = cache_dir / "entries"
+
+    produce_prompt_embedding_cache(cache_dir, spec, samples, encoder)
+    old_manifest = json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
+    old_files = {p.name for p in entries_dir.iterdir()}
+    assert len(old_files) == len(samples)
+
+    # (a) Mid-build exception during overwrite=True preserves prior cache and leaks no staged shards.
+    with pytest.raises(RuntimeError, match="boom"):
+        with PromptEmbeddingCacheWriter(cache_dir, spec, overwrite=True) as writer:
+            enc0 = encoder.encode_with_inputs(samples[0].prompt, samples[0].groups)
+            writer.write_entry(samples[0].sample_id, enc0, prompt=samples[0].prompt)
+            assert len({p.name for p in entries_dir.iterdir()}) == len(old_files) + 1
+            raise RuntimeError("boom")
+
+    assert {p.name for p in entries_dir.iterdir()} == old_files
+    assert json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8")) == old_manifest
+    reader_after_fail = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    assert reader_after_fail.validate_all() == len(samples)
+
+    # (b) A reader opened before finalize() keeps reading old shards while rebuild writes new ones.
+    old_reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    new_samples = [
+        PromptCacheSample(sample_id="clip-001", prompt="Updated runner prompt"),
+        PromptCacheSample(sample_id="clip-004", prompt="Brand new prompt"),
+    ]
+    with PromptEmbeddingCacheWriter(cache_dir, spec, overwrite=True) as writer:
+        enc_new_0 = encoder.encode_with_inputs(new_samples[0].prompt, new_samples[0].groups)
+        first_rec = writer.write_entry(new_samples[0].sample_id, enc_new_0, prompt=new_samples[0].prompt)
+        # Intra-build overwrite replaces clip-001 and must clean up first_rec on finalize().
+        enc_new_0_v2 = encoder.encode_with_inputs("Final runner prompt", new_samples[0].groups)
+        writer.write_entry(
+            new_samples[0].sample_id,
+            enc_new_0_v2,
+            prompt="Final runner prompt",
+            allow_overwrite_entry=True,
+        )
+        enc_new_1 = encoder.encode_with_inputs(new_samples[1].prompt, new_samples[1].groups)
+        writer.write_entry(new_samples[1].sample_id, enc_new_1, prompt=new_samples[1].prompt)
+
+        # Old reader still reads pre-overwrite entries cleanly before finalize().
+        assert old_reader.validate_all() == len(samples)
+        old_clip1 = old_reader.read("clip-001", expected_prompt=samples[0].prompt)
+        assert old_clip1.sample_id == "clip-001"
+        writer.finalize()
+
+    # (c) After finalize(), superseded old shards and intra-build replaced shard are deleted.
+    new_manifest = json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
+    expected_new_files = {Path(rec["file"]).name for rec in new_manifest["entries"].values()}
+    assert {p.name for p in entries_dir.iterdir()} == expected_new_files
+    assert not (cache_dir / first_rec["file"]).exists()
+    assert not (old_files & expected_new_files)
+    new_reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    assert new_reader.sample_ids == ("clip-001", "clip-004")
+    assert new_reader.validate_all() == 2
+
+
+def test_resolve_model_revision_prefers_fallback_over_hub_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def _make_stub(exc: Exception | None = None, sha: str = "f" * 40) -> types.ModuleType:
+        stub = types.ModuleType("huggingface_hub")
+
+        class _FakeHfApi:
+            def model_info(self, model_id: str) -> Any:
+                calls.append(model_id)
+                if exc is not None:
+                    raise exc
+                return types.SimpleNamespace(sha=sha)
+
+        stub.HfApi = _FakeHfApi  # type: ignore[attr-defined]
+        return stub
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", _make_stub(sha="f" * 40))
+    assert (
+        resolve_model_revision(
+            "nonexistent-org/nonexistent-model-xyz",
+            fallback_revision="explicit-rev",
+            allow_hub_lookup=True,
+        )
+        == "explicit-rev"
+    )
+    assert calls == []
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", _make_stub(exc=RuntimeError("hub down")))
+    assert (
+        resolve_model_revision(
+            "nonexistent-org/nonexistent-model-xyz",
+            fallback_revision="explicit-rev",
+            allow_hub_lookup=True,
+        )
+        == "explicit-rev"
+    )
+    assert calls == []
+
+
+def test_conflicting_reference_digest_and_deep_copied_extra(tmp_path: Path) -> None:
+    spec = _make_spec(hidden_size=16, extra={"nested": {"backend": "cudnn", "items": [1, 2]}})
+    cache_dir = tmp_path / "extra_cache"
+
+    raw_extra: dict[str, Any] = {"nested": {"k": "v1"}}
+    spec_from_raw = _make_spec(hidden_size=16, extra=raw_extra)
+    raw_extra["nested"]["k"] = "mutated-raw"
+    assert spec_from_raw.extra["nested"]["k"] == "v1"
+
+    exported = spec.to_dict()
+    exported["extra"]["nested"]["backend"] = "mutated-export"
+    assert spec.extra["nested"]["backend"] == "cudnn"
+
+    expected_binding = spec.to_dict()
+    expected_digest = spec.digest()
+    clean_spec = PromptEncoderSpec.from_dict(expected_binding)
+
+    with PromptEmbeddingCacheWriter(cache_dir, spec) as writer:
+        # Mutate nested dict on the caller's spec object after writer initialization.
+        spec.extra["nested"]["backend"] = "mutated-after-init"
+        spec.extra["nested"]["items"].append(99)
+
+        conflicting = EncodedPrompt(
+            prompt_embeds=torch.ones((2, 16), dtype=torch.bfloat16),
+            input_ids=torch.tensor([[1, 2, 3]], dtype=torch.int64),
+            attention_mask=torch.ones((1, 3), dtype=torch.int64),
+            prompt_start=1,
+            reference_digest="1" * 64,
+        )
+        with pytest.raises(PromptCacheMismatchError, match="reference_digest"):
+            writer.write_entry("bad-ref", conflicting, prompt="hi", reference_digest="2" * 64)
+
+        good = replace(conflicting, reference_digest="1" * 64)
+        writer.write_entry("ok-ref", good, prompt="hi", reference_digest="1" * 64)
+
+    manifest = json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["spec_digest"] == expected_digest
+    assert manifest["binding"] == expected_binding
+    reader = PromptEmbeddingCacheReader.open(cache_dir, clean_spec)
+    loaded = reader.read("ok-ref", expected_reference_digest="1" * 64)
+    assert loaded.metadata["spec_digest"] == expected_digest
+
+
+def test_default_config_files_include_tokenizer_and_chat_template(tmp_path: Path) -> None:
+    for required in ("chat_template.jinja", "tokenizer.json", "vocab.json", "merges.txt"):
+        assert required in cache_mod.DEFAULT_CONFIG_FILES
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}\n", encoding="utf-8")
+    (model_dir / "tokenizer.json").write_text('{"version": "1"}\n', encoding="utf-8")
+    (model_dir / "chat_template.jinja").write_text("{{ prompt }}\n", encoding="utf-8")
+
+    d0 = compute_config_digest(model_dir)
+    (model_dir / "tokenizer.json").write_text('{"version": "2"}\n', encoding="utf-8")
+    d1 = compute_config_digest(model_dir)
+    assert d1 != d0
+
+    (model_dir / "chat_template.jinja").write_text("{% if true %}{{ prompt }}{% endif %}\n", encoding="utf-8")
+    d2 = compute_config_digest(model_dir)
+    assert d2 != d1
+
+
+def test_compute_reference_digest_hashes_file_contents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    media = tmp_path / "clip.bin"
+    media.write_bytes(b"first-content")
+
+    groups_str = [{"video": str(media), "nested": {"refs": (str(media), "missing.wav", "a\x00b", "x" * 5000)}}]
+    groups_path = [{"video": media, "nested": {"refs": [media, "missing.wav", "a\x00b", "x" * 5000]}}]
+    digest_v1 = compute_reference_digest(groups_str)
+    assert compute_reference_digest(groups_path) == digest_v1
+
+    # (a) Bare words under non-path keys are CWD-independent even if a same-named file exists in CWD.
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    note_before = compute_reference_digest([{"note": "LICENSE"}])
+    (cwd_dir / "LICENSE").write_bytes(b"local license text")
+    note_after = compute_reference_digest([{"note": "LICENSE"}])
+    assert note_after == note_before
+
+    # Explicit path-like key and Path objects are hashed and distinct from literal {"path": ..., "sha256": ...} dicts.
+    literal_dict_digest = compute_reference_digest([{"path": str(media), "sha256": sha256_file(media)}])
+    assert compute_reference_digest([{"path": str(media)}]) != literal_dict_digest
+
+    # (b) Unreadable files (PermissionError / OSError during sha256_file) fall back cleanly without crashing.
+    def _raise_permission_error(_path: Any) -> str:
+        raise PermissionError("denied")
+
+    hashed_path_digest = compute_reference_digest([{"path": str(media)}])
+    plain_path_digest = sha256_text(json.dumps([{"path": str(media)}], sort_keys=True, separators=(",", ":")))
+    with monkeypatch.context() as mp:
+        mp.setattr(cache_mod, "sha256_file", _raise_permission_error)
+        fallback_digest = compute_reference_digest([{"path": str(media)}])
+    assert fallback_digest == plain_path_digest
+    assert fallback_digest != hashed_path_digest
+
+    # (c) Replace file contents at the exact same path -> digest changes and reader rejects stale entry.
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    cache_dir = tmp_path / "ref_cache"
+    sample = PromptCacheSample(sample_id="vid-1", prompt="A clip", groups=[{"path": str(media)}])
+    produce_prompt_embedding_cache(cache_dir, spec, [sample], encoder)
+
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    reader.read("vid-1", expected_reference_digest=compute_reference_digest([{"path": str(media)}]))
+
+    media.write_bytes(b"second-content")
+    assert compute_reference_digest(groups_str) != digest_v1
+    with pytest.raises(PromptCacheMismatchError, match="reference_digest"):
+        reader.read("vid-1", expected_reference_digest=compute_reference_digest([{"path": str(media)}]))
+
+
+def test_path_validation_and_symlink_escape_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    cache_dir = tmp_path / "sec_cache"
+    produce_prompt_embedding_cache(cache_dir, spec, _fixed_samples()[:1], encoder)
+
+    manifest_path = cache_dir / "manifest.json"
+    orig_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for bad_path in (
+        "",
+        ".",
+        "/etc/passwd",
+        "C:/foo/bar.safetensors",
+        "entries/a.safetensors/",
+        "entries\\bad.safetensors",
+        "entries/../../escape.safetensors",
+        "a\x00b",
+    ):
+        bad_manifest = json.loads(json.dumps(orig_manifest))
+        bad_manifest["entries"]["clip-001"]["file"] = bad_path
+        manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+        with pytest.raises(PromptCacheCorruptionError):
+            PromptEmbeddingCacheReader.open(cache_dir, spec)
+
+    manifest_path.write_text(json.dumps(orig_manifest), encoding="utf-8")
+    rel_file = orig_manifest["entries"]["clip-001"]["file"]
+    shard_path = cache_dir / rel_file
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(shard_path.read_bytes())
+    shard_path.unlink()
+    shard_path.symlink_to(outside)
+
+    # open() stays lexical without calling Path.resolve() per entry; read() rejects symlink escape lazily.
+    resolve_calls: list[Path] = []
+    orig_resolve = Path.resolve
+
+    def _counting_resolve(self: Path, strict: bool = False) -> Path:
+        resolve_calls.append(self)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _counting_resolve)
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    assert all(p.name != shard_path.name for p in resolve_calls)
+    with pytest.raises(PromptCacheCorruptionError, match="escapes cache directory"):
+        reader.read("clip-001")
+
+
+def test_resolve_model_revision_linked_git_worktree_commondir(tmp_path: Path) -> None:
+    common_git = tmp_path / "main_repo" / ".git"
+    wt_git = common_git / "worktrees" / "wt1"
+    (common_git / "refs" / "heads").mkdir(parents=True)
+    wt_git.mkdir(parents=True)
+    (wt_git / "commondir").write_text("../..\n", encoding="utf-8")
+    (wt_git / "HEAD").write_text("ref: refs/heads/feat\n", encoding="utf-8")
+
+    wt_dir = tmp_path / "worktree"
+    wt_dir.mkdir()
+    (wt_dir / ".git").write_text(f"gitdir: {wt_git}\n", encoding="utf-8")
+
+    sha_loose = "e" * 40
+    (common_git / "refs" / "heads" / "feat").write_text(f"{sha_loose}\n", encoding="utf-8")
+    assert resolve_model_revision(wt_dir) == sha_loose
+
+    sha_packed = "f" * 40
+    (common_git / "refs" / "heads" / "feat").unlink()
+    (common_git / "packed-refs").write_text(f"{sha_packed} refs/heads/feat\n", encoding="utf-8")
+    assert resolve_model_revision(wt_dir) == sha_packed
+
+
+def test_read_batch_moves_ids_and_mask_to_device_and_trimmed_exports(tmp_path: Path) -> None:
+    assert not hasattr(cache_mod, "MAGI2_NUM_DECODER_LAYERS")
+    assert "MAGI2_NUM_DECODER_LAYERS" not in cache_mod.__all__
+
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()[:2]
+    cache_dir = tmp_path / "batch_dev_cache"
+    produce_prompt_embedding_cache(cache_dir, spec, samples, encoder)
+
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    batch = reader.read_batch([s.sample_id for s in samples], device=torch.device("meta"))
+    assert batch.prompt_embeds.device == torch.device("meta")
+    assert batch.prompt_embeds_mask.device == torch.device("meta")
+    assert all(t.device == torch.device("meta") for t in batch.input_ids)
+    assert all(t.device == torch.device("meta") for t in batch.attention_mask)
