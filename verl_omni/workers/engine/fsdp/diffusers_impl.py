@@ -501,9 +501,13 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
-
-        return optimizer
+        adapter = DiffusionModelBase.get_class(self.model_config)
+        groups = adapter.get_optimizer_param_groups(module, self.model_config)
+        if groups is None:
+            return build_optimizer(module.parameters(), self.optimizer_config)
+        if self.engine_config.strategy == "fsdp" and not self.engine_config.use_orig_params:
+            raise ValueError("Optimizer parameter groups require use_orig_params=True under FSDP1 or use FSDP2")
+        return build_optimizer(groups, self.optimizer_config)
 
     def _build_lr_scheduler(self, optimizer):
         from verl.utils.tensor.torch_functional import (

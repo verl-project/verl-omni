@@ -752,7 +752,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         for ack in acks or []:
             if isinstance(ack, dict):
                 raise RuntimeError(f"{method} failed on a stage: {ack.get('error', ack)}")
-            elif ack.status != "SUCCESS":
+            if ack.status != "SUCCESS":
                 raise RuntimeError(f"{method} failed on a stage: {getattr(ack, 'error_msg', None) or ack!r}")
 
     # -----------------------------------------------------------------------
