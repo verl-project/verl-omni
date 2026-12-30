@@ -53,7 +53,7 @@ export VLLM_USE_FLASHINFER_SAMPLER=0
 # Use exit-code checks only — importing verl/vllm may print INFO lines on stdout.
 ATTN_BACKEND=_flash_3_varlen_hub
 ROLLOUT_ATTN_BACKEND=FLASH_ATTN
-if ! python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
+if ! python3 -c 'from verl_omni.trainer.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
     ATTN_BACKEND=native
     ROLLOUT_ATTN_BACKEND=TORCH_SDPA
 fi

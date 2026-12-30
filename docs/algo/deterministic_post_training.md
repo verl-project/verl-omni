@@ -127,7 +127,7 @@ Both actor rollouts and GRM scoring run on `vLLMOmniHttpServer` (`rollout.name=v
 
 ### Env export before `ray.init()`
 
-When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.config.export_full_determinism_env`:
+When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.misc.config.export_full_determinism_env`:
 
 - `VERL_FULL_DETERMINISM=1`, `PYTHONHASHSEED=<seed>`
 
@@ -249,14 +249,14 @@ acknowledgement are outside this check.
 The unified configuration, seed conflict handling, loader generator, parameterized entrypoint ordering, and real generated-config propagation are covered on CPU:
 
 ```bash
-pytest tests/utils/test_determinism_on_cpu.py tests/trainer/test_determinism_policy_on_cpu.py -v
+pytest tests/utils/distributed/test_determinism_on_cpu.py tests/trainer/test_determinism_policy_on_cpu.py -v
 ```
 
 Component-level actor-rollout and reward checks:
 
 ```bash
 # CPU contract tests (worker subprocess hook, server/strategy defaults, V0/V1 entrypoint env export)
-pytest tests/workers/rollout/rollout_vllm/test_vllm_omni_determinism_on_cpu.py \
+pytest tests/workers/rollout/vllm/test_vllm_omni_determinism_on_cpu.py \
   tests/trainer/diffusion/test_diffusion_determinism_env_on_cpu.py -v
 
 # GPU actor-rollout two-run replay (2 GPUs)

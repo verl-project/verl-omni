@@ -213,7 +213,7 @@ actor_rollout_ref:
 #### LoRA config resolution
 
 The trainer and the VeOmni diffusion engine use the `LoRASettings` returned
-by `verl_omni.utils.config.resolve_lora_config` to decide whether to enable LoRA.
+by `verl_omni.utils.misc.config.resolve_lora_config` to decide whether to enable LoRA.
 
 - Set the rank with `actor_rollout_ref.model.lora_rank`. A positive nested
   `model.lora.rank` raises a `ValueError` unless `lora_rank` has the same value.

@@ -17,7 +17,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
-from verl_omni.utils.nsight import (
+from verl_omni.trainer.utils.nsight import (
     ControllerNsightProfiler,
     _count_controller_capture_ranges,
     resolve_controller_nsight_options,
@@ -123,7 +123,7 @@ def test_controller_wraps_worker_profile_calls(monkeypatch):
     events = []
     trainer = _make_trainer(events)
     monkeypatch.setattr(
-        "verl_omni.utils.nsight.get_platform",
+        "verl_omni.trainer.utils.nsight.get_platform",
         lambda: _RecordingPlatform(events),
     )
 
@@ -138,7 +138,7 @@ def test_controller_profile_control_can_be_disabled(monkeypatch):
     events = []
     trainer = _make_trainer(events, controller_enabled=False, use_reference_policy=False)
     monkeypatch.setattr(
-        "verl_omni.utils.nsight.get_platform",
+        "verl_omni.trainer.utils.nsight.get_platform",
         lambda: _RecordingPlatform(events),
     )
 
@@ -153,7 +153,7 @@ def test_worker_start_failure_stops_controller(monkeypatch):
     trainer = _make_trainer(events, use_reference_policy=False)
     trainer.actor_rollout_wg = _FailingStartWorkerGroup(events, "actor")
     monkeypatch.setattr(
-        "verl_omni.utils.nsight.get_platform",
+        "verl_omni.trainer.utils.nsight.get_platform",
         lambda: _RecordingPlatform(events),
     )
 
@@ -168,7 +168,7 @@ def test_disabled_step_does_not_start_any_profiler(monkeypatch):
     events = []
     trainer = _make_trainer(events)
     monkeypatch.setattr(
-        "verl_omni.utils.nsight.get_platform",
+        "verl_omni.trainer.utils.nsight.get_platform",
         lambda: _RecordingPlatform(events),
     )
 

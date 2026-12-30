@@ -140,7 +140,8 @@ FULL_SUITE_PATTERNS = (
     "verl_omni/trainer/config/profiler/**",
     "verl_omni/trainer/main_*.py",
     # Worker surfaces every trainer family exercises end to end.
-    "verl_omni/workers/checkpoint_engine.py",
+    "verl_omni/checkpoint_engine/omni.py",
+    "verl_omni/workers/engine/fsdp/utils/fsdp_utils.py",
     "verl_omni/workers/engine_workers.py",
     "verl_omni/workers/rollout/**",
     "verl_omni/workers/utils/**",

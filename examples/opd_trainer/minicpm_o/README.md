@@ -100,7 +100,7 @@ TORCH_COMPILE_DISABLE=1 TORCHINDUCTOR_DISABLE=1 python -m pytest -q --asyncio-mo
   tests/pipelines/test_minicpm_prompt_parity_on_cpu.py \
   tests/pipelines/test_minicpm_adapter_on_cpu.py \
   tests/trainer/omni/test_omni_distillation_on_cpu.py \
-  tests/workers/rollout/rollout_vllm/test_omni_teacher_on_cpu.py \
+  tests/workers/rollout/vllm/test_omni_teacher_on_cpu.py \
   tests/utils/test_minicpm_rl_dataset_on_cpu.py \
   tests/utils/test_minicpmo_opd_launcher_on_cpu.py
 ```

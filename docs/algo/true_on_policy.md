@@ -127,11 +127,11 @@ Runs a tiny random Qwen3-Omni thinker on 2 Hopper GPUs, with a bf16 actor as in 
 CPU tests:
 
 ```bash
-pytest tests/utils/test_config_on_cpu.py tests/models/test_qwen3_omni_hub_fa3_attention_on_cpu.py \
+pytest tests/utils/misc/test_config_on_cpu.py tests/models/test_qwen3_omni_hub_fa3_attention_on_cpu.py \
     tests/models/test_qwen3_omni_vllm_fused_moe_experts_on_cpu.py tests/models/test_qwen3_omni_exact_mrope_on_cpu.py \
     tests/models/test_qwen3_omni_true_on_policy_thinker_on_cpu.py \
     tests/pipelines/test_qwen3_omni_true_on_policy_contract_on_cpu.py tests/pipelines/test_qwen3_omni_thinker_adapter_on_cpu.py \
-    tests/workers/config/test_omni_config_on_cpu.py tests/workers/rollout/rollout_vllm/test_vllm_omni_strategy_on_cpu.py
+    tests/workers/config/test_omni_config_on_cpu.py tests/workers/rollout/vllm/test_vllm_omni_strategy_on_cpu.py
 ```
 
 `test_qwen3_omni_true_on_policy_contract_on_cpu.py` holds the cross-repository contract on every CPU run: the vLLM-Omni RMSNorm, residual add, rope and MoE routing ops are compared bitwise with the Transformers modules of the actor, and the vLLM, vLLM-Omni and verl interfaces the mode calls are checked at the pinned versions. `test_qwen3_omni_true_on_policy_thinker_on_cpu.py` checks the linear methods and the MoE block of verl-omni's rollout thinker class against the vLLM and vLLM-Omni ones they replace, and that the installed package registers the class with both; the attribute paths of the full thinker are only exercised by the gate. Rerun the gate above after a pin bump that touches any of them; the CPU job cannot see kernel-level differences.

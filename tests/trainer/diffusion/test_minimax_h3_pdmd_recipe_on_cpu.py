@@ -23,7 +23,7 @@ from hydra import compose, initialize_config_dir
 from verl.utils.misc.config import omega_conf_to_dataclass
 from vllm_omni.model_executor.models.minimax_h3.encoder_processing import resolve_minimax_h3_shape
 
-from verl_omni.utils.config import resolve_lora_config, validate_config
+from verl_omni.utils.misc.config import resolve_lora_config, validate_config
 
 ROOT = Path(__file__).resolve().parents[3]
 

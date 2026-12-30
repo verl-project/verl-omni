@@ -85,7 +85,7 @@ def _git_head() -> str | None:
 def collect_env_metadata(*, attn_backend: str | None = None, rollout_attn_backend: str | None = None) -> dict[str, Any]:
     """Return pinned and installed versions plus FA3 availability flags."""
     try:
-        from verl_omni.utils import diffusion_attention as da
+        from verl_omni.trainer.utils import diffusion_attention as da
 
         fa3_flags = {
             "fa_available": da.fa_available(),
