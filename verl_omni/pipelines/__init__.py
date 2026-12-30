@@ -26,6 +26,7 @@ from . import (
     minimax_h3_flow_grpo,
     minimax_h3_image_diffusion_nft,
     minimax_h3_image_flow_grpo,
+    minimax_h3_pdmd,
     qwen3_omni,
     qwen3_tts,
     qwen_image_21_diffusion_nft,
@@ -58,6 +59,7 @@ from .minimax_h3_diffusion_nft import *  # noqa: F401, F403
 from .minimax_h3_flow_grpo import *  # noqa: F401, F403
 from .minimax_h3_image_diffusion_nft import *  # noqa: F401, F403
 from .minimax_h3_image_flow_grpo import *  # noqa: F401, F403
+from .minimax_h3_pdmd import *  # noqa: F401, F403
 from .qwen3_omni import *  # noqa: F401, F403
 from .qwen3_tts import *  # noqa: F401, F403
 from .qwen_image_21_diffusion_nft import *  # noqa: F401, F403
@@ -93,6 +95,7 @@ __all__ += list(minimax_h3_diffusion_nft.__all__)
 __all__ += list(minimax_h3_flow_grpo.__all__)
 __all__ += list(minimax_h3_image_diffusion_nft.__all__)
 __all__ += list(minimax_h3_image_flow_grpo.__all__)
+__all__ += list(minimax_h3_pdmd.__all__)
 __all__ += list(sd3_crd.__all__)
 __all__ += list(sd3_awm.__all__)
 __all__ += list(sd3_dgpo.__all__)

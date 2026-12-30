@@ -296,9 +296,10 @@ actor_rollout_ref:
 
 #### Projected distribution matching distillation (PDMD)
 
-PDMD requires a separately installed model adapter. Set `actor_rollout_ref.model.external_lib`
-to the Python module that registers the adapter for your architecture and `pdmd`.
-The MiniMax H3 adapter and training recipe are a separate integration.
+The [MiniMax H3 recipe](pdmd_trainer.md) uses the built-in PDMD adapter to train
+a four- or eight-step text-to-video-with-audio student. For other architectures,
+set `actor_rollout_ref.model.external_lib` to the Python module that registers
+your adapter for `pdmd`.
 
 Use the synchronous V1 trainer with `algorithm.trainer_type=distillation`. Set `algorithm.distillation_method`,
 `actor_rollout_ref.model.algorithm` and `actor_rollout_ref.actor.diffusion_loss.loss_mode`
@@ -477,7 +478,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.algo.noise_level`: Magnitude of SDE noise inside the active window (larger → more diversity, often lower quality).
 - `actor_rollout_ref.rollout.algo.sde_type`: SDE variant: `sde` or `cps`.
 - `actor_rollout_ref.rollout.algo.sde_window_size`: Active SDE window length in denoising steps; `null` = all steps.
-- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` envelope for random window-start sampling; `null` = entire trajectory. Keep `end` below `num_inference_steps` so the final denoising step is not a training timestep; with `sde_type=cps` that step adds no noise, so a window reaching it, or a set `sde_window_size` with no range, is rejected.
+- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` bounds for random window starts. The default `null` covers the entire trajectory. With `sde_type=cps` and a fixed window size, end the window before the final step because that step adds no noise. [MiniMax H3 PDMD](pdmd_trainer.md) replays the full `[0, num_inference_steps)` window, including the clean endpoint, with `sde_window_size=num_inference_steps`, `noise_level=0` and `calculate_log_probs=false`.
 - `actor_rollout_ref.rollout.algo.sample_strategy`: MixGRPO sliding-window scheduler: `random` (fresh window each step) or `progressive` (advance by `sde_window_size` every `iters_per_group` iterations).
 - `actor_rollout_ref.rollout.algo.iters_per_group`: Training iterations spent at each progressive window position (must be `> 0` when `sample_strategy=progressive`).
 - `actor_rollout_ref.rollout.algo.sde_window_seed`: Base seed for random window draws (`sample_strategy=random`).
