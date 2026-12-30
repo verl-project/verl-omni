@@ -41,7 +41,7 @@ from verl_omni.protocol.rollout_media import (
 from verl_omni.utils.misc.config import coerce_expert_parallel_size, resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
 from verl_omni.workers.rollout.replica import DiffusionOutput
-from verl_omni.workers.rollout.vllm.vllm_omni_strategy_base import OmniStrategyBase
+from verl_omni.workers.rollout.vllm.strategy_base import OmniStrategyBase
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -223,7 +223,7 @@ class DiffusionStrategy(OmniStrategyBase):
 
     def worker_extension_cls(self, device_type: str) -> str:
         if device_type == "npu":
-            return "verl_omni.workers.rollout.vllm.npu_utils.vLLMOmniNPUColocateWorkerExtension"
+            return "verl_omni.workers.rollout.vllm.utils.npu.vLLMOmniNPUColocateWorkerExtension"
         return "verl_omni.workers.rollout.vllm.utils.vLLMOmniColocateWorkerExtension"
 
     def validate_configs(self) -> None:

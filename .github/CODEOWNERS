@@ -35,7 +35,7 @@
 # Rollout and agent loop (overrides workers/rollout)
 /verl_omni/agent_loop/ @knlnguyen1901 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
 /verl_omni/workers/rollout/ @knlnguyen1901 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
-/verl_omni/workers/rollout/vllm/omni_utils.py @knlnguyen1901 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
+/verl_omni/workers/rollout/vllm/utils/omni.py @knlnguyen1901 @Sky-Trigger @NancyFyong @ZihaoW123 @WEIXILIN0307
 
 # Reward system
 /verl_omni/reward_loop/ @ruihanglix @chenyingshu @Sky-Trigger @ZihaoW123 @WEIXILIN0307

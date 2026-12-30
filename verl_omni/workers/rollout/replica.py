@@ -89,7 +89,7 @@ class DiffusionLLMServerManager(LLMServerManager):
 
 
 def _load_vllm_omni():
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniReplica
+    from verl_omni.workers.rollout.vllm.async_server import vLLMOmniReplica
 
     return vLLMOmniReplica
 

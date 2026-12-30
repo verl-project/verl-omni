@@ -35,7 +35,7 @@ from verl_omni.protocol.rollout_media import (
     artifacts_from_fields,
     select_artifact,
 )
-from verl_omni.workers.rollout.vllm.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 def _format(native, architecture="QwenImagePipeline", request_id="request"):

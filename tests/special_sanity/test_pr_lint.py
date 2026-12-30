@@ -1364,7 +1364,7 @@ def test_vo027_reports_every_backend_file_once_two_backends_change(
         (FSDP_ENGINE_PATH, {FSDP_ENGINE_PATH}),
         (CORE_PATH, {CORE_PATH}),
         ("verl_omni/agent_loop/single_turn_agent_loop.py", {"verl_omni/agent_loop/single_turn_agent_loop.py"}),
-        ("verl_omni/workers/rollout/vllm/utils.py", {"verl_omni/workers/rollout/vllm/utils.py"}),
+        ("verl_omni/workers/rollout/vllm/utils/__init__.py", {"verl_omni/workers/rollout/vllm/utils/__init__.py"}),
         ("verl_omni/workers/config/diffusion/model.py", set()),
         ("verl_omni/trainer/config/_generated_diffusion_trainer.yaml", set()),
         ("verl_omni/trainer/diffusion/diffusion_algos.py", set()),

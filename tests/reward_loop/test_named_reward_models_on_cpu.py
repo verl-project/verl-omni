@@ -971,7 +971,7 @@ def test_pooling_engine_uses_pooling_safe_worker_extension():
     )
 
     assert engine_config.rollout.engine_kwargs.vllm.worker_extension_cls == (
-        "verl_omni.workers.rollout.vllm.pooling_utils.PoolingRewardModelWorkerExtension"
+        "verl_omni.workers.rollout.vllm.utils.pooling.PoolingRewardModelWorkerExtension"
     )
 
 

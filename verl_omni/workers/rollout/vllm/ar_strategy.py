@@ -35,7 +35,7 @@ from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
 from verl_omni.utils.misc.config import reject_engine_side_expert_parallel, validate_expert_parallel_degree
 from verl_omni.workers.config import OmniModelConfig
-from verl_omni.workers.rollout.vllm.vllm_omni_strategy_base import OmniStrategyBase
+from verl_omni.workers.rollout.vllm.strategy_base import OmniStrategyBase
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)

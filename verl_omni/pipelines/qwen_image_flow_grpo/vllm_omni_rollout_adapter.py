@@ -647,7 +647,7 @@ class QwenImagePipelineWithLogProb(QwenImageLoRAMixin, QwenImageTokenIdPromptMix
         receiving process does not initialise a stray CUDA context on GPU 0,
         and (b) populate native ``trajectory_*`` / metadata fields that
         :meth:`forward` produces, so downstream consumers
-        (``vllm_omni_async_server.generate`` ->
+        (``async_server.generate`` ->
         ``embeds_padding_2_no_padding``) receive real tensors rather than
         ``None`` (which becomes a non-tensor ``LinkedList`` in the
         ``TensorDict`` and breaks ``mask.shape[0]``).
