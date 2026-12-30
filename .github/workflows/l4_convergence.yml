@@ -220,8 +220,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pip install --no-deps --force-reinstall "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
-          pip install "TransferQueue==0.1.12"
+          bash .github/actions/run-with-retry/run_with_retry.sh \
+            pip install --no-deps --force-reinstall "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
+          bash .github/actions/run-with-retry/run_with_retry.sh \
+            pip install "TransferQueue==0.1.12"
 
       - name: Check NPU and CANN info
         shell: bash

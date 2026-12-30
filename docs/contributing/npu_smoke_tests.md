@@ -211,9 +211,10 @@ only when every selected job passes.
 If the new test lives outside current path filters, add its path. Current
 filters include verl_omni/**, tests/npu_smoke/**, tests/agent_loop/**,
 tests/reward_loop/**, tests/workers/**, tests/trainer/**, tests/pipelines/**,
-tests/special_e2e/**, pyproject.toml,
-.github/workflows/npu_smoke.yml,
-.github/vllm_omni_pin.txt, and .github/vllm_ascend_pin.txt.
+tests/special_e2e/**, pyproject.toml, .github/workflows/npu_smoke.yml,
+.github/actions/run-with-retry/**, .github/vllm_omni_pin.txt,
+.github/vllm_ascend_pin.txt, .github/verl_pin.txt, and
+.github/qwen_tts_pin.txt.
 
 ### 5. Handle models and datasets
 
