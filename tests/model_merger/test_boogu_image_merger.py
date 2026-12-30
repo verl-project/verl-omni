@@ -13,6 +13,8 @@
 # limitations under the License.
 """Boogu-Image merge round trips; requires the boogu-image package (GPU smoke lane)."""
 
+import os
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -21,7 +23,7 @@ from pathlib import Path
 import pytest
 import torch
 from model_fixtures import run_forward
-from test_architectures_on_cpu import _case
+from test_architectures_on_cpu import _case, _tensor_outputs
 
 from verl_omni.model_merger import merge_model, validate_artifact
 from verl_omni.model_merger.fsdp_model_merger import _pipeline_class
@@ -138,3 +140,46 @@ def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture
             dtype = torch.float32 if any(part in key.split(".") for part in islands) else torch.bfloat16
             expected = value.to(dtype)
         torch.testing.assert_close(values[key], expected, rtol=0, atol=0)
+
+
+def test_boogu_trains_one_step_saves_with_fsdp2_and_merges(tmp_path):
+    """Full-parameter round trip: a two-rank FSDP2 step, its checkpoint, a merge, and forward equality."""
+    root = tmp_path / "BooguImagePipeline"
+    root.mkdir()
+    config, _ = _case(root, "BooguImagePipeline", pipeline=True)
+    shutil.rmtree(config.local_dir)
+    env = os.environ.copy()
+    env.update(
+        PYTHONPATH=os.pathsep.join(filter(None, (str(Path.cwd()), env.get("PYTHONPATH")))),
+        TORCH_COMPILE_DISABLE="1",
+        TORCHINDUCTOR_DISABLE="1",
+        OMP_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+    )
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc_per_node=2",
+            str(Path(__file__).with_name("fsdp2_tiny_train_checkpoint.py")),
+            str(tmp_path),
+            "BooguImagePipeline",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    evidence = torch.load(root / "expected.pt", weights_only=True)
+    assert torch.isfinite(torch.tensor(evidence["loss"]))
+    result = merge_model(config)
+    pipeline = _pipeline_class("BooguImagePipeline").from_pretrained(result.output_dir, local_files_only=True)
+    torch.testing.assert_close(
+        _tensor_outputs(run_forward(pipeline.transformer, "BooguImagePipeline")),
+        evidence["after"],
+        rtol=1e-5,
+        atol=1e-6,
+    )

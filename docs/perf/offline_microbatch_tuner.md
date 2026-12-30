@@ -75,10 +75,11 @@ Save `/tmp/sd35-plan.json` as:
 ```
 
 CPU admission may be run before GPU search with a request matching the identity and either candidate. It checks the scheduler, adapter, `TensorDict`, and `train_batch` signature without loading model weights or initializing CUDA. The standalone `admit` mode also accepts no request and then checks microbatch 1.
-Admission requires the captured `all_timesteps` to equal the configured scheduler's first two CPU fp32 timesteps in both batch rows, exactly. Real admission is not a CI test: on a CPU host with the real local cache and captured batch, run the standalone `admit` command below once per microbatch candidate and require an `admitted` status in the result file; the unit tests under `tests/utils/test_sd35_microbatch_worker_on_cpu.py` cover only the contract seams.
+Admission requires the captured `all_timesteps` to equal the configured scheduler's first two CPU fp32 timesteps in both batch rows, exactly. Real admission is not a CI test: on a CPU host with the real local cache and captured batch, run the standalone `admit` command once per microbatch candidate and require an `admitted` status in each result file; the unit tests under `tests/utils/test_sd35_microbatch_worker_on_cpu.py` cover only the contract seams. Without `--request` the command admits microbatch 1 only. For the other candidate pass the `request.json` the tuner wrote for a trial of that microbatch (`<output>/trial-NNN/request.json`), or, before any search has run, a request built by hand from the keys the worker validates with the workload and digest `--mode identity` writes; each run needs its own `--result` path, because the worker creates the result file exclusively.
 
 ```bash
-python scripts/sd35_microbatch_worker.py --mode admit --model /local/sd35-medium --batch /local/actor_batch.pt --result /tmp/sd35-admission.json
+python scripts/sd35_microbatch_worker.py --mode admit --model /local/sd35-medium --batch /local/actor_batch.pt --result /tmp/sd35-admission-mb1.json
+python scripts/sd35_microbatch_worker.py --mode admit --model /local/sd35-medium --batch /local/actor_batch.pt --request /new/sd35-search/trial-NNN/request.json --result /tmp/sd35-admission-mb2.json
 python scripts/tune_microbatch.py --plan /tmp/sd35-plan.json --workload /tmp/sd35-workload.json --output /new/sd35-search -- python scripts/sd35_microbatch_worker.py --mode run --model /local/sd35-medium --batch /local/actor_batch.pt
 ```
 
