@@ -42,6 +42,7 @@ from verl_omni.utils.determinism import (
     validate_determinism_runtime_env,
 )
 from verl_omni.utils.diffusion_attention import validate_attention_consistency
+from verl_omni.utils.nsight import resolve_controller_nsight_options
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
     get_reward_model_entries,
@@ -88,27 +89,15 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
                     "DiffusionAgentLoopManagerTQ with callable create and raise_if_reward_failed methods"
                 )
     validate_composite_v1_config(config)
-    # Reject unsupported profiling combinations before starting Ray or workers.
-    if OmegaConf.select(config, "global_profiler.steps"):
-        if (
-            OmegaConf.select(config, "global_profiler.tool") == "nsys"
-            and OmegaConf.select(
-                config, "global_profiler.global_tool_config.nsys.controller_nsight_options.capture-range"
-            )
-            == "cudaProfilerApi"
-        ):
-            raise ValueError(
-                "Diffusion V1 does not support controller-side Nsight capture-range=cudaProfilerApi. "
-                "Remove global_profiler.global_tool_config.nsys.controller_nsight_options.capture-range; "
-                "worker-side capture-range settings are unaffected."
-            )
-        if OmegaConf.select(config, "actor_rollout_ref.rollout.profiler.enable", default=False) and OmegaConf.select(
-            config, "global_profiler.profile_continuous_steps", default=False
-        ):
-            raise ValueError(
-                "Diffusion V1 rollout profiling requires global_profiler.profile_continuous_steps=False. "
-                "Disable actor_rollout_ref.rollout.profiler.enable for actor-only continuous profiling."
-            )
+    if (
+        OmegaConf.select(config, "global_profiler.steps")
+        and OmegaConf.select(config, "actor_rollout_ref.rollout.profiler.enable", default=False)
+        and OmegaConf.select(config, "global_profiler.profile_continuous_steps", default=False)
+    ):
+        raise ValueError(
+            "Diffusion V1 rollout profiling requires global_profiler.profile_continuous_steps=False. "
+            "Disable actor_rollout_ref.rollout.profiler.enable to profile continuous windows."
+        )
 
     # TransferQueue is required for v1; force-enable it before ray.init() so
     # TRANSFER_QUEUE_ENABLE is exported to every worker through the runtime env.
@@ -146,9 +135,8 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
-        from verl_omni.trainer.main_diffusion import _resolve_controller_nsight_options
 
-        nsight_options = _resolve_controller_nsight_options(config)
+        nsight_options = resolve_controller_nsight_options(config)
         runner_runtime_env["nsight"] = nsight_options
     runner = task_runner_class.options(runtime_env=runner_runtime_env).remote()
     ray.get(runner.run.remote(config))
