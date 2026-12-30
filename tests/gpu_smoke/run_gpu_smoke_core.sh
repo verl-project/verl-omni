@@ -62,6 +62,6 @@ run_test 11 "Boogu-Image adapter tests" \
         tests/model_merger/test_boogu_image_merger.py \
         tests/model_merger/test_boogu_image_lora_fusion.py \
         tests/utils/test_boogu_image_flops_counter.py \
-        tests/utils/test_fsdp_lora_collection_gpu.py
+        tests/workers/test_fsdp_lora_collection_gpu.py
 
 gpu_smoke_summary
