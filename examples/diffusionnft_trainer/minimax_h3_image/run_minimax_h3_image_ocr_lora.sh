@@ -75,7 +75,9 @@ if [[ $TORCH_BACKEND == rocm ]]; then
         ++ray_kwargs.ray_init.num_gpus="$N_GPUS"
     )
 elif [[ $TORCH_BACKEND == cuda ]]; then
-    export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((N_GPUS - 1)))
+    CUDA_VISIBLE_DEVICES=""
+    for ((device = 0; device < N_GPUS; device++)); do CUDA_VISIBLE_DEVICES+="${device},"; done
+    export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES%,}"
 fi
 if (( PREFERENCE_SCORER_GPU < N_GPUS )); then
     echo "PREFERENCE_SCORER_GPU=$PREFERENCE_SCORER_GPU must not be one of the $N_GPUS trainer GPUs" >&2
