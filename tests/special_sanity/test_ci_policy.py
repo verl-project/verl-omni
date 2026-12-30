@@ -698,12 +698,13 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
         ), (is_cancelled, owner, event_name, pr_state)
     gpu_smoke_if = gpu_smoke["jobs"]["gpu_smoke"]["if"]
     assert "cancelled()" in gpu_smoke_if
-    for is_cancelled, setup_result, mode, expected in (
-        (False, "success", "all", True),
-        (False, "success", "none", False),
-        (False, "failure", "all", False),
-        (False, "skipped", "all", False),
-        (True, "success", "all", False),
+    for is_cancelled, setup_result, mode, group_count, expected in (
+        (False, "success", "all", "1", True),
+        (False, "success", "all", "0", False),
+        (False, "success", "none", "1", False),
+        (False, "failure", "all", "1", False),
+        (False, "skipped", "all", "1", False),
+        (True, "success", "all", "1", False),
     ):
         assert (
             _eval_gha_if(
@@ -712,10 +713,11 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
                 context={
                     "needs.setup_runner.result": setup_result,
                     "needs.setup_runner.outputs.mode": mode,
+                    "needs.setup_runner.outputs.group-count": group_count,
                 },
             )
             is expected
-        ), (is_cancelled, setup_result, mode)
+        ), (is_cancelled, setup_result, mode, group_count)
 
     npu_smoke = _workflow("npu_smoke.yml")
     npu_resolve_if = npu_smoke["jobs"]["resolve_groups"]["if"]
@@ -806,21 +808,42 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
 
 def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> None:
     doc = _workflow("drop-ci-labels.yml")
-    assert doc["on"]["pull_request_target"]["types"] == ["synchronize", "reopened", "closed", "unlabeled"]
-
-    group = doc["concurrency"]["group"]
-    assert "\n" not in group, "concurrency.group must fold onto a single line without embedded newlines"
-    assert doc["concurrency"]["cancel-in-progress"] == "true"
+    assert doc["on"]["pull_request_target"]["types"] == [
+        "opened",
+        "synchronize",
+        "reopened",
+        "closed",
+        "labeled",
+        "unlabeled",
+    ]
+    assert doc["permissions"] == {}
+    assert "concurrency" not in doc
 
     ctx = {
         "github.workflow": "drop_ci_labels",
         "github.event.pull_request.number": "42",
+        "github.event.pull_request.head.sha": "abc1234",
         "github.run_id": "99999",
     }
+
+    job = doc["jobs"]["drop_label"]
+    assert job["permissions"] == {
+        "contents": "read",
+        "issues": "write",
+        "pull-requests": "write",
+        "actions": "write",
+    }
+    group = job["concurrency"]["group"]
+    assert "\n" not in group, "concurrency.group must fold onto a single line without embedded newlines"
+    assert job["concurrency"]["cancel-in-progress"] == "true"
+
     for action, event_label, expected_group in (
+        ("opened", "", "drop_ci_labels-42-99999"),
         ("synchronize", "", "drop_ci_labels-42-sync"),
         ("reopened", "", "drop_ci_labels-42-sync"),
         ("closed", "", "drop_ci_labels-42-closed"),
+        ("labeled", "ready-for-ci", "drop_ci_labels-42-99999"),
+        ("labeled", "bug", "drop_ci_labels-42-99999"),
         ("unlabeled", "ready-for-ci", "drop_ci_labels-42-unlabeled"),
         ("unlabeled", "L3-nightly-ci", "drop_ci_labels-42-unlabeled"),
         ("unlabeled", "CI-CUSTOM", "drop_ci_labels-42-unlabeled"),
@@ -829,11 +852,13 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
     ):
         assert _eval_gha_template(group, action=action, event_label=event_label, context=ctx) == expected_group
 
-    job = doc["jobs"]["drop_label"]
     for action, event_label, expected in (
+        ("opened", "", False),
         ("synchronize", "", True),
         ("reopened", "", True),
         ("closed", "", True),
+        ("labeled", "ready-for-ci", False),
+        ("labeled", "bug", False),
         ("unlabeled", "ready-for-ci", True),
         ("unlabeled", "L3-nightly-ci", True),
         ("unlabeled", "CI-CUSTOM", True),
@@ -843,8 +868,97 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
         assert _eval_gha_if(job["if"], action=action, event_label=event_label) is expected
 
     step0_if = job["steps"][0]["if"]
-    for action, expected in (("synchronize", True), ("reopened", True), ("closed", False), ("unlabeled", False)):
+    for action, expected in (
+        ("opened", False),
+        ("synchronize", True),
+        ("reopened", True),
+        ("closed", False),
+        ("labeled", False),
+        ("unlabeled", False),
+    ):
         assert _eval_gha_if(step0_if, action=action) is expected
+
+    status_job = doc["jobs"]["sync_ci_status"]
+    assert status_job["needs"] == "drop_label"
+    assert status_job["permissions"] == {"pull-requests": "read", "statuses": "write"}
+    status_group = status_job["concurrency"]["group"]
+    assert "\n" not in status_group, "sync_ci_status concurrency.group must fold onto a single line"
+    assert status_job["concurrency"]["cancel-in-progress"] == "true"
+
+    admitting_gate_labels = set(PR_CI_LABELS) | {"ci-doc"}
+    status_if_labels = set(re.findall(r"github\.event\.label\.name\s*==\s*'([^']+)'", status_job["if"]))
+    status_group_labels = set(re.findall(r"github\.event\.label\.name\s*==\s*'([^']+)'", status_group))
+    status_run = status_job["steps"][0]["run"]
+    admitted_block = re.search(r"\[([^[\]]+)\]\s+as\s+\$admitted", status_run)
+    assert admitted_block is not None
+    status_run_labels = set(re.findall(r'"([^"]+)"', admitted_block.group(1)))
+    assert status_if_labels == admitting_gate_labels
+    assert status_group_labels == admitting_gate_labels
+    assert status_run_labels == admitting_gate_labels
+
+    for drop_result, pr_state, action, event_label, is_cancelled, expected_run, expected_suffix in (
+        ("skipped", "open", "opened", "", False, True, "gate"),
+        ("success", "open", "synchronize", "", False, True, "gate"),
+        ("success", "open", "reopened", "", False, True, "gate"),
+        ("failure", "open", "synchronize", "", False, False, "99999"),
+        ("cancelled", "open", "synchronize", "", False, False, "99999"),
+        ("success", "closed", "closed", "", False, False, "99999"),
+        ("skipped", "closed", "labeled", "ready-for-ci", False, False, "99999"),
+        ("skipped", "open", "labeled", "ready-for-ci", False, True, "gate"),
+        ("skipped", "open", "labeled", "ci-doc", False, True, "gate"),
+        ("skipped", "open", "labeled", "L3-nightly-ci", False, False, "99999"),
+        ("skipped", "open", "labeled", "L4-npu-ci", False, False, "99999"),
+        ("skipped", "open", "labeled", "bug", False, False, "99999"),
+        ("success", "open", "unlabeled", "ready-for-ci", False, True, "gate"),
+        ("success", "open", "unlabeled", "ci-doc", False, True, "gate"),
+        ("success", "open", "unlabeled", "L3-nightly-ci", False, True, "gate"),
+        ("success", "open", "unlabeled", "L4-npu-ci", False, True, "gate"),
+        ("success", "open", "unlabeled", "CI-CUSTOM", False, True, "gate"),
+        ("cancelled", "open", "unlabeled", "ready-for-ci", False, False, "99999"),
+        ("failure", "open", "unlabeled", "L3-nightly-ci", False, False, "99999"),
+        ("skipped", "open", "unlabeled", "bug", False, False, "99999"),
+        ("skipped", "open", "opened", "", True, False, "gate"),
+    ):
+        eval_ctx = {**ctx, "needs.drop_label.result": drop_result}
+        assert (
+            _eval_gha_if(
+                status_job["if"],
+                action=action,
+                event_label=event_label,
+                pr_state=pr_state,
+                cancelled=is_cancelled,
+                context=eval_ctx,
+            )
+            is expected_run
+        ), (drop_result, pr_state, action, event_label, is_cancelled)
+        assert (
+            _eval_gha_template(
+                status_group,
+                action=action,
+                event_label=event_label,
+                pr_state=pr_state,
+                context=eval_ctx,
+            )
+            == f"drop_ci_labels-label-gate-42-abc1234-{expected_suffix}"
+        ), (drop_result, pr_state, action, event_label)
+
+    stale_group = _eval_gha_template(
+        status_group,
+        action="unlabeled",
+        event_label="ready-for-ci",
+        pr_state="open",
+        context={**ctx, "github.event.pull_request.head.sha": "oldsha1", "needs.drop_label.result": "success"},
+    )
+    current_group = _eval_gha_template(
+        status_group,
+        action="synchronize",
+        event_label="",
+        pr_state="open",
+        context={**ctx, "github.event.pull_request.head.sha": "newsha2", "needs.drop_label.result": "success"},
+    )
+    assert stale_group == "drop_ci_labels-label-gate-42-oldsha1-gate"
+    assert current_group == "drop_ci_labels-label-gate-42-newsha2-gate"
+    assert stale_group != current_group
 
     step1_run = job["steps"][1]["run"]
     non_labeled_pr: set[str] = set()
@@ -993,7 +1107,18 @@ def test_dynamic_runner_setup_and_cleanup_retry_transient_failures() -> None:
             ctx = {"steps.create-runner.outcome": outcome}
             if has_mode_gate:
                 ctx["steps.resolve-mode.outputs.mode"] = mode
+            if "group-count" in retry_if:
+                ctx["steps.resolve-groups.outputs.group-count"] = "1"
             assert _eval_gha_if(retry_if, context=ctx) is expected, (name, mode, outcome)
+        if name == "gpu_smoke.yml":
+            assert "group-count" in retry_if, name
+            zero_count_ctx = {
+                "steps.resolve-mode.outputs.mode": "all",
+                "steps.resolve-groups.outputs.group-count": "0",
+                "steps.create-runner.outcome": "failure",
+            }
+            assert _eval_gha_if(retry_if, context=zero_count_ctx) is False, name
+            assert _eval_gha_if(setup_steps["create-runner"]["if"], context=zero_count_ctx) is False, name
 
         for output_key, primary_val, retry_val in (
             ("runner-label", "uv_cu130", "uv_cu130_retry"),

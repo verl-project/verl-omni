@@ -19,7 +19,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from tests.utils.smoke_attention import resolve_smoke_attention_backends
-from verl_omni.utils.diffusion_attention import validate_attention_consistency
+from verl_omni.trainer.utils.diffusion_attention import validate_attention_consistency
 from verl_omni.workers.config.diffusion import DiffusionModelConfig, DiffusionRolloutConfig
 
 
@@ -30,7 +30,7 @@ def test_rollout_config_builds_structured_vllm_omni_attention_config():
 
 
 def test_veomni_strategy_skips_with_warning(caplog):
-    with caplog.at_level(logging.WARNING, logger="verl_omni.utils.diffusion_attention"):
+    with caplog.at_level(logging.WARNING, logger="verl_omni.trainer.utils.diffusion_attention"):
         validate_attention_consistency(
             OmegaConf.create(
                 {

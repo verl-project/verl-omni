@@ -100,7 +100,7 @@ def create_training_config(
         "algo.noise_level=1.2",
         "algo.sde_type=sde",
     ]
-    from verl_omni.utils.diffusion_attention import fa_available
+    from verl_omni.trainer.utils.diffusion_attention import fa_available
 
     # TODO: fix cp and fa3 compatibility
     if attn_backend is not None:

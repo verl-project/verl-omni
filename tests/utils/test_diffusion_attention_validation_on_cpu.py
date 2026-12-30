@@ -16,7 +16,7 @@
 import pytest
 from omegaconf import OmegaConf
 
-from verl_omni.utils.diffusion_attention import validate_attention_consistency
+from verl_omni.trainer.utils.diffusion_attention import validate_attention_consistency
 
 
 def test_attention_validation_rejects_unknown_backend():

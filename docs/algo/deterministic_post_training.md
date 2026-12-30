@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 12/21/2026.
+Last updated: 12/29/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -127,7 +127,7 @@ Both actor rollouts and GRM scoring run on `vLLMOmniHttpServer` (`rollout.name=v
 
 ### Env export before `ray.init()`
 
-When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.config.export_full_determinism_env`:
+When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.misc.config.export_full_determinism_env`:
 
 - `VERL_FULL_DETERMINISM=1`, `PYTHONHASHSEED=<seed>`
 
@@ -216,7 +216,13 @@ The seeding contract runs on CPU in CI:
 pytest tests/pipelines/test_sd3_sde_window_seed_on_cpu.py -v
 ```
 
-For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roots and identical overrides (all settings above, plus the reward determinism settings), and point `trainer.rollout_data_dir` at a per-run directory. Each run writes its rollout images and a per-step JSONL (`input`, `gts`, `score`, `step`). The two runs must produce bitwise-identical dumped images and identical JSONL rewards. A differing `sde_window` is a seeding bug, not kernel nondeterminism.
+Run the V1 SD3.5 recipe twice with identical overrides (including the reward
+determinism settings) and separate `trainer.rollout_data_dir` directories.
+Use the [rollout artifact comparator](../../tools/consistency_checking/README.md#compare-v1-rollout-images-and-records)
+to check a saved step against an independent prompt and sample list. Both runs
+must match in decoded image dimensions and pixels, normalized JSONL records
+including per-sample rewards, and sample order. A differing `sde_window`
+indicates a seeding bug.
 
 ### TransferQueue rollout receipt check
 
@@ -249,14 +255,14 @@ acknowledgement are outside this check.
 The unified configuration, seed conflict handling, loader generator, parameterized entrypoint ordering, and real generated-config propagation are covered on CPU:
 
 ```bash
-pytest tests/utils/test_determinism_on_cpu.py tests/trainer/test_determinism_policy_on_cpu.py -v
+pytest tests/utils/distributed/test_determinism_on_cpu.py tests/trainer/test_determinism_policy_on_cpu.py -v
 ```
 
 Component-level actor-rollout and reward checks:
 
 ```bash
 # CPU contract tests (worker subprocess hook, server/strategy defaults, V0/V1 entrypoint env export)
-pytest tests/workers/rollout/rollout_vllm/test_vllm_omni_determinism_on_cpu.py \
+pytest tests/workers/rollout/vllm/test_vllm_omni_determinism_on_cpu.py \
   tests/trainer/diffusion/test_diffusion_determinism_env_on_cpu.py -v
 
 # GPU actor-rollout two-run replay (2 GPUs)

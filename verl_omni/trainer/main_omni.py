@@ -46,20 +46,20 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
 )
-from verl_omni.trainer.perf_profiler_trigger import is_perf_profiler_trigger_enabled
-from verl_omni.utils.config import (
-    resolve_lora_config,
-)
-from verl_omni.utils.config import (
-    validate_config as validate_omni_config,
-)
-from verl_omni.utils.determinism import (
+from verl_omni.trainer.utils.nsight import resolve_controller_nsight_options
+from verl_omni.trainer.utils.perf_profiler_trigger import is_perf_profiler_trigger_enabled
+from verl_omni.utils.distributed.determinism import (
     prepare_determinism,
     validate_determinism_runtime_env,
 )
-from verl_omni.utils.fs import resolve_model_local_dir
-from verl_omni.utils.nsight import resolve_controller_nsight_options
-from verl_omni.utils.rl_insight import enable_rl_insight
+from verl_omni.utils.logger.rl_insight import enable_rl_insight
+from verl_omni.utils.misc.config import (
+    resolve_lora_config,
+)
+from verl_omni.utils.misc.config import (
+    validate_config as validate_omni_config,
+)
+from verl_omni.utils.misc.fs import resolve_model_local_dir
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.config.reward import (
     named_streaming_enabled,
@@ -325,7 +325,7 @@ class RayTrainerTaskRunner:
 
 def maybe_set_determinism_env(config: Any) -> None:
     """Propagate determinism env vars before ``ray.init()`` when configured."""
-    from verl_omni.utils.config import export_full_determinism_env
+    from verl_omni.utils.misc.config import export_full_determinism_env
 
     export_full_determinism_env(config)
 
