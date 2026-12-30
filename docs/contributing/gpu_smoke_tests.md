@@ -238,15 +238,19 @@ groups fit within 8 GPUs:
 | `ci-core` + `ci-e2e-omni` | `0,1` and `2,3` |
 | all groups | `0,1`, `2,3`, and `4,5,6,7` |
 
-The mapping is intentionally conservative:
+The mapping is intentionally conservative; `tests/special_sanity/test_gpu_smoke_selector_coverage.py` asserts every
+file under `verl_omni/**` resolves to an explicit rule or a bucket and that no bucket matches zero files:
 
 | Changed paths | Selected group |
 |---|---|
 | `verl_omni/workers/**`, `verl_omni/agent_loop/**`, `verl_omni/reward_loop/**`, `tests/model_merger/test_boogu_image_*.py`, matching GPU tests | `ci-core` |
+| `verl_omni/model_merger/**`, `verl_omni/tools/**`, `verl_omni/utils/mfu/**`, `verl_omni/utils/agentic/**` (Boogu merger tests and FLOPs counter run in core; agent-loop and reward-manager imports) | `ci-core` |
 | `verl_omni/trainer/omni/**`, `verl_omni/trainer/config/omni/**`, `tests/special_e2e/*omni*`, `verl_omni/pipelines/qwen3_omni/**`, `verl_omni/pipelines/minicpm/**`, omni e2e scripts | `ci-e2e-omni` |
+| `verl_omni/models/transformers/minicpm_o.py`, `verl_omni/models/transformers/qwen3_tts.py`, `verl_omni/utils/duplex/**` (omni launchers and duplex agent loop) | `ci-e2e-omni` |
 | `verl_omni/trainer/diffusion/**`, `verl_omni/trainer/config/diffusion/**`, `verl_omni/pipelines/**` (qwen3_omni/minicpm changes also select `ci-e2e-omni`), diffusion e2e scripts | `ci-e2e-diffusion` |
-| shared CI/test helpers, package metadata, shared trainer config, or unknown GPU-smoke paths | all groups |
-| outside the smoke's push filter (docs, CPU tests, agent instructions, examples) | none |
+| `verl_omni/__init__.py`, `verl_omni/checkpoint_engine/__init__.py`, `verl_omni/experimental/**`, `verl_omni/models/__init__.py`, `verl_omni/trainer/*`, `verl_omni/trainer/config/**`, `verl_omni/trainer/distillation/**`, `verl_omni/trainer/utils/**`, `verl_omni/utils/__init__.py`, `verl_omni/utils/dataset/**`, `verl_omni/utils/distributed/**`, `verl_omni/utils/logger/**`, `verl_omni/utils/misc/**`, `verl_omni/utils/reward_score/**` (shared trainer core, trainer configs and the reward registry every lane imports; `experimental/**` is CPU-tested only) | all groups |
+| shared CI/test helpers, package metadata, or unknown GPU-smoke paths | all groups |
+| outside the smoke's push filter (docs, CPU tests, agent instructions, examples), `verl_omni/version/**` | none |
 
 Pushes to `main` and `v0.*` still run all groups. If future group definitions
 would require more than 8 GPUs in one `ready-for-ci` run, CI fails closed instead

@@ -16,6 +16,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
 from select_pr_ci_plan import load_workflow_push_filters
 
 
@@ -200,6 +201,29 @@ def test_worker_family_configs_and_rpc_surfaces_select_their_e2e_smoke():
     assert "ci-e2e-omni" in selector.select_group_names(["verl_omni/workers/omni_engine_workers.py"])
     assert "ci-e2e-diffusion" in selector.select_group_names(["verl_omni/workers/config/diffusion/actor.py"])
     assert "ci-e2e-diffusion" in selector.select_group_names(["verl_omni/workers/detach_actor_worker.py"])
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("verl_omni/model_merger/x.py", ["ci-core"]),
+        ("verl_omni/tools/agent_helper/x.py", ["ci-core"]),
+        ("verl_omni/utils/mfu/x.py", ["ci-core"]),
+        ("verl_omni/utils/agentic/x.py", ["ci-core"]),
+        ("verl_omni/models/transformers/qwen3_tts.py", ["ci-e2e-omni"]),
+        ("verl_omni/utils/duplex/x.py", ["ci-e2e-omni"]),
+        ("verl_omni/utils/reward_score/pickscore_reward.py", ["ci-e2e-diffusion"]),
+        ("verl_omni/utils/reward_score/other_reward.py", ["ci-core", "ci-e2e-omni", "ci-e2e-diffusion"]),
+        ("verl_omni/trainer/x.py", ["ci-core", "ci-e2e-omni", "ci-e2e-diffusion"]),
+        ("verl_omni/trainer/config/x.yaml", ["ci-core", "ci-e2e-omni", "ci-e2e-diffusion"]),
+        ("verl_omni/version/x.py", []),
+        ("verl_omni/pipelines/cosmos3/x.py", ["ci-e2e-diffusion"]),
+    ],
+)
+def test_bucket_rules_classify_verl_omni_paths(path, expected):
+    selector = _load_selector()
+
+    assert selector.select_group_names([path]) == expected
 
 
 def test_diffusion_e2e_support_files_select_diffusion_group():
