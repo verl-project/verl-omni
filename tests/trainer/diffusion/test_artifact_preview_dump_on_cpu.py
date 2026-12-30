@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -379,7 +380,8 @@ def test_mixed_preview_shapes_do_not_abort_the_dump(monkeypatch, tmp_path, versi
     assert (tmp_path / "5.jsonl").is_file()
 
 
-def test_v1_queued_export_packs_ragged_previews_and_audio_without_aliasing(tmp_path):
+@pytest.fixture
+def queued_export():
     queued = []
     context = SimpleNamespace(
         global_steps=5,
@@ -387,6 +389,36 @@ def test_v1_queued_export_packs_ragged_previews_and_audio_without_aliasing(tmp_p
         _drain_dump_futures=lambda: None,
         _dump_executor=SimpleNamespace(submit=lambda *args: queued.append(args) or Future()),
     )
+    return context, queued
+
+
+def test_v1_queued_export_owns_audio_in_object_array(tmp_path, queued_export):
+    context, queued = queued_export
+    audios = np.empty(2, dtype=object)
+    audios[0] = torch.ones(1, 8)
+    audios[1] = np.ones((1, 5), dtype=np.float32)
+    V1._dump_generations(
+        context,
+        inputs=["one", "two"],
+        outputs=torch.zeros(2, 1, 3, 4, 4, dtype=torch.uint8),
+        gts=[None, None],
+        scores=[0.0, 0.0],
+        reward_extra_infos_dict={},
+        dump_path=str(tmp_path),
+        media_kind="video",
+        audios=audios,
+        audio_sample_rates=[48_000, 48_000],
+    )
+    audios[0].zero_()
+    audios[1].fill(0)
+    dump, *args = queued[0]
+    first, second = signature(dump).bind(*args).arguments["audios"]
+    torch.testing.assert_close(first, torch.ones(1, 8))
+    np.testing.assert_array_equal(second, np.ones((1, 5), dtype=np.float32))
+
+
+def test_v1_queued_export_packs_ragged_previews_and_audio_without_aliasing(tmp_path, queued_export):
+    context, queued = queued_export
     video_spec = MediaSpec("video", "decoded", "TCHW", fps=24)
     video = torch.arange(2 * 3 * 8 * 8, dtype=torch.int32).reshape(2, 3, 8, 8).to(torch.uint8)
     audio = torch.arange(64, dtype=torch.float32).reshape(1, 64)

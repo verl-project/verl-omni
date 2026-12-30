@@ -24,8 +24,15 @@ from verl_omni.pipelines.rollout_media import MediaArtifact
 
 
 def _map_media(value: Any, convert: Callable[[torch.Tensor | np.ndarray], Any]) -> Any:
-    if isinstance(value, torch.Tensor | np.ndarray):
+    if isinstance(value, torch.Tensor):
         return convert(value)
+    if isinstance(value, np.ndarray):
+        if value.dtype != object:
+            return convert(value)
+        mapped = np.empty_like(value)
+        for index, item in np.ndenumerate(value):
+            mapped[index] = _map_media(item, convert)
+        return mapped
     if isinstance(value, MediaArtifact):
         return replace(value, data=convert(value.data))
     if isinstance(value, list):
