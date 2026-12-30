@@ -88,7 +88,6 @@ def test_merge_branch_streams_full_weights_without_peft_config(monkeypatch):
 
 
 def test_merged_weights_materialized_and_actor_restored(monkeypatch):
-    pytest.importorskip("peft")
     from peft import LoraConfig, get_peft_model
 
     class _Base(torch.nn.Module):

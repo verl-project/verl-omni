@@ -18,11 +18,11 @@ the produced modality from the adapter-declared ``DiffusionIOSpec`` instead of
 inferring it from tensor rank, so a missing declaration is a bug.
 """
 
+import importlib
 from dataclasses import asdict
 
 import pytest
 
-pytest.importorskip("verl_omni.pipelines.model_base")
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec
 
@@ -118,7 +118,7 @@ def test_invalid_named_declarations_are_rejected(artifacts):
 
 @pytest.mark.parametrize(("module", "architecture", "algorithm", "modality"), _PRIMARY_MODALITY)
 def test_registered_pipeline_declares_primary_modality(module, architecture, algorithm, modality):
-    pytest.importorskip(module)
+    importlib.import_module(module)
     cls = VllmOmniPipelineBase.get_class(architecture, algorithm)
     assert cls is not None, f"{architecture}/{algorithm} is not registered"
     spec = getattr(cls, "diffusion_io_spec", None)
@@ -131,7 +131,7 @@ def test_registered_pipeline_declares_primary_modality(module, architecture, alg
 
 @pytest.mark.parametrize(("module", "architecture", "algorithm", "sample_rate"), _JOINT_AUDIO_SAMPLE_RATE)
 def test_joint_pipeline_declares_audio_stream(module, architecture, algorithm, sample_rate):
-    pytest.importorskip(module)
+    importlib.import_module(module)
     cls = VllmOmniPipelineBase.get_class(architecture, algorithm)
     spec = getattr(cls, "diffusion_io_spec", None)
     assert spec is not None

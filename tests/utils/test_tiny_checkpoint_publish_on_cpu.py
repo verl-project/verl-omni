@@ -208,9 +208,6 @@ def test_every_tiny_random_builder_uses_atomic_publish_without_rmtree_on_output(
 
 def test_pickscore_builder_cli_runs_without_pythonpath_and_forces_atomically(tmp_path):
     """Standalone CLI execution resolves checkpoint_publish and atomically swaps files on --force."""
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
-    pytest.importorskip("tokenizers")
 
     script = REPO_ROOT / "tests/special_e2e/build_pickscore_tiny_random.py"
     output = tmp_path / "pickscore-ckpt"
@@ -246,9 +243,6 @@ def test_pickscore_builder_cli_runs_without_pythonpath_and_forces_atomically(tmp
 
 def test_multimodal_qwen3_omni_validator_handles_truncated_config_json(tmp_path):
     """Corrupted config.json returns False instead of raising JSONDecodeError."""
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
-    pytest.importorskip("tokenizers")
 
     from tests.special_e2e.build_qwen3_omni_multimodal_tiny_random import _checkpoint_has_required_mm_token_ids
 
