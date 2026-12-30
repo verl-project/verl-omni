@@ -29,15 +29,14 @@ export RAY_DEDUP_LOGS=0
 
 python3 - <<'PY'
 import torch
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 device = get_device_name()
 print(f"PyTorch {torch.__version__}, CUDA build {torch.version.cuda}, device {device}", flush=True)
 if device == "cuda" and torch.version.cuda is None:
     raise RuntimeError(
-        "The BOOGU smoke test requires CUDA PyTorch. When building the image "
-        "without a GPU, select an explicit uv --torch-backend matching your "
-        "CUDA stack instead of auto."
+        "The BOOGU smoke test requires CUDA PyTorch: install torch from PyPI "
+        "(its wheels are the CUDA builds), not a CPU wheel index."
     )
 if not get_torch_device().is_available():
     raise RuntimeError(f"PyTorch is installed, but no usable {device} device is visible.")
@@ -89,14 +88,9 @@ dummy_test_path=${VAL_FILES:-${DATA_DIR}/test.parquet}
 ENGINE=vllm_omni
 
 if ! python3 -c 'import boogu' >/dev/null 2>&1; then
-    echo "SKIP: the boogu-image package is required for the training-side transformer."
-    echo "Install it with: pip install 'boogu-image @ git+https://github.com/boogu-project/Boogu-Image.git@\$(cat .github/boogu_image_pin.txt)'"
-    if [[ "${BOOGU_REQUIRED:-0}" == "1" ]]; then
-        echo "FAIL: BOOGU_REQUIRED=1 but the boogu-image package is not importable."
-        echo "Check the boogu-image install step in .github/actions/gpu-smoke-prepare/action.yml."
-        exit 1
-    fi
-    exit 5
+    echo "FAIL: the boogu-image package is not importable (the smoke image installs it)."
+    echo "Check the boogu-image install step in .github/actions/gpu-smoke-prepare/action.yml."
+    exit 1
 fi
 
 # The Boogu path has no FA3 requirement; native/SDPA works everywhere and

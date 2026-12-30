@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/22/2026.
+Last updated: 12/28/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -30,8 +30,8 @@ code is the canonical reference.
 A new model needs **three files in one new package** plus **two registry
 hooks**. A run that also trains the text encoder adds
 `ar_training_adapter.py`; see
-[Composite AR training adapter](#composite-ar-training-adapter).  The same adapters work with both the default diffusers + FSDP2
-backend and the optional [VeOmni backend](#53-use-the-veomni-backend-optional) — backend selection is purely a configuration concern.
+[Composite AR training adapter](#composite-ar-training-adapter). The default Diffusers + FSDP2
+backend and the optional [VeOmni backend](#53-use-the-veomni-backend) share the same adapter contract.
 
 ```
 verl_omni/pipelines/<model>_flow_grpo/
@@ -61,7 +61,7 @@ algorithm** (FlowGRPO) but use **different runtimes**:
 | **Rollout** (sampling trajectories) | vllm-omni | `VllmOmniPipelineBase` subclass — runs the SDE loop and returns latents, log-probs, and prompt embeddings. |
 | **Training** (per-step forward + loss) | FSDP + diffusers | `DiffusionModelBase` subclass — re-runs one denoising step per micro-batch slot to compute fresh log-probs for the policy gradient. |
 
-The trainer runtime can also be VeOmni's FSDP2-based DiT trainer; see [§ 5.3](#53-use-the-veomni-backend-optional). The training-adapter contract (`prepare_model_inputs` / `forward_and_sample_previous_step`) is identical on both backends.
+The [VeOmni diffusion engine](#53-use-the-veomni-backend) also calls `prepare_model_inputs` and `forward_and_sample_previous_step`.
 
 ```text
   ┌─────────────────────────┐                ┌──────────────────────────┐
@@ -361,11 +361,15 @@ class MyModel(DiffusionModelBase):
 
 ### 3.1 (Optional) `configure_trainable_params`
 
-Override this hook to selectively set ``requires_grad`` for non-LoRA
-full-weight training.  The engine calls it after module build, before
-FSDP wrapping, when ``lora_rank=0``.  When LoRA is enabled this hook
-is **not** called — ``requires_grad`` is managed by the LoRA adapter
-instead.  The default is a no-op (all params trainable).
+For full fine-tuning, Diffusers and VeOmni call
+`configure_trainable_params` after building the model and before sharding it.
+The default hook leaves the model unchanged. Override it to freeze layers
+with `requires_grad_(False)`. With LoRA, the adapter controls which parameters
+are trainable and the engines skip this hook.
+
+A frozen layer can still apply dropout during training. To keep a submodule
+in evaluation mode, call its `eval()` method in `configure_train_mode`. Both
+engines call this hook after `module.train()`.
 
 ### 3.2 `build_scheduler` and `set_timesteps`
 
@@ -390,8 +394,9 @@ inputs. The typical steps are:
 1. Slice `latents[:, step]` and `timesteps[:, step]` for the current
    denoising step.
 2. Apply per-model timestep rescaling.
-3. Convert padded prompt embeddings + mask to whatever format your
-   transformer expects.
+3. Both engines restore nested prompt embeddings and masks to dense tensors
+   before calling the adapter. Convert them to the format your transformer
+   expects. Handle missing prompts and masks as `None` when your model supports them.
 4. Build the **positive** input dict and, if CFG is enabled, the
    **negative** input dict (same latent + timestep, negative text
    features).
@@ -679,6 +684,13 @@ and
    output with `split_diffusion_output_by_request` when the input was a
    `DiffusionRequestBatch`.
 
+Declare `uses_seed_groups = True` on a pipeline, and on a loss, that is only valid
+with `rollout.seed_group_size` (V1 sync). Groups are refused with any other pipeline or loss. Training requests share `extra_args.initial_seed`
+within a group. Use it for initial noise, derive a separate stream for any shared
+window, and reserve each request's `seed` for branch noise. Validation is ungrouped.
+Reject batches with `initial_seed` on only some requests or conflicting grouped
+SDE settings before using the first row. Seeds and sampled steps may differ.
+
 For launch knobs and measured speedups, see
 [`rollout_batching.md`](../start/rollout_batching.md).
 
@@ -763,12 +775,13 @@ collapse.
 (53-use-the-veomni-backend-optional)=
 ### 5.3 Use the VeOmni Backend
 
-Backend selection is **orthogonal** to model integration: the adapters you wrote in Steps 3–4 work unchanged regardless of whether the actor runs on the default diffusers + FSDP2 engine or on [VeOmni](https://github.com/ByteDance-Seed/VeOmni). Switching is a configuration concern handled by a few Hydra overrides at launch time.
+Select [VeOmni](https://github.com/ByteDance-Seed/VeOmni) in the launcher. Check whether the native transformer expects the same inputs and exposes the same LoRA targets as its Diffusers counterpart.
+Keep any differences in the model's pipeline package. For example, MiniMax H3 packs audio and video rows for [native replay](../../verl_omni/pipelines/minimax_h3_flow_grpo/veomni.py) and splits fused LoRA projections during [weight synchronization](../../verl_omni/pipelines/minimax_h3_flow_grpo/weight_sync.py).
 
 #### What VeOmni reuses from your model adapter
 
-- `DiffusionModelBase` subclass (Step 3) — used verbatim. The VeOmni engine calls the same `prepare_model_inputs` / `forward_and_sample_previous_step` contract.
-- `VllmOmniPipelineBase` subclass (Step 4) — used verbatim. Rollout always runs in vllm-omni, independent of the actor backend.
+- `DiffusionModelBase` subclass (Step 3) — select the replay path from the transformer passed to the adapter. Run the forward through the outer wrapper.
+- `VllmOmniPipelineBase` subclass (Step 4) — rollout runs in vLLM-Omni with either actor backend.
 - `FlowMatchSDEDiscreteScheduler` (Step 3.1) — used verbatim.
 
 #### What VeOmni requires that diffusers does not
@@ -786,7 +799,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.actor.strategy=veomni \
     actor_rollout_ref.actor.veomni_config.strategy=veomni \
     actor_rollout_ref.ref.veomni_config.strategy=veomni \
-    ...  # everything else identical to your diffusers/FSDP2 recipe
+    ...  # model and training overrides
 ```
 
 See [`examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh`](../../examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh) for a complete VeOmni recipe that mirrors [`run_qwen_image_ocr.sh`](../../examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr.sh) line-for-line — the diff is only the engine-selection fields. Install instructions for VeOmni alongside vLLM are in [`docs/start/engine_backends.md`](../start/engine_backends.md#installing-veomni-alongside-vllm).

@@ -24,7 +24,13 @@ from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
 )
-from verl_omni.trainer.main_omni import RayTrainerTaskRunner, get_ray_trainer_cls, uses_v1_trainer
+from verl_omni.trainer.main_omni import (
+    OmniTaskRunnerV1,
+    RayTrainerTaskRunner,
+    get_ray_trainer_cls,
+    run_omni,
+    uses_v1_trainer,
+)
 from verl_omni.trainer.omni.ray_omni_trainer import OmniDirectPreferenceRayTrainer
 
 
@@ -70,16 +76,33 @@ class TestUsesV1Trainer:
         assert uses_v1_trainer(config) is expected
 
 
+class TestRunOmni:
+    @pytest.mark.parametrize("self_teacher", [False, True], ids=["no-self-distillation", "self-distillation"])
+    def test_v1_runs_route_through_the_omni_task_runner(self, monkeypatch, self_teacher):
+        launched = {}
+        monkeypatch.setattr(
+            "verl_omni.trainer.main_omni.launch_ray_task_runner",
+            lambda config, task_runner_class, **kwargs: launched.update(runner=task_runner_class),
+        )
+        config = _make_config(
+            algorithm={"sample_source": "online", "trainer_type": "policy_gradient"},
+            distillation={"enabled": self_teacher, "self_teacher": {"enabled": self_teacher}},
+        )
+
+        run_omni(config)
+
+        # The omni data actor is spawned by OmniTaskRunnerV1 alone, whatever the distillation settings.
+        assert launched["runner"] is OmniTaskRunnerV1
+        assert config.trainer.use_v1 is True
+
+
 class TestGetRayTrainerCls:
     def test_policy_gradient_returns_policy_gradient_trainer(self):
         config = _make_config(algorithm={"trainer_type": "policy_gradient"})
         assert get_ray_trainer_cls(config) is PolicyGradientRayTrainer
 
     def test_composite_policy_gradient_trainer_type_returns_composite_trainer(self):
-        config = _make_config(
-            algorithm={"trainer_type": "composite_policy_gradient"},
-            actor_rollout_ref={"model": {"train_ar": True}},
-        )
+        config = _make_config(algorithm={"trainer_type": "composite_policy_gradient"})
         assert get_ray_trainer_cls(config) is CompositePolicyGradientRayTrainer
 
     def test_direct_preference_omni_returns_omni_trainer(self):
@@ -186,7 +209,7 @@ class TestLoadTokenizerAndProcessor:
         mock_model_config.tokenizer = "tokenizer"
         mock_model_config.get_processor.return_value = "processor"
         monkeypatch.setattr(
-            "verl.utils.config.omega_conf_to_dataclass",
+            "verl.utils.misc.config.omega_conf_to_dataclass",
             lambda _cfg: mock_model_config,
         )
 

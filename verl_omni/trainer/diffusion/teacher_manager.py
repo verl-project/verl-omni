@@ -20,7 +20,7 @@ from omegaconf import DictConfig
 from verl import DataProto
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.base import WorkerGroup
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import _to_diffusion_worker_tensordict
 from verl_omni.workers.config.diffusion import DiffusionDistillationConfig, DiffusionDistillationTeacherModelConfig

@@ -56,7 +56,7 @@ def npu_omni_config(tmp_path_factory):
     import torch
     import torch_npu  # noqa: F401
     from hydra import compose, initialize_config_dir
-    from omegaconf import open_dict
+    from omegaconf import OmegaConf, open_dict
 
     from tests.special_e2e.build_qwen3_omni_tiny_random import ensure_tiny_qwen3_omni_checkpoint
 
@@ -158,6 +158,7 @@ def npu_omni_config(tmp_path_factory):
         config.agentic_image_gen.force_first_end_step = 200
         config.agentic_image_gen.force_reflection_after_judge = False
         config.agentic_image_gen.e2e_root = str(run_root)
+    OmegaConf.resolve(config)
 
     previous_device_name = os.environ.get("DEVICE_NAME")
     os.environ["DEVICE_NAME"] = "npu"

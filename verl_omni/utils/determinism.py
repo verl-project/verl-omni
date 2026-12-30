@@ -22,7 +22,7 @@ from typing import Any
 from hydra.errors import InstantiationException
 from omegaconf import OmegaConf, open_dict
 from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 _MISSING = object()
 _POLICY_ENV_KEYS = ("VERL_FULL_DETERMINISM", "PYTHONHASHSEED", *BATCH_INVARIANT_ENV)
@@ -61,7 +61,7 @@ def _engine_nodes(config: Any) -> list[tuple[str, str, Any, bool]]:
                 "trainer.determinism.enable=true does not support the Megatron engine; "
                 "use an FSDP or VeOmni engine configuration."
             )
-        for engine in ("fsdp_config", "veomni_config"):
+        for engine in ("fsdp_config", "veomni_config", "veomni"):
             node = OmegaConf.select(config, f"actor_rollout_ref.{role}.{engine}", default=None)
             if node is not None:
                 engines.append((role, engine, node, diffusion))

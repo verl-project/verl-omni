@@ -170,20 +170,17 @@ def _workflow_steps() -> list[dict[str, Any]]:
 
 @pytest.fixture
 def shell_tools_available() -> None:
-    if shutil.which("jq") is None:
-        if os.environ.get("CI"):
-            pytest.fail("jq must be installed in CI to exercise drop-ci-labels.yml")
-        pytest.skip("jq is required to exercise drop-ci-labels.yml")
-    gnu_date = subprocess.run(
-        ["date", "-u", "-d", "Tue, 22 Dec 2026 14:00:10 GMT", "+%Y-%m-%dT%H:%M:%SZ"],
+    assert shutil.which("jq") is not None, "drop-ci-labels.yml needs jq on PATH"
+    # GNU date parses an HTTP date with -d; BSD date rejects the flag.
+    probe = subprocess.run(
+        ["date", "-u", "-d", "Thu, 01 Jan 1970 00:00:00 GMT", "+%Y-%m-%dT%H:%M:%SZ"],
         capture_output=True,
         text=True,
         check=False,
     )
-    if gnu_date.returncode != 0 or gnu_date.stdout.strip() != "2026-12-22T14:00:10Z":
-        if os.environ.get("CI"):
-            pytest.fail("GNU date -d must be installed in CI to exercise drop-ci-labels.yml")
-        pytest.skip("GNU date -d is required to exercise drop-ci-labels.yml")
+    assert probe.returncode == 0 and probe.stdout.strip() == "1970-01-01T00:00:00Z", (
+        "drop-ci-labels.yml needs GNU coreutils date on PATH (BSD date rejects -d)"
+    )
 
 
 def _run_step(
@@ -436,13 +433,16 @@ def test_step2_closed_cancels_all_pr_runs_and_protects_open_siblings(
 @pytest.mark.parametrize(
     ("live_labels", "expected_cancelled", "expect_runs_queried"),
     [
-        (["documentation", "bug"], [401, 402, 403], True),
-        (["L3-nightly-ci"], [401], True),
-        (["ci-doc"], [401, 402], True),
-        (["ready-for-ci"], [402], True),
-        (["ci-core"], [402], True),
-        (["ci-core", "ci-npu-e2e"], [402], True),
-        (["ready-for-ci", "L3-nightly-ci"], [], False),
+        (["documentation", "bug"], [401, 402, 403, 404], True),
+        (["L3-nightly-ci"], [401, 404], True),
+        (["ci-doc"], [401, 402, 404], True),
+        (["ready-for-ci"], [402, 404], True),
+        (["ci-core"], [402, 404], True),
+        (["ci-core", "ci-npu-e2e"], [402, 404], True),
+        (["ready-for-ci", "L3-nightly-ci"], [404], True),
+        (["L4-npu-ci"], [401, 402], True),
+        (["ready-for-ci", "L4-npu-ci"], [402], True),
+        (["ready-for-ci", "L3-nightly-ci", "L4-npu-ci"], [], False),
     ],
 )
 def test_step2_unlabeled_converges_from_live_labels(
@@ -456,6 +456,9 @@ def test_step2_unlabeled_converges_from_live_labels(
         _make_run(401, path=".github/workflows/pr-ci.yml", head_sha="sha-new", created_at="2026-12-22T14:00:09Z"),
         _make_run(402, path=".github/workflows/l3_nightly.yml", head_sha="sha-new", created_at="2026-12-22T14:00:07Z"),
         _make_run(403, path=".github/workflows/sanity.yml", head_sha="sha-new", created_at="2026-12-22T14:00:06Z"),
+        _make_run(
+            404, path=".github/workflows/l4_convergence.yml", head_sha="sha-new", created_at="2026-12-22T14:00:08Z"
+        ),
         _make_run(406, path=".github/workflows/pr-ci.yml", head_sha="sha-new", created_at="2026-12-22T14:00:15Z"),
         _make_run(407, path=".github/workflows/pr-ci.yml", head_sha="sha-sib", created_at="2026-12-22T14:00:05Z"),
     ]
@@ -490,7 +493,7 @@ def test_step2_unlabeled_converges_from_live_labels(
             {
                 "state": "open",
                 "head": {"sha": "sha-new"},
-                "labels": [{"name": "ready-for-ci"}, {"name": "L3-nightly-ci"}],
+                "labels": [{"name": "ready-for-ci"}, {"name": "L3-nightly-ci"}, {"name": "L4-npu-ci"}],
             },
             [],
         ),
@@ -499,14 +502,21 @@ def test_step2_unlabeled_converges_from_live_labels(
             "unlabeled",
             {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
             {"state": "open", "head": {"sha": "sha-new"}, "labels": [{"name": "ci-core"}]},
-            [412],
+            [412, 414],
         ),
         (
             "unlabeled-restored-l3-only",
             "unlabeled",
             {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
             {"state": "open", "head": {"sha": "sha-new"}, "labels": [{"name": "L3-nightly-ci"}]},
-            [411],
+            [411, 414],
+        ),
+        (
+            "unlabeled-restored-l4-only",
+            "unlabeled",
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": []},
+            {"state": "open", "head": {"sha": "sha-new"}, "labels": [{"name": "L4-npu-ci"}]},
+            [411, 412],
         ),
         (
             "unlabeled-head-moved",
@@ -544,6 +554,9 @@ def test_step2_pre_cancel_live_recheck_prevents_stale_cancellation(
         _make_run(411, path=".github/workflows/pr-ci.yml", head_sha="sha-new", created_at="2026-12-22T14:00:10Z"),
         _make_run(412, path=".github/workflows/l3_nightly.yml", head_sha="sha-new", created_at="2026-12-22T14:00:10Z"),
         _make_run(413, path=".github/workflows/sanity.yml", head_sha="sha-new", created_at="2026-12-22T14:00:10Z"),
+        _make_run(
+            414, path=".github/workflows/l4_convergence.yml", head_sha="sha-new", created_at="2026-12-22T14:00:10Z"
+        ),
     ]
     proc, calls = _run_step(
         tmp_path / name,

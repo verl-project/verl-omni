@@ -26,8 +26,8 @@ import transfer_queue as tq
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 from verl.experimental.agent_loop import get_trajectory_info
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ
-from verl.utils.ray_utils import auto_await
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop.diffusion_agent_loop import (
     DiffusionAgentLoopWorker,
@@ -152,7 +152,7 @@ def _raise_reward_failure(errors: list[BaseException]) -> None:
                 raise error
 
 
-def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef]) -> None:
+def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef], timeout: float | None = None) -> None:
     """Wait for submitted RPCs even if submitting a later one fails."""
     refs = []
     try:
@@ -160,8 +160,8 @@ def wait_for_agent_rpcs(requests: Iterable[ray.ObjectRef]) -> None:
             refs.append(request)
     finally:
         if refs:
-            ray.wait(refs, num_returns=len(refs))
-    ray.get(refs)
+            ray.wait(refs, num_returns=len(refs), timeout=timeout)
+    ray.get(refs, timeout=timeout)
 
 
 @ray.remote
@@ -296,6 +296,9 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         try:
             config = self.rollout_config
             n = config.val_kwargs.n if trajectory["validate"] else config.n
+            group_size = None if trajectory["validate"] else getattr(config, "seed_group_size", None)
+            if group_size is not None and rollout_base_seed is None:
+                rollout_base_seed = secrets.randbits(63)
             for session_id in range(n):
                 run_sampling_params = dict(sampling_params)
                 if trajectory["validate"]:
@@ -303,6 +306,12 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                         run_sampling_params["seed"] = derive_validation_seed(run_sampling_params["seed"], session_id)
                     elif n > 1:
                         run_sampling_params["seed"] = secrets.randbits(63)
+                elif group_size is not None:
+                    offset = prompt_index * n
+                    run_sampling_params["seed"] = derive_rollout_seed(rollout_base_seed, 2 * (offset + session_id))
+                    run_sampling_params["initial_seed"] = derive_rollout_seed(
+                        rollout_base_seed, 2 * (offset + session_id // group_size) + 1
+                    )
                 elif rollout_base_seed is not None:
                     # Seed from the position among the step's prompts (v0
                     # semantics): each worker only sees a chunk of the batch, so
@@ -340,7 +349,7 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 logger.error("Session failed for uid=%s", uid, exc_info=error)
             # One put per prompt group instead of one per session: every TQ put
             # is a ZMQ roundtrip carrying the full image payload, and the
-            # replay buffer waits for the whole group anyway, so per-session
+            # data actor waits for the whole group anyway, so per-session
             # puts serialize the gen tail (64 -> 16 puts at rollout.n=4).
             if successes:
                 group_version = await self._write_trajectories_to_tq(
@@ -377,16 +386,21 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         **kwargs,
     ) -> _InternalDiffusionAgentLoopOutput:
         """Run one diffusion agent loop session; the TQ write is batched per prompt."""
-        return await super()._run_agent_loop(
+        output = await super()._run_agent_loop(
             sampling_params,
             agent_name=agent_name,
             validate=trajectory["validate"] if trajectory else False,
             **kwargs,
         )
+        if "initial_seed" in sampling_params:
+            output.extra_fields["initial_seed"] = sampling_params["initial_seed"]
+        return output
 
     @staticmethod
     def _trajectory_metadata(extra: dict[str, Any], min_step: int | None, max_step: int | None) -> dict[str, Any]:
         metadata: dict[str, Any] = {}
+        if "initial_seed" in extra:
+            metadata["initial_seed"] = extra["initial_seed"]
         if "img_shapes" in extra:
             metadata["img_shapes"] = extra["img_shapes"]
         if (reward_extra_info := extra.get("reward_extra_info")) is not None:

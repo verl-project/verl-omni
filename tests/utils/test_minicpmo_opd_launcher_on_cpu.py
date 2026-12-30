@@ -54,7 +54,7 @@ def test_wrapper_requires_student_and_teacher_checkpoints():
 def test_wrapper_adds_the_distillation_group_to_the_gspo_base():
     text = _active_text()
     assert "examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh" in text
-    assert "actor_rollout_ref.model.use_remove_padding=false" in text
+    assert "actor_rollout_ref.model.use_remove_padding=true" in text
     assert "distillation.enabled=true" in text
     assert "distillation.teacher_models.teacher_model.inference.name=vllm_omni" in text
     assert 'distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size="${TEACHER_TP}"' in text
@@ -110,11 +110,11 @@ def test_gsm8k_branch_relies_on_verls_builtin_reward():
     assert "reward.custom_reward_function.name=" not in branch
 
 
-def test_gsm8k_branch_sizes_windows_and_chunks_for_the_unpacked_path():
-    # use_remove_padding=false (set by this wrapper) makes the log-prob and
-    # update passes materialize dense bsz x response_len x vocab tensors; with
-    # the base recipe's AVQA windows and 20480-token chunks a GSM8K batch
-    # builds 30+ GiB tensors and OOMs. The branch must ship sized windows,
+def test_gsm8k_branch_sizes_windows_and_chunks_for_the_packed_path():
+    # use_remove_padding=true (set by this wrapper) keeps the log-prob and
+    # update passes at chunk_tokens x vocab tensors; with the base recipe's
+    # 20480-token chunks a GSM8K batch builds 30+ GiB tensors and OOMs. The
+    # branch must ship sized windows,
     # reduced chunk budgets, and matching teacher windows.
     branch = _branch("gsm8k")
     for arg in (

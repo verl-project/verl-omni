@@ -19,7 +19,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 from tensordict import NonTensorData, NonTensorStack, TensorDict
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop import composite_agent_loop_tq
 from verl_omni.agent_loop.composite_agent_loop_tq import (
@@ -225,16 +225,23 @@ async def test_run_prompt_writes_ar_side_rows_and_trace_major_diffusion_sessions
 
 
 @pytest.mark.asyncio
-async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
+@pytest.mark.parametrize("clear_fails", [False, True])
+async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch, clear_fails):
     worker = _make_worker(monkeypatch)
     status_tags = []
     started = []
     sibling_finished = []
+    cleared = []
 
     async def fake_kv_put(*, key, partition_id, tag):
         if tag["status"] == "failure":
             assert sibling_finished == ["done"]
         status_tags.append(tag["status"])
+
+    def fake_kv_clear(*, keys, partition_id):
+        cleared.append((list(keys), partition_id))
+        if clear_fails:
+            raise RuntimeError("clear failed")
 
     async def fake_run_agent_loop(self, sampling_params, **kwargs):
         del self, sampling_params, kwargs
@@ -248,8 +255,9 @@ async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
 
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", fake_kv_clear)
 
-    await worker._run_prompt(
+    prompt = worker._run_prompt(
         {"uid": "p0", "agent_name": "composite_single_turn_agent"},
         {},
         validate=False,
@@ -260,8 +268,15 @@ async def test_run_prompt_marks_failure_when_a_trace_raises(monkeypatch):
         global_steps=None,
     )
 
+    if clear_fails:
+        with pytest.raises(RuntimeError, match="clear failed"):
+            await prompt
+    else:
+        await prompt
+
     assert status_tags == ["running", "failure"]
     assert sibling_finished == ["done"]
+    assert cleared == [(["p0_0_0", "p0_1_0"], "train")]
     worker.raise_if_reward_failed()
 
 
@@ -294,6 +309,7 @@ async def test_named_streaming_records_fatal_reward_failure(monkeypatch):
 
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     monkeypatch.setattr(composite_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    monkeypatch.setattr(composite_agent_loop_tq.tq, "kv_clear", lambda **kwargs: None)
 
     await worker._run_prompt(
         {"uid": "p0", "agent_name": "composite_single_turn_agent"},
@@ -357,7 +373,7 @@ async def test_run_prompt_clears_ar_rows_when_diffusion_write_fails(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_run_prompt_raises_when_ar_clear_fails(monkeypatch):
+async def test_run_prompt_raises_when_failure_clear_fails(monkeypatch):
     worker = _make_worker(monkeypatch)
     status_tags = []
 

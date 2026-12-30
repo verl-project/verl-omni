@@ -21,6 +21,7 @@ and cannot share a pytest process with other files).
 import asyncio
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
@@ -30,20 +31,18 @@ import ray
 import torch
 import transfer_queue as tq
 from hydra import compose, initialize_config_dir
-from omegaconf import OmegaConf
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 from verl import DataProto
-from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from tests.agent_loop.test_composite_agent_loop_tq_on_cpu import _ar_output, _diffusion_output, _worker_cls
+from tests.trainer.diffusion.test_v1_streaming_dataloader_on_cpu import _make_actor, _sample
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager, OmniRewardLoopWorker
 from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor
 from verl_omni.trainer.diffusion.diffusion_metric_utils import compute_reward_extra_metrics_diffusion
 from verl_omni.trainer.diffusion.v1 import tq_utils
-from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.workers.config.reward import RewardModelSpec, parse_reward_model_config
 
@@ -112,7 +111,10 @@ def test_reward_extra_info_survives_tq_metric_read():
 
 
 def test_prompt_with_failed_cleanup_never_reaches_the_batch(monkeypatch):
-    """Replace a composite prompt whose rows could not be cleared, and keep the healthy one."""
+    """With drop_incomplete_groups enabled, replace the failed prompt and keep the healthy one.
+
+    Ray startup dominates this test, but a real queue verifies which rows survive a partial write.
+    """
     put, clear = tq.async_kv_batch_put, tq.async_kv_clear
 
     async def fail_second_diffusion_put(*, keys, **kwargs):
@@ -142,8 +144,13 @@ def test_prompt_with_failed_cleanup_never_reaches_the_batch(monkeypatch):
             prompt={"gen_batch_seq": 0, "index": index},
         )
 
+    refill_calls = []
+
     def refill(num_prompts):
-        asyncio.run(write(2))
+        refill_calls.append(num_prompts)
+        if num_prompts == 1:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(asyncio.run, write(2)).result(timeout=30)
         return num_prompts
 
     ray.init(address="local", num_cpus=4, num_gpus=0, include_dashboard=False)
@@ -156,18 +163,12 @@ def test_prompt_with_failed_cleanup_never_reaches_the_batch(monkeypatch):
         asyncio.run(write(1))
         assert "p0_0_0" in tq.kv_list()["train"]
 
-        trainer = object.__new__(PolicyGradientDiffusionTrainerV1Sync)
-        trainer.config = OmegaConf.create(
-            {"reward": {}, "trainer": {"v1": {"sampler": {"drop_incomplete_groups": True}}}}
-        )
-        trainer.global_steps = 1
-        trainer.replay_buffer = ReplayBuffer("sync", {}, None, "drop", {}, poll_interval=0.05)
-        trainer._add_prompts_to_generate = refill
-        batch, metrics = trainer._sample_training_batch(2)
-
-        assert batch.keys == ["p1_0_0", "p1_1_0", "p2_0_0", "p2_1_0"]
+        actor = _make_actor(refill=refill, train_batch_size=2, drop_incomplete_groups=True)
+        batch, metrics, _ = _sample(actor, batch_size=2)
+        assert refill_calls == [2, 1]
+        assert sorted(batch.keys) == ["p1_0_0", "p1_1_0", "p2_0_0", "p2_1_0"]
         assert metrics["training/rollout_failure/refilled_prompts"] == 1
-        assert sorted(tq.kv_list()["train"]) == batch.keys
+        assert sorted(tq.kv_list()["train"]) == sorted(batch.keys)
     finally:
         tq.close()
 

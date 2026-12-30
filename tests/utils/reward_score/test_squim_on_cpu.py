@@ -19,13 +19,11 @@ import numpy as np
 import pytest
 import torch
 
+import verl_omni.utils.reward_score.scorers.squim as squim
+
 # A deterministic non-silent waveform: pure silence short-circuits to the
 # floor score before the (stubbed) model runs.
 _WAVE = np.linspace(-0.5, 0.5, 1600, dtype=np.float32)
-
-pytest.importorskip("torchaudio")
-
-import verl_omni.utils.reward_score.scorers.squim as squim  # noqa: E402
 
 
 class _StubModel:

@@ -1,6 +1,6 @@
 # Offline diffusion model publishing
 
-Last updated: 12/18/2026
+Last updated: 12/24/2026
 
 `verl_omni.model_merger` converts an existing FSDP actor checkpoint into a local
 transformer or self-contained inference pipeline. It follows verl's
@@ -272,11 +272,20 @@ external `lora_adapter_path` that used them would be fused with the wrong scale.
 
 The manifest `lora_fusion` record lists the adapter, `r`, `lora_alpha`, scaling,
 base-weight source, fused modules and excluded adapters, and the source
-fingerprint includes `lora_train_meta.json`. VeOmni LoRA checkpoints are not
+fingerprint includes `lora_train_meta.json`. For VeOmni LoRA checkpoints, only
+adapter export from a LoRA-only save is
 supported. See [RFC #675](https://github.com/verl-project/verl-omni/issues/675).
 For adapter export, rank and alpha come from `lora_train_meta.json`, target
 modules are inferred from the weights, and named adapters must share the saved
-configuration. RS-LoRA and per-layer rank/alpha patterns are not supported.
+configuration. RS-LoRA and per-layer rank/alpha patterns are not supported. The
+VeOmni diffusion engine refuses to start from an adapter that uses them, trains
+biases or has a fractional `lora_alpha`.
+
+The exported `adapter_config.json` does not record `exclude_modules`. The adapter
+gives the same output, but further training from it also trains the excluded
+layers unless you add `exclude_modules` back to that file. A MiniMax H3 adapter
+trained with VeOmni keeps VeOmni's module names (`dit.blocks.0.attn.qkv_proj`,
+`mlp.fc1`), so only VeOmni can load it, not Diffusers or vLLM-Omni.
 
 ## Verification and failure semantics
 

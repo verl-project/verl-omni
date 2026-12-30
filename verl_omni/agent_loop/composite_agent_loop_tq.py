@@ -28,7 +28,7 @@ import ray
 import torch
 import transfer_queue as tq
 from tensordict import NonTensorData, TensorDict
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 from verl_omni.agent_loop.composite_agent_loop import CompositeAgentLoopWorker, _config_to_sampling_dict
 from verl_omni.agent_loop.diffusion_agent_loop_tq import (
@@ -245,7 +245,11 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 self._fatal_reward_error = (error_type, str(e))
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+            diffusion_keys = [f"{uid}_{session_id}_0" for session_id in range(trace_count * images_per_trace)]
+            try:
+                tq.kv_clear(keys=diffusion_keys, partition_id=partition_id)
+            finally:
+                await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
             return
         # Cancellation waits for the whole write, so it cannot leave part of a prompt's rows behind.
         await await_owned(

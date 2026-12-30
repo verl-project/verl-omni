@@ -27,7 +27,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.base import EngineRegistry
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
@@ -159,4 +159,5 @@ def test_nft_engine_runs_art_at_cached_states_without_a_reference_forward(monkey
     assert engine.module.weights["current"].grad.abs().item() > 0
     assert engine.module.weights["old"].grad is None
     engine.disable_adapter.assert_not_called()
-    engine._set_adapter.assert_called_once_with("default")
+    engine._set_adapter.assert_not_called()
+    assert engine.module.active == "current"
