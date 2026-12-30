@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd -- "${SCRIPT_DIR}/../.." && pwd)
+SCRIPT_DIR=$(CDPATH="" cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+REPO_ROOT=$(CDPATH="" cd -P -- "${SCRIPT_DIR}/../.." && pwd -P)
 cd "${REPO_ROOT}"
 
 OUTPUT_ROOT=${OUTPUT_ROOT:-tests/convergence/outputs/l4_convergence}
-export OUTPUT_ROOT="$(realpath -m "${OUTPUT_ROOT}")"
 
 # L4 cases run on the 8-accelerator CI runner (L20x8 / linux-aarch64-a2b4-8).
 REQUIRED_GPUS=8
@@ -198,7 +197,10 @@ if [[ "${VERIFY_REPORTS}" -eq 1 ]]; then
     exit 0
 fi
 
-mkdir -p "${OUTPUT_ROOT}"
+mkdir -p -- "${OUTPUT_ROOT}"
+case ${OUTPUT_ROOT} in /*) ;; *) OUTPUT_ROOT="./${OUTPUT_ROOT}" ;; esac
+OUTPUT_ROOT="$(CDPATH="" cd -P -- "${OUTPUT_ROOT}" && pwd -P)"
+export OUTPUT_ROOT
 ray stop --force || true
 
 failed=0

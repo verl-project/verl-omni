@@ -19,6 +19,7 @@ from . import (
     cosmos3_flow_grpo,
     diffusers_generic,
     flux_dance_grpo,
+    ltx2_diffusion_art,
     ltx2_flow_grpo,
     ltx2_omni_nft,
     minicpm,
@@ -29,6 +30,7 @@ from . import (
     qwen3_omni,
     qwen3_tts,
     qwen_image_21_diffusion_nft,
+    qwen_image_21_flow_grpo,
     qwen_image_diffusion_art,
     qwen_image_diffusion_nft,
     qwen_image_dpo,
@@ -50,6 +52,7 @@ from .boogu_image_flow_grpo import *  # noqa: F401, F403
 from .cosmos3_flow_grpo import *  # noqa: F401, F403
 from .diffusers_generic import *  # noqa: F401, F403
 from .flux_dance_grpo import *  # noqa: F401, F403
+from .ltx2_diffusion_art import *  # noqa: F401, F403
 from .ltx2_flow_grpo import *  # noqa: F401, F403
 from .ltx2_omni_nft import *  # noqa: F401, F403
 from .minicpm import *  # noqa: F401, F403
@@ -60,6 +63,7 @@ from .minimax_h3_image_flow_grpo import *  # noqa: F401, F403
 from .qwen3_omni import *  # noqa: F401, F403
 from .qwen3_tts import *  # noqa: F401, F403
 from .qwen_image_21_diffusion_nft import *  # noqa: F401, F403
+from .qwen_image_21_flow_grpo import *  # noqa: F401, F403
 from .qwen_image_diffusion_art import *  # noqa: F401, F403
 from .qwen_image_diffusion_nft import *  # noqa: F401, F403
 from .qwen_image_dpo import *  # noqa: F401, F403
@@ -78,6 +82,7 @@ from .wan22_dance_grpo import *  # noqa: F401, F403
 __all__ = list(qwen3_omni.__all__)
 __all__ += list(qwen3_tts.__all__)
 __all__ += list(qwen_image_21_diffusion_nft.__all__)
+__all__ += list(qwen_image_21_flow_grpo.__all__)
 __all__ += list(qwen_image_flow_grpo.__all__)
 __all__ += list(qwen_image_diffusion_nft.__all__)
 __all__ += list(qwen_image_diffusion_art.__all__)
@@ -85,6 +90,7 @@ __all__ += list(qwen_image_mix_grpo.__all__)
 __all__ += list(bagel_flow_grpo.__all__)
 __all__ += list(ltx2_flow_grpo.__all__)
 __all__ += list(ltx2_omni_nft.__all__)
+__all__ += list(ltx2_diffusion_art.__all__)
 __all__ += list(minicpm.__all__)
 __all__ += list(minimax_h3_diffusion_nft.__all__)
 __all__ += list(minimax_h3_flow_grpo.__all__)

@@ -19,10 +19,7 @@ import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
-pytest.importorskip("soundfile")
-pytest.importorskip("PIL")
-
-from verl_omni.utils.dataset.omni_rl_datasets import (  # noqa: E402
+from verl_omni.utils.dataset.omni_rl_datasets import (
     MiniCPMORLHFDataset,
     QwenOmniRLHFDataset,
     _load_minicpm_audio,
@@ -101,7 +98,6 @@ def test_minicpm_loader_returns_no_media_for_text_only_rows():
 
 
 def test_minicpm_loader_decodes_video_blocks(tmp_path):
-    pytest.importorskip("av")
     video_path = _video_clip(tmp_path)
     messages = [{"role": "user", "content": [{"type": "video", "video": str(video_path)}]}]
     images, videos, audios = MiniCPMORLHFDataset._process_multi_modal_info(messages, image_patch_size=14, config=None)
@@ -165,12 +161,10 @@ def test_minicpm_loader_resamples_to_the_configured_rate(tmp_path):
 
 
 def test_qwen_dataset_keeps_qwen_resolution_order():
-    # QwenOmniRLHFDataset still delegates to qwen_omni_utils (skipped when the
-    # extra is absent); its patch lives in that method, not in a shared base.
-    try:
-        import qwen_omni_utils  # noqa: F401
-    except ImportError:
-        pytest.skip("qwen-omni-utils not installed")
+    # QwenOmniRLHFDataset still delegates to qwen_omni_utils (installed by the
+    # audio extra); its patch lives in that method, not in a shared base.
+    import qwen_omni_utils  # noqa: F401
+
     messages = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
     images, videos, audios = QwenOmniRLHFDataset._process_multi_modal_info(messages, image_patch_size=14, config=None)
     # Newer qwen_omni_utils returns None instead of [] for absent modalities.

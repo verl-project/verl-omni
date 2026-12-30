@@ -21,9 +21,41 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from tensordict import TensorDict
+from verl.workers.config.optimizer import FSDPOptimizerConfig
 from verl.workers.engine.base import EngineRegistry
 
+from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.workers.engine.fsdp import diffusers_impl
+
+
+class _GroupedAdapter(DiffusionModelBase):
+    @classmethod
+    def get_optimizer_param_groups(cls, module, model_config):
+        return [{"params": [module.weight]}, {"params": [module.bias], "lr": 0.02}]
+
+
+@pytest.mark.parametrize("strategy,use_orig_params", [("fsdp2", False), ("fsdp", True), ("fsdp", False)])
+def test_optimizer_param_groups(strategy, use_orig_params):
+    module = torch.nn.Linear(2, 1)
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        engine_config=SimpleNamespace(strategy=strategy, use_orig_params=use_orig_params),
+        optimizer_config=FSDPOptimizerConfig(lr=0.01),
+    )
+    build = diffusers_impl.DiffusersFSDPEngine._build_optimizer
+    with patch.object(DiffusionModelBase, "get_class", return_value=DiffusionModelBase):
+        default = build(engine, module)
+    assert len(default.param_groups) == 1
+    assert default.param_groups[0]["params"] == list(module.parameters())
+
+    with patch.object(DiffusionModelBase, "get_class", return_value=_GroupedAdapter):
+        if strategy == "fsdp" and not use_orig_params:
+            with pytest.raises(ValueError, match="use_orig_params=True"):
+                build(engine, module)
+            return
+        grouped = build(engine, module)
+    assert [group["lr"] for group in grouped.param_groups] == [0.01, 0.02]
+    assert [group["params"] for group in grouped.param_groups] == [[module.weight], [module.bias]]
 
 
 @pytest.mark.parametrize(
@@ -414,3 +446,68 @@ def test_train_batch_runs_after_optimizer_step(monkeypatch):
 
     assert engine.train_batch({}, None) == {"metrics": {}}
     assert calls == ["step", "after"]
+
+
+def test_nft_engine_forward_backward_batch_uses_adapter_override(monkeypatch):
+    from verl_omni.pipelines.model_base import DiffusionModelBase
+
+    recorded = []
+    model_config = SimpleNamespace(architecture="DummyArch")
+    data = {"batch": 1}
+    loss_fn = MagicMock()
+
+    class Adapter:
+        @classmethod
+        def forward_backward_batch(cls, eng, batch, fn, forward_only=False):
+            recorded.append((eng, batch, fn, forward_only))
+            return {"metrics": {"custom": [1.0]}}
+
+    def get_adapter(config):
+        assert config is model_config
+        return Adapter
+
+    def unexpected_fallback(*args, **kwargs):
+        raise AssertionError("_run_forward_backward_batch should not be called when adapter returns output")
+
+    monkeypatch.setattr(DiffusionModelBase, "get_class", get_adapter)
+    engine = object.__new__(diffusers_impl.NFTDiffusersFSDPEngine)
+    engine.model_config = model_config
+    monkeypatch.setattr(engine, "_run_forward_backward_batch", unexpected_fallback)
+
+    out = engine.forward_backward_batch(data, loss_fn, forward_only=True)
+    assert out == {"metrics": {"custom": [1.0]}}
+    assert recorded == [(engine, data, loss_fn, True)]
+
+
+def test_nft_engine_forward_backward_batch_falls_back_when_adapter_returns_none(monkeypatch):
+    from verl_omni.pipelines.model_base import DiffusionModelBase
+
+    adapter_calls = []
+    fallback_calls = []
+    model_config = SimpleNamespace(architecture="DummyArch")
+    data = {"batch": 1}
+    loss_fn = MagicMock()
+
+    class Adapter:
+        @classmethod
+        def forward_backward_batch(cls, eng, batch, fn, forward_only=False):
+            adapter_calls.append((eng, batch, fn, forward_only))
+            return None
+
+    def get_adapter(config):
+        assert config is model_config
+        return Adapter
+
+    def fake_fallback(batch, fn, forward_only, *, timesteps_key):
+        fallback_calls.append((batch, fn, forward_only, timesteps_key))
+        return {"metrics": {"default": [2.0]}}
+
+    monkeypatch.setattr(DiffusionModelBase, "get_class", get_adapter)
+    engine = object.__new__(diffusers_impl.NFTDiffusersFSDPEngine)
+    engine.model_config = model_config
+    monkeypatch.setattr(engine, "_run_forward_backward_batch", fake_fallback)
+
+    out = engine.forward_backward_batch(data, loss_fn, forward_only=False)
+    assert out == {"metrics": {"default": [2.0]}}
+    assert adapter_calls == [(engine, data, loss_fn, False)]
+    assert fallback_calls == [(data, loss_fn, False, "train_timesteps")]
