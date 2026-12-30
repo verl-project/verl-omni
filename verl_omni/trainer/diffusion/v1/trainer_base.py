@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import logging
 import math
 import os
@@ -159,6 +160,16 @@ def get_diffusion_trainer_cls(name: str):
     except KeyError:
         available = ", ".join(sorted(DIFFUSION_TRAINER_REGISTRY)) or "<none>"
         raise ValueError(f"Unknown diffusion trainer '{name}'. Available: {available}.") from None
+
+
+def _accepts_actor_batch_generator(prepare) -> bool:
+    """Only the concrete hook can opt in, not a parent or a wrapped function."""
+    try:
+        params = inspect.signature(prepare, follow_wrapped=False).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("actor_batch_generator")
+    return param is not None and param.kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def _copy_media_to_cpu(value):
@@ -887,10 +898,25 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 f"against the old adapter, got {actor_loss_cfg.loss_mode}."
             )
 
+    @cached_property
+    def _actor_batch_seed(self) -> int | None:
+        """Derive the driver stream once from the trainer's fixed seed."""
+        policy = self.config.trainer.get("determinism")
+        if not policy or not policy.get("enable", False):
+            return None
+        # Keep actor draws separate from rollout, which already uses seed + step.
+        return int(np.random.SeedSequence(int(policy.seed)).generate_state(1)[0])
+
     def _prepare_actor_batch(self, batch: DataProto, reward_tensor: torch.Tensor) -> DataProto:
         """Delegate algorithm-specific rollout-to-actor batch preparation."""
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
-        return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
+        prepare = self._loss_fn.prepare_actor_batch
+        if self._actor_batch_seed is None or not _accepts_actor_batch_generator(prepare):
+            return prepare(batch, reward_tensor, self.config)
+
+        update = (self.global_steps - 1) * self.parameter_sync_step + self.local_trigger_step
+        generator = torch.Generator().manual_seed(self._actor_batch_seed + update)
+        return prepare(batch, reward_tensor, self.config, actor_batch_generator=generator)
 
     @annotate_stage("ref_log_prob")
     def _compute_ref_noise_pred(self, data: DataProto) -> DataProto | None:
