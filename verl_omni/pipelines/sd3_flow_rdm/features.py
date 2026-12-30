@@ -317,7 +317,7 @@ def _pull_back_text_directions(
             pe_chunk = prompt_embeds[start:end].detach().to(device=exec_device, dtype=param_dtype)
             pp_chunk = pooled_prompt_embeds[start:end].detach().to(device=exec_device, dtype=param_dtype)
             with torch.enable_grad(), _disable_autocast(exec_device):
-                objective: torch.Tensor | None = None
+                grad_x = torch.zeros_like(x_chunk)
                 for level, level_entries in grouped_levels:
                     noised = ((1.0 - level) * x_chunk + level * noise_by_level[level]).to(dtype=param_dtype)
                     timesteps = torch.full((end - start,), level * 1000.0, device=exec_device, dtype=torch.float32)
@@ -328,7 +328,8 @@ def _pull_back_text_directions(
                         pooled_prompt_embeds=pp_chunk,
                     )
                     captured.clear()
-                    engine.module(**model_inputs)
+                    prediction = engine.module(**model_inputs)[0]
+                    objective: torch.Tensor | None = None
                     for entry in level_entries:
                         if entry.block is None or entry.block not in captured:
                             raise ValueError(
@@ -344,8 +345,13 @@ def _pull_back_text_directions(
                         term = float(entry.weight) * (phi * direction_chunk).sum()
                         objective = term if objective is None else objective + term
                     captured.clear()
-                assert objective is not None
-                (grad_x,) = torch.autograd.grad(objective, x_chunk, only_inputs=True)
+                    assert objective is not None
+                    # FSDP2 unshards root weights from the output's backward hook. A zero cotangent
+                    # triggers it without adding the velocity prediction to the feature gradient.
+                    (level_grad,) = torch.autograd.grad(
+                        (objective, prediction), x_chunk, grad_outputs=(None, torch.zeros_like(prediction))
+                    )
+                    grad_x.add_(level_grad)
             chunks.append(grad_x.detach().to(dtype=torch.float32))
 
     return torch.cat(chunks, dim=0).to(device=latents_clean.device, dtype=torch.float32)

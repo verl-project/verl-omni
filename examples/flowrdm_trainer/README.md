@@ -65,7 +65,9 @@ shares the SD3.5-Medium OCR dataset, `Qwen/Qwen2.5-VL-3B-Instruct` judge, LoRA
 targets (`rank=32`, `alpha=64`), 384x384 rollout resolution, and FSDP2 settings
 with the [AWM SD3.5 recipe](https://github.com/verl-project/verl-omni/blob/main/examples/awm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh),
 running on `NFTDiffusersFSDPEngine` and the V1 synchronous trainer
-(`verl_omni.trainer.main_diffusion_v1`):
+(`verl_omni.trainer.main_diffusion_v1`). The following excerpt shows the
+algorithm settings. See the [configuration example](../../docs/algo/flowrdm.md#configuration)
+for the batch layout, LoRA rank and sequence parallelism settings.
 
 ```bash
 actor_rollout_ref.model.algorithm=flow_rdm
@@ -109,7 +111,7 @@ bash examples/flowrdm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh \
 | Flag | Default | Meaning |
 |---|---|---|
 | `actor_rollout_ref.actor.diffusion_loss.flowrdm_kernel` | `gaussian` | MMD kernel (`gaussian` for per-sample RBF matching; `linear` for group-mean dot-product matching). |
-| `actor_rollout_ref.actor.diffusion_loss.flowrdm_bandwidth_multiplier` | `0.5` | Multiplier applied to median within-group Euclidean feature distances when freezing Gaussian bandwidths on the first active rollout. |
+| `actor_rollout_ref.actor.diffusion_loss.flowrdm_bandwidth_multiplier` | `0.5` | Multiplier applied to median within-group Euclidean feature distances when freezing Gaussian bandwidths on the first active actor mini-batch across all data-parallel ranks. |
 | `actor_rollout_ref.actor.diffusion_loss.flowrdm_step_size` | `1.0` | Step size $\eta$ scaling the unit-RMS pulled-back velocity direction $g_i$ in $v_{\text{old}}(s_t) - \eta \, g_i$. |
 | `actor_rollout_ref.actor.diffusion_loss.flowrdm_representation_mode` | `dit_text_latent` | Representation $\phi(x_0)$: `dit_text_latent` (frozen base SD3 DiT CLIP text hidden states at blocks 6/8/12 + clean latent) or `latent` (identity on $x_0$). |
 | `actor_rollout_ref.actor.diffusion_loss.flowrdm_feature_chunk` | `8` | Samples per no-grad forward chunk when extracting frozen base DiT features. |

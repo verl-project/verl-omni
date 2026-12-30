@@ -51,12 +51,13 @@ $$
   $\kappa(u, v) = \exp\!\left(-\lVert u - v \rVert_2^2 / (2\sigma_m^2)\right)$,
   so $\nabla_1 \kappa(f_i, f_k) = \kappa(f_i, f_k)\,(f_k - f_i)/\sigma_m^2$.
   Unless overridden by `flowrdm_fixed_bandwidths`, each entry's bandwidth
-  $\sigma_m$ is set on the first active rollout round to
+  $\sigma_m$ is set from the first actor mini-batch with an active prompt
+  group across all data-parallel ranks. It equals
   `flowrdm_bandwidth_multiplier` times the median pairwise within-group
-  Euclidean feature distance and frozen for the rest of training. Resuming
-  with optimizer state restores these bandwidths. If the checkpoint predates
-  the first active round or lacks the cache, estimation waits for the next
-  active round.
+  Euclidean feature distance in that mini-batch. Later mini-batches, including
+  those from the same rollout, reuse the estimate. Resuming with optimizer
+  state restores the bandwidths. If the checkpoint lacks an estimate,
+  estimation waits for the next active mini-batch.
 - **Linear kernel (`flowrdm_kernel=linear`)**:
   $\kappa(u, v) = \langle u, v \rangle$, giving the shared group direction
   $d_i^{(m)} = \sum_{k=1}^{K} \alpha_k f_k^{(m)}$. Combined with the identity
@@ -78,11 +79,11 @@ states (first 77 prompt tokens) of the frozen base MMDiT (LoRA adapters
 disabled) at transformer blocks `6`, `8`, and `12` evaluated on $x_0$ re-noised
 with batch-shared deterministic Gaussian noise to flow noise levels `0.65`,
 `0.50`, and `0.80` (`text_b6_s65`, `text_b8_s50`, `text_b12_s80`), plus the
-flattened clean latent (`latent`). The three DiT entries are pulled back
-jointly in chunked VJP passes (`flowrdm_pull_back_chunk`), scaled to unit group
-RMS with combined weight $3$, added to the unit-group-RMS latent direction with
-weight $1$ (giving the latent $1/10$ of the direction energy), and rescaled per
-active group to unit root mean square across its $K$ samples.
+flattened clean latent (`latent`). FlowRDM sums the DiT pull-backs across noise
+levels in chunks (`flowrdm_pull_back_chunk`). It normalizes the summed text
+direction and the latent direction separately to unit group RMS, combines
+them with weights $3$ and $1$, respectively, and rescales the result to unit
+RMS across the $K$ samples of each active group.
 
 **5. Two-update trust-region velocity regression** (Sec. 3.5, Eq. 7). At each
 visited trajectory state $s_t$ of sample $i$, the actor regresses its current
@@ -121,7 +122,7 @@ clean endpoints and rewards and require no DiT feature forward. When
 the FSDP2 actor workers, so `StableDiffusion3FlowRDM.forward_backward_batch`
 disables LoRA adapters to compute chunked features and VJP pull-backs on the
 device, all-gathers group features across data-parallel ranks when needed,
-freezes Gaussian bandwidths on the first active round, populates per-sample guidance, and
+freezes Gaussian bandwidths on the first active mini-batch, populates per-sample guidance, and
 then runs the standard `NFTDiffusersFSDPEngine` micro-batch/timestep loop.
 
 `FlowRDMLoss.validate_trainer_config` enforces the invariants required for the
@@ -147,10 +148,25 @@ update to stay faithful at startup:
   $v_{\text{old}}$ recomputed on the actor matches the rollout policy.
 - `(ppo_mini_batch_size * rollout.n) % dp_size == 0` and
   `((ppo_mini_batch_size * rollout.n) // dp_size) % ppo_micro_batch_size_per_gpu == 0`.
+- The default `dit_text_latent` mode also requires
+  `actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1`.
+  The `latent` mode skips text extraction and has no such restriction.
 
 ## Configuration
 
+These overrides use the batch layout of the SD3.5 LoRA recipe with two actor GPUs.
+The launch script also sets model, data and reward paths.
+
 ```bash
+trainer.n_gpus_per_node=2
+data.train_batch_size=8
+actor_rollout_ref.actor.ppo_mini_batch_size=4
+actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4
+actor_rollout_ref.actor.strategy=fsdp2
+actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1
+actor_rollout_ref.rollout.n=16
+actor_rollout_ref.rollout.pipeline.guidance_scale=1.0
+actor_rollout_ref.model.lora_rank=32
 actor_rollout_ref.model.algorithm=flow_rdm
 actor_rollout_ref.model.model_type=diffusion_nft_model
 actor_rollout_ref.actor.diffusion_loss.loss_mode=flow_rdm
@@ -181,12 +197,12 @@ trainer.v1.sampler.drop_incomplete_groups=True
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `flowrdm_kernel` | `str` | `"gaussian"` | MMD kernel type (`"gaussian"` or `"linear"`). |
-| `flowrdm_bandwidth_multiplier` | `float` | `0.5` | Positive multiplier applied to the median within-group Euclidean distance when estimating and freezing Gaussian bandwidths on the first active rollout round. |
+| `flowrdm_bandwidth_multiplier` | `float` | `0.5` | Positive multiplier applied to the median within-group Euclidean distance when estimating and freezing Gaussian bandwidths on the first active actor mini-batch. |
 | `flowrdm_step_size` | `float` | `1.0` | Positive step size $\eta$ multiplying the unit-RMS per-sample direction $g_i$ in the shifted velocity target $v_{\text{old}} - \eta \, g_i$. |
 | `flowrdm_representation_mode` | `str` | `"dit_text_latent"` | Feature representation $\phi(x_0)$: `"dit_text_latent"` (frozen base DiT CLIP text hidden states + clean latent) or `"latent"` (clean latent only). |
 | `flowrdm_feature_chunk` | `int` | `8` | Micro-chunk size ($\ge 1$) for no-grad frozen DiT feature extraction forwards. |
 | `flowrdm_pull_back_chunk` | `int` | `4` | Micro-chunk size ($\ge 1$) for frozen DiT forward + vector-Jacobian pull-back passes. |
-| `flowrdm_fixed_bandwidths` | `dict[str, float] \| None` | `None` | Optional non-empty mapping from active representation entry keys (`"latent"` for `latent` mode; `"latent"`, `"text_b6_s65"`, `"text_b8_s50"`, `"text_b12_s80"` for SD3 `dit_text_latent` mode) to fixed positive Gaussian bandwidths. When set, all active representation keys must be supplied, bypassing first-round median estimation. |
+| `flowrdm_fixed_bandwidths` | `dict[str, float] \| None` | `None` | Optional non-empty mapping from active representation entry keys (`"latent"` for `latent` mode; `"latent"`, `"text_b6_s65"`, `"text_b8_s50"`, `"text_b12_s80"` for SD3 `dit_text_latent` mode) to fixed positive Gaussian bandwidths. When set, all active representation keys must be supplied, bypassing automatic median estimation. |
 | `art_mask_threshold` | `float` | `1e-5` | Drift threshold $\delta$ above which outward velocity updates are masked. |
 | `art_reference_noise_level` | `float` | `0.8` | Noise level $\nu$ of the reference SDE used by the outward-drift proxy. |
 

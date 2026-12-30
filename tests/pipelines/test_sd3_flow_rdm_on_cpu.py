@@ -420,6 +420,13 @@ def test_vjp_pullback_preserves_grad_ckpt_tf32_and_zero_param_grads() -> None:
     base.set_gradient_checkpointing(True)
     batch = _make_sd3_batch(batch_size=4, seq_len=84, seed=59, group_ids=[0, 0, 0, 0], rewards=[-1.0, 0.0, 0.5, 2.0])
 
+    root_grads = []
+
+    def track_root_backward(_module, _inputs, output):
+        if output[0].requires_grad:
+            output[0].register_hook(root_grads.append)
+
+    fsdp_wrapper.register_forward_hook(track_root_backward)
     orig_matmul_prec = torch.get_float32_matmul_precision()
     orig_cuda_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
     orig_cudnn_tf32 = bool(torch.backends.cudnn.allow_tf32)
@@ -440,6 +447,8 @@ def test_vjp_pullback_preserves_grad_ckpt_tf32_and_zero_param_grads() -> None:
 
         assert fsdp_wrapper.pre_forward_unshard_calls == base.forward_call_count
         assert fsdp_wrapper.post_forward_reshard_calls == base.forward_call_count
+        assert len(root_grads) == len({entry.noise_level for entry in SD3_DEFAULT_ENTRIES if entry.block is not None})
+        assert all(torch.count_nonzero(grad) == 0 for grad in root_grads)
         assert base.forward_call_count > 0
         assert all(count == len(base.transformer_blocks) for count in base.blocks_executed_history)
         assert all(

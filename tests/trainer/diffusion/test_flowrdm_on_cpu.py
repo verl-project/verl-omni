@@ -711,6 +711,10 @@ FLOWRDM_RECIPE_OVERRIDES = [
     [
         [],
         ["trainer.n_gpus_per_node=2"],
+        [
+            "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=2",
+            "actor_rollout_ref.actor.diffusion_loss.flowrdm_representation_mode=latent",
+        ],
         ["actor_rollout_ref.rollout.algo.noise_level=0.0"],
         ["actor_rollout_ref.rollout.pipeline.guidance_scale=4.5"],
     ],
@@ -752,6 +756,7 @@ def test_validate_trainer_config_accepts_live_recipe_configs(extra_overrides):
         ),
         (["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=3"], "ppo_micro_batch_size_per_gpu"),
         (["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=null"], "ppo_micro_batch_size_per_gpu"),
+        (["actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=2"], "ulysses_sequence_parallel_size"),
         (["actor_rollout_ref.rollout.calculate_log_probs=true"], "calculate_log_probs"),
         (["actor_rollout_ref.rollout.algo.sde_window_size=2"], "sde_window_size"),
         (["actor_rollout_ref.rollout.algo.sde_window_range=[0,4]"], "sde_window_range"),

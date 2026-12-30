@@ -3748,6 +3748,14 @@ class FlowRDMLoss(DiffusionLossFn):
             )
             return problems
 
+        representation = cls._cfg_get(
+            config, "actor_rollout_ref.actor.diffusion_loss.flowrdm_representation_mode", default="dit_text_latent"
+        )
+        if representation == "dit_text_latent" and sp_size != 1:
+            problems.append(
+                "dit_text_latent requires actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1"
+            )
+
         dp_size = world_size // sp_size
         mini_samples = mini_bsz * max(rollout_n, 1)
         if mini_bsz <= 0 or rollout_n <= 0 or mini_samples % dp_size != 0:
