@@ -242,7 +242,7 @@ The mapping is intentionally conservative; `tests/special_sanity/test_gpu_smoke_
 file under `verl_omni/**` resolves to an explicit rule or a bucket and that no bucket matches zero files. Explicit
 rules win over the bucket rows below, which apply only to a `verl_omni/**` path no explicit rule matches — for
 example `verl_omni/utils/reward_score/pickscore_reward.py` and `imagebind.py` select only `ci-e2e-diffusion`, and
-`verl_omni/trainer/config/{data,optim,profiler}/**` keep `ci-core` through the full-suite rule:
+`verl_omni/trainer/config/{data,optim,profiler}/**` select every group through the full-suite rule:
 
 | Changed paths | Selected group |
 |---|---|
