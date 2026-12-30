@@ -15,13 +15,10 @@
 import sys
 from types import SimpleNamespace
 
+import cachetools  # noqa: F401
 import numpy as np
-import pytest
+import vllm  # noqa: F401
 from dill import dumps, loads
-
-pytest.importorskip("cachetools")
-pytest.importorskip("vllm")
-
 from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.utils.misc.import_utils import load_extern_object
 

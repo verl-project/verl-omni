@@ -174,7 +174,6 @@ async def test_squim_compute_score_routes_through_the_audio_manager(monkeypatch)
     The dict result keeps ``score`` as the term's contribution and surfaces the raw
     per-metric predictions as ``reward/quality/squim_*`` extras.
     """
-    pytest.importorskip("torchaudio")
 
     pesq_top = squim_module._ranges()["pesq"][1]
 

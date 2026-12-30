@@ -1603,6 +1603,9 @@ class DPODiffusersFSDPEngine(DiffusersFSDPEngine):
 class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
     """Diffusers FSDP engine for direct-preference / forward-process objectives (e.g. DiffusionNFT)."""
 
+    _old_module: torch.nn.Module | None = None
+    _reference_module: torch.nn.Module | None = None
+
     def __init__(
         self,
         model_config: DiffusionModelConfig,
@@ -1613,12 +1616,115 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         DiffusionModelBase.get_class(model_config).validate_engine_config(engine_config)
         super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
 
+    def initialize(self) -> None:
+        """Keep the optimizer on the current policy and shard the frozen policies separately."""
+        adapter_class = DiffusionModelBase.get_class(self.model_config)
+        if self._is_lora or not getattr(adapter_class, "uses_old_prediction", True):
+            return super().initialize()
+
+        settings = resolve_lora_config(self.model_config)
+        if settings.enabled or settings.adapters != ("default", "old"):
+            raise ValueError("Full-weight training requires policy_state_adapters=[default, old] without LoRA.")
+        if self.engine_config.strategy != "fsdp2" or self.use_ulysses_sp:
+            raise ValueError("Full-weight policy snapshots require FSDP2 without sequence parallelism.")
+        if self.engine_config.param_offload and not self.engine_config.offload_policy:
+            raise ValueError("Use FSDP2 offload_policy for full-weight policy snapshots.")
+
+        super().initialize()
+        # The trainer copies current into old before restoring any saved policy state.
+        self._old_module = self._build_frozen_policy()
+        if adapter_class.uses_reference_prediction:
+            self._reference_module = self._build_frozen_policy()
+            self._reference_module.load_state_dict(self.module.state_dict())
+        # The reference is rebuilt from the base model. The lagging rollout policy cannot be inferred from current.
+        self._old_checkpoint_manager = FSDPCheckpointManager(
+            model=self._old_module,
+            checkpoint_config=CheckpointConfig(save_contents=["model"], load_contents=["model"]),
+        )
+
+    def save_checkpoint(
+        self,
+        local_path: str,
+        hdfs_path: Optional[str] = None,
+        global_step: int = 0,
+        max_ckpt_to_keep: Optional[int] = None,
+        **kwargs,
+    ) -> None:
+        if self._old_module is not None and self.checkpoint_manager.should_save_model:
+            self._old_checkpoint_manager.save_checkpoint(
+                local_path=os.path.join(local_path, "old_policy"), global_step=global_step
+            )
+        super().save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep, **kwargs)
+
+    def load_checkpoint(
+        self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
+    ) -> None:
+        super().load_checkpoint(local_path, hdfs_path, del_local_after_load, **kwargs)
+        if self._old_module is not None and self.checkpoint_manager.should_load_model:
+            self._old_checkpoint_manager.load_checkpoint(
+                local_path=os.path.join(local_path, "old_policy"), del_local_after_load=del_local_after_load
+            )
+
+    def _build_frozen_policy(self) -> torch.nn.Module:
+        module = self._build_module().requires_grad_(False).eval()
+        policy = self._build_fsdp_module(module)
+        # Frozen policies have no backward pass to release the root's gathered weights.
+        policy.set_reshard_after_forward(True)
+        return policy
+
+    def copy_adapter(self, source: str = "default", target: str = "old") -> None:
+        """Handle the trainer's policy copy for either PEFT or full weights."""
+        if self._old_module is None:
+            return super().copy_adapter(source, target)
+        self.ema_update_adapter(source, target, decay=0.0)
+
+    @torch.no_grad()
+    def ema_update_adapter(self, source: str = "default", target: str = "old", decay: float = 0.0) -> None:
+        """Refresh old weights on each rank without gathering the full transformer."""
+        if self._old_module is None:
+            return super().ema_update_adapter(source, target, decay)
+        if (source, target) != ("default", "old") or not 0.0 <= decay <= 1.0:
+            raise ValueError("Full weights require default -> old with decay in [0, 1].")
+        current = self.module.state_dict()
+        if decay == 0.0:
+            self._old_module.load_state_dict(current)
+            return
+        for name, weight in self._old_module.state_dict().items():
+            source_weight = current[name]
+            if isinstance(weight, DTensor):
+                weight, source_weight = weight.to_local(), source_weight.to_local()
+            if weight.is_floating_point():
+                weight.lerp_(source_weight, 1.0 - decay)
+            else:
+                weight.copy_(source_weight)
+
+    def get_per_tensor_param(
+        self, layered_summon: bool = False, base_sync_done: bool = False, adapter_name: str | None = None, **kwargs
+    ) -> tuple[Iterator[tuple[str, torch.Tensor]], dict | None]:
+        """Select the rollout policy before the full-weight exporter reads its state dict."""
+        if self._old_module is None or adapter_name in (None, "default"):
+            return super().get_per_tensor_param(layered_summon, base_sync_done, adapter_name, **kwargs)
+        if adapter_name != "old":
+            raise ValueError(f"Unknown full-weight rollout policy: {adapter_name!r}")
+        return export_lora_for_sync(
+            self._old_module,
+            model_config=self.model_config,
+            base_sync_done=base_sync_done,
+            is_diffusers=True,
+            key_prefix="transformer.",
+        )
+
     def _configure_gradient_checkpointing(self, module):
         DiffusionModelBase.get_class(self.model_config).configure_gradient_checkpointing(module, self.engine_config)
 
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        custom_output = DiffusionModelBase.get_class(self.model_config).forward_backward_batch(
+            self, data, loss_function, forward_only
+        )
+        if custom_output is not None:
+            return custom_output
         return self._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="train_timesteps")
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
@@ -1663,42 +1769,45 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         )
 
         adapter_class = DiffusionModelBase.get_class(self.model_config)
-        with self.use_adapter(adapter_class.old_policy_adapter), torch.no_grad():
-            old_prediction = forward(
-                module=self.module,
-                model_config=self.model_config,
-                model_inputs=model_inputs,
-                negative_model_inputs=negative_model_inputs,
+        predictions = {}
+        if getattr(adapter_class, "uses_old_prediction", True):
+            old_context = (
+                self.use_adapter(adapter_class.old_policy_adapter) if self._old_module is None else nullcontext()
             )
-            old_prediction = (
-                old_prediction.detach()
-                if isinstance(old_prediction, torch.Tensor)
-                else tuple(prediction.detach() for prediction in old_prediction)
-            )
+            with old_context, torch.no_grad():
+                old_prediction = forward(
+                    module=self.module if self._old_module is None else self._old_module,
+                    model_config=self.model_config,
+                    model_inputs=model_inputs,
+                    negative_model_inputs=negative_model_inputs,
+                )
+                predictions["old_prediction"] = (
+                    old_prediction.detach()
+                    if isinstance(old_prediction, torch.Tensor)
+                    else tuple(prediction.detach() for prediction in old_prediction)
+                )
 
-        forward_prediction = forward(
+        predictions["forward_prediction"] = forward(
             module=self.module,
             model_config=self.model_config,
             model_inputs=model_inputs,
             negative_model_inputs=negative_model_inputs,
         )
 
-        predictions = {"old_prediction": old_prediction, "forward_prediction": forward_prediction}
         if adapter_class.uses_reference_prediction:
-            with torch.no_grad():
-                with self.disable_adapter():
-                    ref_forward_prediction = adapter_class.forward_reference(
-                        module=self.module,
-                        model_config=self.model_config,
-                        model_inputs=model_inputs,
-                        negative_model_inputs=negative_model_inputs,
-                    )
-                    predictions["ref_forward_prediction"] = (
-                        ref_forward_prediction.detach()
-                        if isinstance(ref_forward_prediction, torch.Tensor)
-                        else tuple(prediction.detach() for prediction in ref_forward_prediction)
-                    )
-        self._set_adapter("default")
+            ref_context = self.disable_adapter() if self._reference_module is None else nullcontext()
+            with torch.no_grad(), ref_context:
+                ref_forward_prediction = adapter_class.forward_reference(
+                    module=self.module if self._reference_module is None else self._reference_module,
+                    model_config=self.model_config,
+                    model_inputs=model_inputs,
+                    negative_model_inputs=negative_model_inputs,
+                )
+                predictions["ref_forward_prediction"] = (
+                    ref_forward_prediction.detach()
+                    if isinstance(ref_forward_prediction, torch.Tensor)
+                    else tuple(prediction.detach() for prediction in ref_forward_prediction)
+                )
 
         model_output = self.prepare_model_outputs(output=(predictions, loss_context), micro_batch=micro_batch)
 
@@ -1715,7 +1824,9 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
-            prediction = forward_prediction if isinstance(forward_prediction, torch.Tensor) else forward_prediction[0]
+            prediction = predictions["forward_prediction"]
+            if not isinstance(prediction, torch.Tensor):
+                prediction = prediction[0]
             loss = torch.tensor(1.0, device=prediction.device)
             metrics = {}
 

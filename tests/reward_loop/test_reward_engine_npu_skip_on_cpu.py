@@ -11,7 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU coverage for the CANN-floor skip that guards the NPU reward determinism cases."""
+"""CPU coverage for the CANN-floor helpers that gate vllm-ascend batch invariance.
+
+``set_deterministic_level(3)`` needs CANN >= 9.2.0.
+"""
 
 import platform
 

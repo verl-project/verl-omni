@@ -31,9 +31,9 @@ __all__ = [
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SANITY_DIRECTORY = Path("tests/special_sanity")
-# Skipped tests are not allowed in CI; the ceiling only ratchets down, to zero. Raising it is a deliberate,
-# reviewed change: bump the constant in a checks-only PR and quote the observed number in its description.
-MAX_SKIPPED_TESTS = 36
+# Skipped tests are not allowed in CI. Any skipped test fails the job; raising the ceiling above zero is a
+# checks-only PR: bump the constant and quote the observed number in its description.
+MAX_SKIPPED_TESTS = 0
 MISPLACEMENT_MESSAGE = "CI tests live under tests/special_sanity/"
 MISPLACED_IMPORT_PACKAGES = ("tests.gpu_smoke", "tests.npu_smoke")
 EXIT_PASS = 0
@@ -119,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     findings = []
     if len(skipped) > MAX_SKIPPED_TESTS:
         findings.append(
-            f"{len(skipped)} tests were skipped, over the {MAX_SKIPPED_TESTS} ceiling: skipped tests are not "
+            f"{len(skipped)} tests were skipped, over the ceiling of {MAX_SKIPPED_TESTS}: skipped tests are not "
             "allowed in CI; install or declare the missing dependency, or make the test unconditional."
         )
     findings.extend(f"{path.relative_to(root)}: {MISPLACEMENT_MESSAGE}" for path in misplaced_ci_imports(root))

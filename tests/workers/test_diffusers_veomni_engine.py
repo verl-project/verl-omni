@@ -23,9 +23,9 @@ import os
 from functools import partial
 
 import numpy as np
-import pytest
 import ray
 import torch
+import veomni  # noqa: F401
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.utils.tensor import tensordict_utils as tu
@@ -38,8 +38,6 @@ from verl_omni.workers.utils.losses import diffusion_loss
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
 from ..utils.gpu_test_topology import resolve_requested_num_gpus
-
-pytest.importorskip("veomni")
 
 
 def create_training_config(model_type, device_count, model):
@@ -146,8 +144,9 @@ def test_diffusers_veomni_engine():
     try:
         visible_gpus = torch.cuda.device_count()
         device_count = resolve_requested_num_gpus(default_num_gpus=max(1, visible_gpus))
-        if device_count > 1 and device_count % 2 != 0:
-            pytest.skip(f"Need even GPU count for fsdp_size=device_count test, got {device_count}")
+        assert device_count == 1 or device_count % 2 == 0, (
+            f"Need even GPU count for fsdp_size=device_count test, got {device_count}"
+        )
 
         model_path = os.path.expanduser("~/models/tiny-random/Qwen-Image")
         training_config, actor_config = create_training_config(

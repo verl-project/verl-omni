@@ -52,6 +52,7 @@ from verl.utils.logger.metric import reduce_metrics
 from verl.utils.logger.tracking import Tracking, ValidationGenerationsLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.fs import find_latest_ckpt_path
+from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
@@ -65,7 +66,7 @@ from verl_omni.pipelines.rollout_media import (
     validate_previews,
     validate_visual_media_batch_rank,
 )
-from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
+from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY, get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_data_metrics_diffusion,
     compute_old_policy_metrics,
@@ -109,13 +110,14 @@ from verl_omni.trainer.perf_profiler_trigger import (
     build_perf_profiler_controller,
 )
 from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
-from verl_omni.utils.config import resolve_lora_config, validate_composite_v1_config
+from verl_omni.utils.config import resolve_lora_config, validate_composite_v1_config, validate_seed_groups
 from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config import DiffusionTDMConfig
 from verl_omni.workers.config.diffusion.model import (
+    DIFFUSION_TQ_CACHE_SCOPE,
     DIFFUSION_TQ_DRIVER_FIELDS,
     DIFFUSION_TQ_DRIVER_REQUIRED,
     DIFFUSION_TQ_KEYS,
@@ -182,13 +184,20 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     """
 
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
+    # Whether every branch of a seed group is sampled from one policy version.
+    supports_seed_groups: bool = False
     _is_composite: bool = False
 
     def __init__(self, config: DictConfig) -> None:
+        import_external_libs(config.actor_rollout_ref.model.get("external_lib"))
+        validate_seed_groups(config, supported=self.supports_seed_groups)
         self.config = config
         self._is_distillation = config.algorithm.get("trainer_type", "policy_gradient") == "distillation"
         if self._is_distillation:
-            self._configure_tdm_trainer(config)
+            if config.algorithm.distillation_method == "tdm":
+                self._configure_tdm_trainer(config)
+            self._configure_reward_workers(config)
+            self._validate_distillation_batch_geometry(config)
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         loss_mode = config.actor_rollout_ref.actor.diffusion_loss.loss_mode
@@ -214,6 +223,11 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         self.worker_side_trajectory = config.trainer.v1.get("worker_side_trajectory", False)
         if not isinstance(self.worker_side_trajectory, bool):
             raise ValueError("trainer.v1.worker_side_trajectory must be a boolean")
+        self.trajectory_cache_max_bytes = config.trainer.v1.get("trajectory_cache_max_bytes", 0)
+        if type(self.trajectory_cache_max_bytes) is not int or self.trajectory_cache_max_bytes < 0:
+            raise ValueError("trainer.v1.trajectory_cache_max_bytes must be a non-negative integer")
+        if self.trajectory_cache_max_bytes and not self.worker_side_trajectory:
+            raise ValueError("trainer.v1.trajectory_cache_max_bytes requires worker_side_trajectory=true")
         if self.worker_side_trajectory and self.trainer_mode != "sync":
             raise ValueError("worker_side_trajectory currently requires trainer.v1.trainer_mode=sync")
         if self.worker_side_trajectory and (
@@ -280,8 +294,6 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         with open_dict(config):
             config.actor_rollout_ref.actor.optim.lr = float(self.tdm_config.student_lr)
             config.actor_rollout_ref.actor.optim.clip_grad = float(self.tdm_config.max_grad_norm)
-        self._configure_reward_workers(config)
-        self._validate_tdm_batch_geometry(config)
 
     @staticmethod
     def _configure_reward_workers(config) -> None:
@@ -290,7 +302,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 config.reward.num_workers = 0
 
     @staticmethod
-    def _validate_tdm_batch_geometry(config) -> None:
+    def _validate_distillation_batch_geometry(config) -> None:
         actor = config.actor_rollout_ref.actor
         mini_batch = int(actor.ppo_mini_batch_size)
         mini_batch *= max(int(config.actor_rollout_ref.rollout.n), 1)
@@ -329,7 +341,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         if tdm.ema_decay is not None:
             data.meta_info["tdm_ema_decay"] = float(tdm.ema_decay)
 
-    def _train_tdm_batch(
+    def _train_distillation_batch(
         self,
         metrics: dict,
         timing_raw: dict,
@@ -340,7 +352,19 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             data.batch["sample_level_rewards"] = torch.zeros(len(data), dtype=torch.float32)
         if "sample_level_scores" not in data.batch:
             data.batch["sample_level_scores"] = data.batch["sample_level_rewards"]
-        self._set_tdm_update_metadata(data)
+        method = self.config.algorithm.distillation_method
+        if method == "tdm":
+            self._set_tdm_update_metadata(data)
+        elif method == "pdmd":
+            actor = self.config.actor_rollout_ref.actor
+            data.meta_info.update(
+                pdmd_seed=int(actor.data_loader_seed),
+                pdmd_update_index=int(self.global_steps),
+                pdmd_critic_steps=int(actor.diffusion_loss.pdmd_critic_steps),
+                pdmd_fake_score_lr=float(actor.diffusion_loss.pdmd_fake_score_lr),
+            )
+        else:
+            raise ValueError(f"Unknown distillation_method={method!r}. Expected 'tdm' or 'pdmd'.")
         with marked_timer("update_actor", timing_raw, color="red"):
             actor_output = self._update_actor(data)
             metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
@@ -700,8 +724,9 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         if not self.worker_side_trajectory:
             return diffusion_tq_batch_to_dataproto(batch_meta, pad_token_id=pad_token_id)
 
+        fields = ESTIMATOR_FIELDS_REGISTRY.get(self.config.algorithm.adv_estimator, ())
         batch = diffusion_tq_batch_to_dataproto(
-            batch_meta, pad_token_id=pad_token_id, select_fields=list(DIFFUSION_TQ_DRIVER_FIELDS)
+            batch_meta, pad_token_id=pad_token_id, select_fields=sorted({*DIFFUSION_TQ_DRIVER_FIELDS, *fields})
         )
         available = set(batch.batch.keys())
         if "uid" in batch.non_tensor_batch:
@@ -711,6 +736,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         # The converter uses the same order; the keys then follow DataProto slicing and padding.
         order = sort_diffusion_tq_meta_keys(batch_meta)
         batch.non_tensor_batch[DIFFUSION_TQ_KEYS] = np.array([batch_meta.keys[i] for i in order], dtype=object)
+        if self.trajectory_cache_max_bytes:
+            batch.meta_info[DIFFUSION_TQ_CACHE_SCOPE] = (uuid.uuid4().hex, self.trajectory_cache_max_bytes)
         return batch
 
     def _convert_and_dispatch(self, batch_meta: KVBatchMeta):
@@ -789,7 +816,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         if data is None:
             data = self._read_training_batch(batch_meta)
         if getattr(self, "_is_distillation", False):
-            return self._train_tdm_batch(metrics, timing_raw, batch_meta, data)
+            return self._train_distillation_batch(metrics, timing_raw, batch_meta, data)
 
         # [OPTIONAL] colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
@@ -1592,8 +1619,12 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         is_pad = data.non_tensor_batch.pop("_balance_is_pad", None)
         advantage_data = data
         if is_pad is not None:
-            batch_keys = [key for key in ("sample_level_rewards", "reward_baselines") if key in data.batch]
-            advantage_data = data.select(batch_keys=batch_keys, non_tensor_batch_keys=["uid"])
+            fields = ESTIMATOR_FIELDS_REGISTRY.get(self.config.algorithm.adv_estimator, ())
+            keys = ("sample_level_rewards", "reward_baselines", "uid", *fields)
+            advantage_data = data.select(
+                batch_keys=[key for key in keys if key in data.batch],
+                non_tensor_batch_keys=[key for key in keys if key in data.non_tensor_batch],
+            )
             advantage_data = advantage_data.select_idxs(~is_pad)
         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
         advantage_data = compute_advantage(
@@ -1863,6 +1894,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             global_std=self.config.algorithm.global_std,
             config=self.config.algorithm,
+            has_trajectory=False,
         )
         response_length = ar_batch.batch["old_log_probs"].shape[1]
         if is_pad is None:
