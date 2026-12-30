@@ -13,16 +13,19 @@
 # limitations under the License.
 
 from .composite_agent_loop import CompositeAgentLoopManager, CompositeAgentLoopWorker
+from .composite_agent_loop_tq import CompositeAgentLoopWorkerTQ
 from .diffusion_agent_loop import DiffusionAgentLoopOutput, DiffusionAgentLoopWorker
 from .diffusion_agent_loop_tq import (
     DiffusionAgentLoopWorkerTQ,
     create_diffusion_agent_loop_manager,
 )
+from .omni_duplex_agent_loop import OmniDuplexAgentLoop
 from .single_turn_agent_loop import CompositeSingleTurnAgentLoop, DiffusionSingleTurnAgentLoop, OmniSingleTurnAgentLoop
 
 __all__ = [
     "CompositeAgentLoopManager",
     "CompositeAgentLoopWorker",
+    "CompositeAgentLoopWorkerTQ",
     "DiffusionAgentLoopOutput",
     "DiffusionAgentLoopWorker",
     "DiffusionAgentLoopWorkerTQ",
@@ -30,4 +33,5 @@ __all__ = [
     "CompositeSingleTurnAgentLoop",
     "DiffusionSingleTurnAgentLoop",
     "OmniSingleTurnAgentLoop",
+    "OmniDuplexAgentLoop",
 ]

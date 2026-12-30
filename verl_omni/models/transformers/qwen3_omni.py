@@ -43,9 +43,6 @@ __all__ = [
     "vllm_fused_moe_experts_forward",
 ]
 
-HUB_FA3_ATTENTION = "hub_fa3"
-VLLM_FUSED_MOE_EXPERTS = "vllm_fused_moe"
-
 
 def _ascend_grouped_mm(
     experts: Qwen3OmniMoeThinkerTextExperts,
@@ -57,7 +54,7 @@ def _ascend_grouped_mm(
         raise ValueError("ascend_grouped_mm requires BF16 Thinker activations on an Ascend NPU.")
 
     import torch_npu
-    from verl.models.transformers.npu_patch import NPUGmmFunction
+    from verl.workers.engine.fsdp.models.npu_patch import NPUGmmFunction
 
     gate_up_weight = experts.gate_up_proj.transpose(1, 2)
     down_weight = experts.down_proj.transpose(1, 2)
@@ -85,7 +82,7 @@ def enable_ascend_grouped_mm(text_model: Qwen3OmniMoeThinkerTextModel) -> None:
 
 
 def enable_ascend_rmsnorm_rope() -> None:
-    from verl.models.transformers.npu_patch import apply_rotary_pos_emb_npu, rms_norm_forward_npu
+    from verl.workers.engine.fsdp.models.npu_patch import apply_rotary_pos_emb_npu, rms_norm_forward_npu
 
     if modeling.Qwen3OmniMoeThinkerTextRMSNorm.forward is rms_norm_forward_npu:
         return
@@ -201,9 +198,10 @@ def hub_fa3_attention(module, query, key, value, attention_mask, scaling=None, p
 
 def register_hub_fa3_attention() -> str:
     """Register :func:`hub_fa3_attention` and the FlashAttention-2 mask under ``hub_fa3``."""
-    AttentionInterface.register(HUB_FA3_ATTENTION, hub_fa3_attention)
-    AttentionMaskInterface.register(HUB_FA3_ATTENTION, ALL_MASK_ATTENTION_FUNCTIONS["flash_attention_2"])
-    return HUB_FA3_ATTENTION
+    name = "hub_fa3"
+    AttentionInterface.register(name, hub_fa3_attention)
+    AttentionMaskInterface.register(name, ALL_MASK_ATTENTION_FUNCTIONS["flash_attention_2"])
+    return name
 
 
 def fused_experts(hidden_states, gate_up_proj, down_proj, top_k_index, top_k_weights):
@@ -254,5 +252,6 @@ def vllm_fused_moe_experts_forward(self, hidden_states, top_k_index, top_k_weigh
 
 def register_vllm_fused_moe_experts() -> str:
     """Register :func:`vllm_fused_moe_experts_forward` under ``vllm_fused_moe``."""
-    ExpertsInterface.register(VLLM_FUSED_MOE_EXPERTS, vllm_fused_moe_experts_forward)
-    return VLLM_FUSED_MOE_EXPERTS
+    name = "vllm_fused_moe"
+    ExpertsInterface.register(name, vllm_fused_moe_experts_forward)
+    return name

@@ -81,6 +81,9 @@ assert not metrics.get("critic/reward/imagebind/errors/count", 0)
 assert math.isclose(metrics["critic/rewards/mean"], score, abs_tol=1e-6)
 assert metrics["critic/rewards/zero_std_ratio"] < 1, "Every rollout group received identical rewards"
 grad_norm = metrics["actor/grad_norm"]
-assert math.isfinite(grad_norm) and grad_norm > 0, grad_norm
+assert grad_norm is not None and math.isfinite(grad_norm) and grad_norm > 0, (
+    f"expected positive finite actor/grad_norm at step 1: {grad_norm!r} "
+    f"(train/nonfinite_grad_steps={metrics.get('train/nonfinite_grad_steps')})"
+)
 print(f"Step 1: managed ImageBind mean = {score:.6f}")
 PY

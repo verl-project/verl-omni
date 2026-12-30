@@ -28,17 +28,8 @@ import torch.nn.functional as F
 
 from .reward_utils import audio_info_from_batch, get_audio, load_torch_state_dict, resample_audio, video_reward_tensor
 
-_TARGET_VIDEO_FPS = 25.0
 _TARGET_AUDIO_RATE = 16_000
 _VIDEO_FRAMES = 200
-_AUDIO_SAMPLES = 128_000
-_VIDEO_SEGMENT = 16
-_VIDEO_STEP = 8
-_AUDIO_SEGMENT = 10_240
-_AUDIO_STEP = 5_120
-_SEGMENTS = 24
-_COMPARE_SEGMENTS = 14
-_MEL_TIME = 66
 _CLASS_GRID = torch.linspace(-2.0, 2.0, 21)
 _MHA_FASTPATH_LOCK = threading.Lock()
 _SOURCE_IMPORT_LOCK = threading.Lock()
@@ -158,14 +149,15 @@ def _load_components(model_path: str, source_root: str) -> tuple[Any, Any]:
 
 
 def _temporal_resample_video(video: torch.Tensor, source_fps: float) -> torch.Tensor:
+    target_video_fps = 25.0
     duration = video.shape[0] / source_fps
-    frame_count = int(math.floor(duration * _TARGET_VIDEO_FPS + 1e-9))
+    frame_count = int(math.floor(duration * target_video_fps + 1e-9))
     if frame_count <= 0:
         raise ValueError("DeSync video is too short for 25 fps resampling.")
     frame_count = min(frame_count, _VIDEO_FRAMES)
     # ffmpeg `fps=25` (torio): sample each output slot at its center.
     output_index = torch.arange(frame_count, dtype=torch.float64)
-    indices = torch.ceil((output_index + 0.5) * source_fps / _TARGET_VIDEO_FPS).long() - 1
+    indices = torch.ceil((output_index + 0.5) * source_fps / target_video_fps).long() - 1
     return video[indices.clamp(0, video.shape[0] - 1)]
 
 
@@ -191,14 +183,16 @@ def _prepare_video(video: torch.Tensor, source_fps: float) -> torch.Tensor:
 
 
 def _prepare_audio(audio: torch.Tensor, source_rate: int) -> torch.Tensor:
-    waveform = resample_audio(audio.float().mean(dim=0), source_rate, _TARGET_AUDIO_RATE)[:_AUDIO_SAMPLES]
-    return F.pad(waveform, (0, _AUDIO_SAMPLES - waveform.shape[0]))
+    audio_samples = 128_000
+    waveform = resample_audio(audio.float().mean(dim=0), source_rate, _TARGET_AUDIO_RATE)[:audio_samples]
+    return F.pad(waveform, (0, audio_samples - waveform.shape[0]))
 
 
 def _pad_mel_time(mel: torch.Tensor) -> torch.Tensor:
-    if mel.shape[-1] < _MEL_TIME:
-        return F.pad(mel, (0, _MEL_TIME - mel.shape[-1]))
-    return mel[..., :_MEL_TIME]
+    mel_time = 66
+    if mel.shape[-1] < mel_time:
+        return F.pad(mel, (0, mel_time - mel.shape[-1]))
+    return mel[..., :mel_time]
 
 
 async def compute_score(
@@ -274,14 +268,17 @@ class DeSyncModel:
         and the MHA compatibility switch.
         """
         batch_size = video.shape[0]
-        video_segments = video.unfold(1, _VIDEO_SEGMENT, _VIDEO_STEP).movedim(-1, 2)
-        audio_segments = audio.unfold(1, _AUDIO_SEGMENT, _AUDIO_STEP)
-        if video_segments.shape[1] != _SEGMENTS or audio_segments.shape[1] != _SEGMENTS:
+        video_segment, video_step = 16, 8
+        audio_segment, audio_step = 10_240, 5_120
+        segments, compare_segments = 24, 14
+        video_segments = video.unfold(1, video_segment, video_step).movedim(-1, 2)
+        audio_segments = audio.unfold(1, audio_segment, audio_step)
+        if video_segments.shape[1] != segments or audio_segments.shape[1] != segments:
             raise ValueError("DeSync preprocessing must produce exactly 24 AV segments.")
 
-        visual = video_segments.reshape(-1, _VIDEO_SEGMENT, *video.shape[2:]).unsqueeze(1).to(self.device)
+        visual = video_segments.reshape(-1, video_segment, *video.shape[2:]).unsqueeze(1).to(self.device)
         visual = self.model.extract_vfeats(visual)
-        visual = visual.reshape(batch_size, _SEGMENTS, *visual.shape[2:])
+        visual = visual.reshape(batch_size, segments, *visual.shape[2:])
 
         audio_segments = audio_segments.to(self.device)
         mel = _pad_mel_time(torch.log(self.mel(audio_segments) + 1e-6))
@@ -291,9 +288,9 @@ class DeSyncModel:
         auditory = self.model.extract_afeats(mel.unsqueeze(2))
 
         logits_batches = []
-        for start in (0, _SEGMENTS - _COMPARE_SEGMENTS):
+        for start in (0, segments - compare_segments):
             logits = self.model.compare_v_a(
-                visual[:, start : start + _COMPARE_SEGMENTS], auditory[:, start : start + _COMPARE_SEGMENTS]
+                visual[:, start : start + compare_segments], auditory[:, start : start + compare_segments]
             )
             if not isinstance(logits, torch.Tensor) or logits.shape != (batch_size, 21):
                 raise ValueError(f"DeSync logits must have shape ({batch_size}, 21).")

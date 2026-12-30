@@ -31,8 +31,6 @@ from verl.workers.config import DistillationConfig, DistillationLossConfig, Dist
 
 __all__ = [
     "HIDDEN_STATE_LOSS_MODES",
-    "SELF_DISTILLATION_MODES",
-    "SELF_TEACHER_SOURCES",
     "OmniDistillationConfig",
     "OmniDistillationLossConfig",
     "OmniDistillationLossSettings",
@@ -43,12 +41,6 @@ __all__ = [
 
 # Loss modes that consume per-position teacher hidden states.
 HIDDEN_STATE_LOSS_MODES = ("nitrobrew", "nitrobrew_reverse_kl")
-
-# Supported privileged-context selection modes for on-policy self-distillation.
-SELF_DISTILLATION_MODES = ("sdpo", "opsd", "auto")
-
-# Supported self-teacher parameter sources.
-SELF_TEACHER_SOURCES = ("policy", "ema")
 
 
 @dataclass
@@ -70,11 +62,13 @@ class SelfDistillationConfig(BaseConfig):
     max_reprompt_tokens: Optional[int] = None
 
     def __post_init__(self) -> None:
-        if self.mode not in SELF_DISTILLATION_MODES:
-            raise ValueError(f"self_teacher.mode must be one of {SELF_DISTILLATION_MODES}, got {self.mode!r}.")
-        if self.teacher_source not in SELF_TEACHER_SOURCES:
+        valid_modes = ("sdpo", "opsd", "auto")
+        valid_teacher_sources = ("policy", "ema")
+        if self.mode not in valid_modes:
+            raise ValueError(f"self_teacher.mode must be one of {valid_modes}, got {self.mode!r}.")
+        if self.teacher_source not in valid_teacher_sources:
             raise ValueError(
-                f"self_teacher.teacher_source must be one of {SELF_TEACHER_SOURCES}, got {self.teacher_source!r}."
+                f"self_teacher.teacher_source must be one of {valid_teacher_sources}, got {self.teacher_source!r}."
             )
         if not (0.0 < float(self.ema_decay) < 1.0):
             raise ValueError(f"self_teacher.ema_decay must be in (0, 1), got {self.ema_decay!r}.")

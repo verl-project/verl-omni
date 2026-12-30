@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/11/2026.
+Last updated: 12/28/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -49,8 +49,13 @@ requirements.
 | Mix-GRPO | `examples/mixgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_mixgrpo.sh` | 4×GPU |
 | Diffusion-DPO (V1 sync — default) | `examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_v1.sh` | 4×GPU |
 | DiffusionNFT (V1 sync — default) | `examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh` | 4×GPU |
+| [DiffusionART](../algo/diffusionart.md) (LoRA, V1 sync; GPU smoke e2e) | `examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh` | 4×GPU (planned) |
+| [DualGRPO](../algo/dualgrpo.md) (full weight, v0 trainer; manual GPU smoke) | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh` | 6×GPU (4 actor/rollout + 2 async reward) |
 
-**Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated).
+**Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated). The
+DualGRPO recipe instead scores the DiT with
+`CodeGoat24/UnifiedReward-2.0-qwen3vl-8b` and reads PickScore for the text
+encoder; see the [DualGRPO recipe](../examples/dualgrpo_trainer.md).
 
 ### Qwen-Image-Edit
 
@@ -117,8 +122,10 @@ alignment and does not directly enforce source-image preservation.
 | Diffusion-DPO (offline, v0 by design) | `examples/dpo_trainer/sd35/run_sd35_medium_offline_dpo_lora.sh` | 3×GPU |
 | [DiffusionOPD](../algo/diffusion_opd.md) (single teacher, OCR) | `examples/diffusionopd_trainer/sd35/run_sd35_medium_ocr_distill.sh` | 3×GPU (2 actor+rollout+teacher, 1 reward) |
 | [DiffusionOPD](../algo/diffusion_opd.md) (multi-teacher / MOPD) | `examples/diffusionopd_trainer/sd35/run_sd35_medium_mopd_distill.sh` | 3×GPU (2 actor+rollout+teachers, 1 reward) |
+| [DanceOPD](../algo/danceopd.md) (multi-teacher, one per step) | `examples/danceopd_trainer/sd35/run_sd35_medium_danceopd.sh` | 3×GPU (2 actor+rollout+teachers, 1 reward) |
 | [CRD](../algo/crd.md) (SD3.5-Medium LoRA, V1 sync) | `examples/crd_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 2×GPU (1 actor/rollout, 1 reward) |
 | [DGPO](../algo/dgpo.md) (LoRA, V1 sync) | `examples/dgpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU (2 actor+rollout, 1 reward) |
+| [AWM](../algo/awm.md) (Medium LoRA, V1 sync) | `examples/awm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU (2 actor+rollout, 1 reward) |
 
 **Reward model:** `Qwen/Qwen2.5-VL-3B-Instruct` (OCR VLM judge, TP=1, dedicated pool) for Flow-GRPO OCR, DGPO and DiffusionOPD. The DiNa-LRM recipe scores clean latents over HTTP instead of decoding images; see [SD3.5 FlowGRPO with a latent reward model](../examples/flowgrpo_trainer_sd35_drm.md). DiffusionOPD monitors OCR (and PickScore on the mixed-task recipe) but does not put those scores in the loss — see [Diffusion On-Policy Distillation](../algo/diffusion_opd.md).
 
@@ -172,7 +179,7 @@ generative VLM judge; the Edit recipes use PickScore
 
 **Reward model:** HPSv2 (`HPS_v2.1_compressed.pt`, local checkpoint, CPU
 reward workers). Prompts are user-supplied text files converted to parquet by
-`examples/dancegrpo_trainer/flux1/dataprocess/prepare_prompts.py`. See
+`examples/dancegrpo_trainer/flux1/data_process/prepare_prompts.py`. See
 [Examples - FLUX.1-dev DanceGRPO](../examples/flux1/dancegrpo_trainer_flux1.md).
 
 ### MiniMax-H3-Image
@@ -199,6 +206,25 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 ---
 
 ## Diffusion Video and Audio Models
+
+### Cosmos3-Edge
+
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | `nvidia/Cosmos3-Edge` (4B; shared adapter package also inspects `Cosmos3-Nano` 16B and `Cosmos3-Super*` 64B) |
+| **Architecture** | Mixture-of-Transformers (`Cosmos3OmniTransformer`, Nemotron/Qwen3 understanding backbone + generation DiT stream with 3D M-RoPE) |
+| **Modality** | Text → Image and Text + First-Frame Image → Video (`Cosmos3OmniPipeline` / `Cosmos3OmniDiffusersPipeline`) |
+| **Pipeline** | Flow-matching with `[1→0]` shifted schedule, CFG guidance interval gating, and generation-only LoRA (`add_q_proj`, `add_k_proj`, `add_v_proj`, `to_add_out`) |
+| **Condition images** | Zero for T2I; exactly one first-frame reference image for I2V |
+
+**Supported trainers:**
+
+| Trainer | Example script | GPU config |
+|---------|---------------|------------|
+| FlowGRPO T2I LoRA (PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_t2i_pickscore_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
+| FlowGRPO I2V LoRA (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
+
+See [Examples - Cosmos3 FlowGRPO training](../examples/cosmos3/flowgrpo_trainer_cosmos3.md) for data preparation, checkpoint license notes, B200 convergence plots, and H100 parity notes.
 
 ### Wan2.2-TI2V-5B
 
@@ -235,15 +261,16 @@ The HPSv3 reward is the only validated configuration. Other reward functions
 
 | Property | Detail |
 |----------|--------|
-| **Hugging Face ID** | FlowGRPO: `dg845/LTX-2.3-Diffusers`; OmniNFT: `diffusers/LTX-2.3-Diffusers` |
+| **Hugging Face ID** | FlowGRPO: `dg845/LTX-2.3-Diffusers`; OmniNFT, DiffusionART: `diffusers/LTX-2.3-Diffusers` |
 | **Architecture** | LTX-2 DiT; checkpoint `_class_name` is `LTX2Pipeline` (rollout uses vLLM-Omni `LTX23Pipeline`) |
 | **Modality** | Text → Video + Audio; Text + first-frame image → Video + Audio |
 | **Pipeline** | Flow-matching with joint audio-video rollouts |
-| **Algorithms** | FlowGRPO with CPS transitions; online OmniNFT forward-process training |
+| **Algorithms** | FlowGRPO with CPS transitions; online OmniNFT forward-process training; online DiffusionART on ODE rollouts with per-modality guidance |
 
 For dataset layout and launch overrides, see
-[Examples - LTX-2.3 FlowGRPO](../examples/ltx2/flowgrpo_trainer_ltx2.md) and
-[Examples - LTX-2.3 OmniNFT](../examples/ltx2/omninft_trainer_ltx2.md).
+[Examples - LTX-2.3 FlowGRPO](../examples/ltx2/flowgrpo_trainer_ltx2.md),
+[Examples - LTX-2.3 OmniNFT](../examples/ltx2/omninft_trainer_ltx2.md) and
+[Examples - DiffusionART](../examples/diffusionart_trainer.md#ltx-23-text-to-audio-video).
 
 **Supported trainers:**
 
@@ -254,13 +281,17 @@ For dataset layout and launch overrides, see
 | Flow-GRPO (T2AV LoRA, NPU) | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_npu.sh` | 16×NPU (TP=4) |
 | Flow-GRPO (T2AV LoRA, v1 sync) | `examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_v1.sh` | 16×NPU (TP=4) or 8×GPU (TP=1) |
 | OmniNFT (T2AV LoRA, NPU) | `examples/omninft_trainer/ltx2/run_ltx2_3_omninft_lora_npu.sh` | 16×NPU (TP=4) |
+| [DiffusionART](../algo/diffusionart.md) (T2AV LoRA, V1 sync) | `examples/diffusionart_trainer/ltx2/run_ltx2_3_t2av_lora.sh` | 8×GPU (TP=2) |
 | [DiffusionOPD](../algo/diffusion_opd.md) (T2AV, single teacher) | `examples/diffusionopd_trainer/ltx2/run_ltx2_3_t2av_opd_npu.sh` | 16×NPU (TP=4, teacher colocated) |
 
 **Reward models:** FlowGRPO uses CLAP (`laion/larger_clap_general`) and
 ImageBind (local `.pth`, CC-BY-NC-SA 4.0) for audio-video alignment. OmniNFT
 keeps separate VideoAlign, HPSv3, AudioBox Aesthetics, CLAP-unfused, and
 Synchformer DeSync components and routes their normalized advantages to the
-video and audio loss branches. The DiffusionOPD recipe monitors CLAP and
+video and audio loss branches. DiffusionART uses the same five OmniNFT
+rewards and routing weights; it turns the routed scores into per-prompt
+guidance for the video and the audio latents instead of loss branches. The
+DiffusionOPD recipe monitors CLAP and
 ImageBind but does not put their scores in the loss — see
 [Diffusion On-Policy Distillation](../algo/diffusion_opd.md).
 
@@ -268,21 +299,25 @@ ImageBind but does not put their scores in the loss — see
 
 | Property | Detail |
 |----------|--------|
-| **Checkpoint** | Local MiniMax-H3 repo root with `FL2VA/` (vLLM-Omni rollout) and `transformer/` (Diffusers `MiniMaxH3Transformer3DModel` for FSDP); the Ref2VA recipes require `Ref2VA/` and `transformer_ref/` (dual-DiT actor) instead — the launchers exit if either directory is missing |
+| **Checkpoint** | T2VA uses `FL2VA/` for rollout. The Diffusers actor loads `transformer/` at the repository root, while the VeOmni actor loads `FL2VA/transformer/`. Ref2VA uses `Ref2VA/` and `transformer_ref/` for its dual-DiT actor. |
 | **Architecture** | MiniMax H3 transformer (CFG-distilled; no negative prompts) |
 | **Modality** | Text → Video + Audio (T2VA); Text + Image → Video + Audio (FL2VA); Text + multiple reference Images → Video + Audio (Ref2VA) |
-| **Pipeline** | Online DiffusionNFT with joint video and audio rollouts |
+| **Pipeline** | FlowGRPO and DiffusionNFT with joint video and audio rollouts |
 | **Agent loop** | `diffusion_single_turn_agent` (the H3 prompt preparer tokenizes text once for the H3 text encoder) |
 
-FlowGRPO for MiniMax-H3 runs on the V1 sync trainer. For checkpoint layout,
-data prep, and Diffusers pin, see
-[Examples - MiniMax-H3 DiffusionNFT](../examples/minimax_h3/diffusionnft_trainer_minimax_h3.md).
+See the [FlowGRPO](../examples/minimax_h3/flowgrpo_trainer_minimax_h3.md) and
+[DiffusionNFT](../examples/minimax_h3/diffusionnft_trainer_minimax_h3.md) recipes
+for checkpoint layout and data preparation. The Ascend T2VA FlowGRPO launchers
+default to FSDP2. The synchronous V1 launcher supports VeOmni on Ascend with
+`TRAIN_ENGINE=veomni` and actor sequence parallelism fixed at 1.
 
 **Supported trainers:**
 
 | Trainer | Example script | GPU config |
 |---------|---------------|------------|
 | Flow-GRPO (T2VA LoRA, V1 sync — default) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh` | 8×GPU (TP=2) |
+| Flow-GRPO (T2VA LoRA, V1 sync, [RL-Kernel zero mismatch](../algo/rl_kernel_zero_mismatch.md)) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_rlkernel.sh` | 8×GPU (TP=4) |
+| Flow-GRPO (T2VA LoRA, V1 sync, VeOmni) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh` | [6×A5 example (TP=2)](install_npu.md#minimax-h3-veomni-on-a5) |
 | Flow-GRPO (FL2VA LoRA, V1 sync — default) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_fl2va_lora_v1.sh` | 8×GPU (TP=4) |
 | Flow-GRPO (Ref2VA LoRA, V1 sync) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1.sh` | 8×GPU (TP=2) |
 | Flow-GRPO (Ref2VA LoRA, V1 sync, NPU) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1_npu.sh` | 16×NPU (TP=4) |
@@ -348,7 +383,7 @@ For version requirements and detailed setup instructions, see
 | Trainer | Example script | GPU config |
 |---------|---------------|------------|
 | GSPO (text) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_v1.sh` | 4×H100/H200 80GB |
-| GSPO (full, VeOmni 0.1.12; text/image) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh` | 2×8 GPU (recipe default) |
+| GSPO (full, VeOmni 0.1.14; text/image) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh` | 2×8 GPU (recipe default) |
 | GSPO (image) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1.sh` | 4×H100/H200 80GB |
 | GSPO (AVQA, NPU) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh` | 16×NPU (Atlas 800T A3) |
 | Offline DPO (LoRA) | `examples/dpo_trainer/qwen3_omni/run_qwen3_omni_omni_preference_lora.sh` | 4×H800 |
@@ -426,6 +461,7 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 | Qwen-Image-Edit | MM-DiT (I2I concat) | Qwen2.5-VL |
 | SD3.5 Medium | MM-DiT | CLIP-L + CLIP-G + T5 |
 | Boogu-Image | Double/single-stream DiT | Qwen3-VL |
+| Cosmos3-Edge | Mixture-of-Transformers (DiT + Nemotron/Qwen3) | Nemotron / Qwen3-VL |
 | Wan2.2-TI2V-5B | Wan DiT | T5 |
 | LTX-2.3 | LTX-2 DiT | LTX text encoder |
 | MiniMax-H3 | MiniMax H3 transformer | H3 text encoder |
@@ -443,15 +479,15 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 |-------------|---------------|----------|---------|------------|
 | Qwen3-VL-8B-Instruct | `Qwen/Qwen3-VL-8B-Instruct` | Vision-Language | Qwen-Image (all trainers) | vLLM, TP=4, colocated |
 | Qwen2.5-VL-3B-Instruct | `Qwen/Qwen2.5-VL-3B-Instruct` | Vision-Language | SD3.5 (Flow-GRPO, DGPO, DiffusionOPD) | vLLM, TP=1, dedicated pool |
-| PickScore | `yuvalkirstain/PickScore_v1` | Vision (preference) | Qwen-Image-Edit (Flow-GRPO), BAGEL (PickScore recipe), SD3.5 (MOPD monitor) | Local CLIP load, async workers |
+| PickScore | `yuvalkirstain/PickScore_v1` | Vision (preference) | Qwen-Image-Edit (Flow-GRPO), BAGEL (PickScore recipe), Cosmos3-Edge (T2I Flow-GRPO), SD3.5 (MOPD monitor) | Local CLIP load, async workers |
 | HPSv3 | Local `.safetensors` | Vision (aesthetic) | Wan2.2 (DanceGRPO) | Local safetensors load |
-| VideoAlign | OmniNFT VideoReward checkpoint + Qwen2-VL-2B | Video + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
-| HPSv3 (OmniNFT definition) | Local `.safetensors` + Qwen2-VL-7B | Video + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
-| AudioBox Aesthetics | Local `audiobox-aesthetics` checkpoint | Audio + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
-| CLAP (OmniNFT definition) | Local HTSAT-unfused checkpoint | Audio + Text | LTX-2.3 (OmniNFT) | Native named-model workers |
-| Synchformer DeSync | OmniNFT Synchformer checkpoint | Audio + Video | LTX-2.3 (OmniNFT) | Native named-model workers |
-| CLAP | `laion/larger_clap_general` | Audio | LTX-2.3 (Flow-GRPO), MiniMax-H3 (DiffusionNFT) | Local transformers load |
-| ImageBind | Local `.pth` | Audio + Video | LTX-2.3 (Flow-GRPO), MiniMax-H3 (DiffusionNFT) | Local ImageBind package (CC-BY-NC-SA 4.0) |
+| VideoAlign | OmniNFT VideoReward checkpoint + Qwen2-VL-2B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART), Cosmos3-Edge (I2V Flow-GRPO) | Native named-model workers |
+| HPSv3 (OmniNFT definition) | Local `.safetensors` + Qwen2-VL-7B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
+| AudioBox Aesthetics | Local `audiobox-aesthetics` checkpoint | Audio + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
+| CLAP (OmniNFT definition) | Local HTSAT-unfused checkpoint | Audio + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
+| Synchformer DeSync | OmniNFT Synchformer checkpoint | Audio + Video | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
+| CLAP | `laion/larger_clap_general` | Audio | LTX-2.3 (Flow-GRPO), MiniMax-H3 (Flow-GRPO, DiffusionNFT) | Local transformers load |
+| ImageBind | Local `.pth` | Audio + Video | LTX-2.3 (Flow-GRPO), MiniMax-H3 (Flow-GRPO, DiffusionNFT) | Local ImageBind package (CC-BY-NC-SA 4.0) |
 | DiNa-LRM | HTTP latent scorer | Diffusion latents | SD3.5 (Flow-GRPO DRM) | Separate `diffusion-rm` process, safetensors HTTP |
 | HTTP scorer | External HTTP service | Image/audio | Any model | Pickle image or JSON audio protocol |
 | SpeechJudge-BTRM | `RMSnow/SpeechJudge-BTRM` | Audio quality | Qwen3-TTS example | External service; CC-BY-NC-4.0 |
@@ -466,21 +502,25 @@ trainer's README in `examples/`.
 
 ## Which Trainer for Which Model?
 
-| Algorithm | Qwen-Image | Qwen-Image-Edit | SD3.5 | Boogu-Image | FLUX.1-dev | Wan2.2 | LTX-2.3 | MiniMax-H3 | MiniMax-H3-Image | BAGEL | Qwen3-Omni | MiniCPM-o 4.5 | Qwen3-TTS |
-|-----------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| GRPO | — | — | — | — | — | — | — | — | — | — | — | — | GPU ✅ |
-| Flow-GRPO | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅ | GPU ✅ | GPU ✅ | — | — | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅<br>MLU ✅ | — | GPU ✅ | — | — | — |
-| Flow-DPPO | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — |
-| GRPO-Guard | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — |
-| Mix-GRPO | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — |
-| DanceGRPO | — | — | — | — | NPU ✅ | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — |
-| DPO | NPU ✅<br>GPU ✅ | — | GPU ✅ | — | — | — | — | — | — | — | GPU ✅ | GPU ✅ | — |
-| DiffusionNFT | NPU ✅<br>GPU ✅ | — | — | GPU ✅ | — | — | — | NPU ✅ (T2VA)<br>GPU ✅ | GPU ✅ | — | — | — | — |
-| OmniNFT | — | — | — | — | — | — | ✅ | — | — | — | — | — | — |
-| [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — |
-| [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — |
-| [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | NPU ✅ | — | — | — | — | — | — |
-| GSPO (incl. OPD) | — | — | — | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | GPU ✅ | — |
+| Algorithm | Qwen-Image | Qwen-Image-Edit | SD3.5 | Boogu-Image | FLUX.1-dev | Cosmos3-Edge | Wan2.2 | LTX-2.3 | MiniMax-H3 | MiniMax-H3-Image | BAGEL | Qwen3-Omni | MiniCPM-o 4.5 | Qwen3-TTS |
+|-----------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| GRPO | — | — | — | — | — | — | — | — | — | — | — | — | — | GPU ✅ |
+| Flow-GRPO | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅ | GPU ✅ | GPU ✅ | — | GPU ✅ | — | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅<br>MLU ✅ | — | GPU ✅ | — | — | — |
+| Flow-DPPO | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| GRPO-Guard | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| Mix-GRPO | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| DanceGRPO | — | — | — | — | NPU ✅ | — | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — |
+| DPO | NPU ✅<br>GPU ✅ | — | GPU ✅ | — | — | — | — | — | — | — | — | GPU ✅ | GPU ✅ | — |
+| DiffusionNFT | NPU ✅<br>GPU ✅ | — | — | GPU ✅ | — | — | — | — | NPU ✅ (T2VA)<br>GPU ✅ | GPU ✅ | — | — | — | — |
+| OmniNFT | — | — | — | — | — | — | — | ✅ | — | — | — | — | — | — |
+| [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — | — |
+| [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
+| [DiffusionART](../algo/diffusionart.md) | GPU smoke e2e | — | — | — | — | — | — | WIP | — | — | — | — | — | — |
+| [DualGRPO](../algo/dualgrpo.md) | Manual smoke (v0) | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| [AWM](../algo/awm.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
+| [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | — | NPU ✅ | — | — | — | — | — | — |
+| [DanceOPD](../algo/danceopd.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
+| GSPO (incl. OPD) | — | — | — | — | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | GPU ✅ | — |
 
 HunyuanImage-3.0 (MixGRPO / SRPO) appears on the project README as Planned or
 WIP and does not yet have a ready-to-run recipe, so it is omitted from the

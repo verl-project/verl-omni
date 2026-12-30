@@ -1,6 +1,6 @@
 # MiniMax H3 Image FlowGRPO
 
-Last updated: 12/11/2026.
+Last updated: 12/18/2026.
 
 Text-to-image LoRA training using the released six-step PDD grid. The actor uses
 Diffusers' native `MiniMaxH3ImageTransformer2DModel`; rollout uses vLLM-Omni's
@@ -12,9 +12,9 @@ records both endpoints for replay. Validation keeps the release's Euler updates.
 
 ## Dependencies and weights
 
-**This recipe requires Diffusers 0.43.0 or newer.** The repository-wide minimum
-remains unchanged. Use an isolated environment and the vLLM-Omni
-revision pinned by this repository. No Diffusers fork, source patch, injected
+**This recipe requires Diffusers 0.43.0 or newer, which is also the repository-wide
+minimum.** Use the vLLM-Omni revision pinned by this repository. No Diffusers
+fork, source patch, injected
 PDD head, empty-audio workaround, or replacement actor kernel is required.
 
 The native release directory must provide `model_index.json`, `pdd_config.json`,

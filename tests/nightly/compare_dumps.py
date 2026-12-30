@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
@@ -167,6 +168,9 @@ def _tensor_metrics(
     frac_abs_over_atol = diff.gt(atol).float().mean().item()
     denom = ref.norm() * cur.norm()
     cos_sim = 1.0 if denom.item() == 0 else torch.dot(ref, cur).div(denom).item()
+    # NaN comparisons are unordered, so ordinary tolerance checks alone can pass.
+    if not all(math.isfinite(value) for value in (mean_abs, rmse, p99_abs, frac_abs_over_atol, cos_sim)):
+        return {"numel": ref.numel(), "nonfinite": True}
     return {
         "numel": ref.numel(),
         "mean_abs_err": mean_abs,
@@ -203,6 +207,23 @@ def _exceeds_thresholds(metrics: dict[str, Any], thresholds: dict[str, float]) -
     )
 
 
+def _validate_baseline(files: dict[str, Path]) -> None:
+    has_tensors = False
+    for rel_path, path in files.items():
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        for key, tensor in _flatten_tensors(payload).items():
+            has_tensors = True
+            if _is_informational(key, rel_path):
+                continue
+            # A baseline must be comparable to itself. Its FP32 self-dot is
+            # non-finite for NaN, infinity or overflow in the cosine metric.
+            flat = tensor.float().reshape(-1)
+            if not math.isfinite(torch.dot(flat, flat).item()):
+                raise ValueError(f"Non-finite baseline comparison: {rel_path}::{key}")
+    if not has_tensors:
+        raise ValueError("Cannot create a baseline without any tensors")
+
+
 def _bootstrap_baseline(current: Path, baseline: Path) -> None:
     baseline.parent.mkdir(parents=True, exist_ok=True)
     if baseline.exists():
@@ -215,14 +236,6 @@ def compare(args: argparse.Namespace) -> tuple[bool, dict]:
     baseline = args.baseline.expanduser().resolve()
     if not current.exists():
         raise FileNotFoundError(f"Current dump directory does not exist: {current}")
-    if not baseline.exists() or not any(baseline.rglob("payload.pt")):
-        if args.bootstrap_missing:
-            _bootstrap_baseline(current, baseline)
-            return True, {"bootstrapped": True, "baseline": str(baseline)}
-        raise FileNotFoundError(f"Baseline dump directory does not exist or has no payloads: {baseline}")
-
-    current_files = _payload_files(current)
-    baseline_files = _payload_files(baseline)
     thresholds = {
         "default": {
             "atol": args.atol,
@@ -233,6 +246,19 @@ def compare(args: argparse.Namespace) -> tuple[bool, dict]:
             "min_cos_sim": args.min_cos_sim,
         },
     }
+    for name, value in thresholds["default"].items():
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite comparison threshold: {name}")
+
+    current_files = _payload_files(current)
+    baseline_files = _payload_files(baseline)
+    if not baseline_files:
+        if not args.bootstrap_missing:
+            raise FileNotFoundError(f"Baseline dump directory does not exist or has no payloads: {baseline}")
+        _validate_baseline(current_files)
+        _bootstrap_baseline(current, baseline)
+        return True, {"bootstrapped": True, "baseline": str(baseline)}
+
     results = {"files": {}, "missing_in_current": [], "missing_in_baseline": [], "thresholds": thresholds}
     passed = True
 
@@ -281,7 +307,7 @@ def compare(args: argparse.Namespace) -> tuple[bool, dict]:
                 continue
             if informational:
                 continue
-            if _exceeds_thresholds(metrics, key_thresholds):
+            if metrics.get("nonfinite") or _exceeds_thresholds(metrics, key_thresholds):
                 passed = False
 
         results["files"][rel_path] = file_result
@@ -317,6 +343,9 @@ def _dump_failures(results: dict) -> list[str]:
                 failures.append(f"shape mismatch: {rel_path}::{key}")
                 continue
             if metrics.get("informational"):
+                continue
+            if metrics.get("nonfinite"):
+                failures.append(f"non-finite comparison: {rel_path}::{key}")
                 continue
             key_thresholds = metrics.get("thresholds") or _thresholds_for_key(key, thresholds)
             if _exceeds_thresholds(metrics, key_thresholds):

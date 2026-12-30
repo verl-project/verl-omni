@@ -35,15 +35,16 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-__all__ = ["DIMS", "REWARD_COMPONENTS", "compute_score"]
+from verl_omni.utils.agentic.plan_protocol import plan_lines_from_prose
 
-DIMS = ("reflect", "plan", "format", "tool", "result")
+__all__ = ["compute_score"]
+
+DIMS = ("reflect", "plan", "format", "tool", "result", "improve")
+_DEFAULT_DIM_WEIGHTS = {"improve": 0.0}
 REWARD_COMPONENTS = tuple(f"reward_{name}" for name in (*DIMS, "done", "tool_call"))
-TASK_TYPES = ("reflect", "plan")
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.IGNORECASE | re.DOTALL)
 JUDGE_STATUS_RE = re.compile(r"^[ \t]*agentic_judge[ \t]+([^\r\n]*)$", re.IGNORECASE | re.MULTILINE)
-JUDGE_OBS_HEADER = "VL judge on the last generated image"
 TOOL_OBS_LINE_RE = re.compile(
     r"(?im)^(?!.*\bReflection\s*:).*\b("
     r"agentic_tool|agentic_reflect|agentic_judge|"
@@ -87,7 +88,7 @@ def compute_score(
     task_type = require_task_type(gt, metadata)
     if task_type is None:
         return zero_result(method="agentic_multidim_missing_task_type", components=REWARD_COMPONENTS)
-    weights = active_weights(gt, metadata, task_type=task_type, dims=DIMS)
+    weights = active_weights(gt, metadata, task_type=task_type, dims=DIMS, defaults=_DEFAULT_DIM_WEIGHTS)
     if weights is None:
         return zero_result(method="agentic_multidim_bad_weights", components=REWARD_COMPONENTS)
     expected = expected_num_images(gt, metadata)
@@ -106,8 +107,16 @@ def compute_score(
         return result
 
     rewards = assessment.dimension_scores(task_type=task_type, expected=expected, ground_truth=gt)
+    score = weighted_score(rewards, weights)
+    if assessment.needs_improvement and weights.keys() - {"improve"}:
+        baseline = dict(rewards, reflect=assessment.first_pass_reflection(gt), improve=0.0)
+        # A first-pass YES earns the result point without a revision. A better
+        # second NO can earn lift below that ceiling without receiving result credit.
+        if task_type == "reflect":
+            baseline["result"] = 1.0
+        score = min(score, weighted_score(baseline, weights))
     result.update(
-        score=weighted_score(rewards, weights),
+        score=score,
         **{f"reward_{dim}": float(rewards[dim]) for dim in DIMS},
         reward_done=float(assessment.closed),
         protocol_ok=int(rewards["format"] == 1.0),
@@ -124,11 +133,14 @@ class ToolObservation:
         name: Matched tool name, either ``generate_image`` or ``judge_image``.
         content: Original response text, retained for judge parsing.
         end: Exclusive end offset of the blanked response in ``Trajectory.text``.
+        image_id: Runtime ``(position, path)`` identity of the image this observation
+            produced or judged.
     """
 
     name: str
     content: str
     end: int
+    image_id: tuple[int, str] | None = None
 
 
 class JudgeHit(NamedTuple):
@@ -138,6 +150,7 @@ class JudgeHit(NamedTuple):
     aesthetics: float
     good_enough: bool | None
     end: int
+    image_id: tuple[int, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -216,12 +229,13 @@ class TrajectoryAssessment:
     def closed(self) -> bool:
         """Whether the final policy decision closes a valid, unblocked judge context."""
         return bool(
-            self._judges
-            and not self._blocked
-            and self._rewrites_after_yes == 0
-            and self._decision.terminal_done
-            and (self._decision.policy_reflection or self._decision.forced_context)
+            self._judges and not self._blocked and self._rewrites_after_yes == 0 and self._decision.terminal_done
         )
+
+    @property
+    def needs_improvement(self) -> bool:
+        """Whether the rollout started with an explicit ``good_enough=NO`` verdict."""
+        return bool(self._judges) and self._judges[0].good_enough is False
 
     @property
     def _trusted_judge_reward(self) -> float:
@@ -231,6 +245,12 @@ class TrajectoryAssessment:
         """Return trajectory diagnostics without choosing the scorer's output schema."""
         judge_ok = len(self._judges)
         judge_total = judge_ok + self._judge_failed
+        _, raw_delta = improve_score(
+            self._judges,
+            closed=self.closed,
+            blocked=self._blocked,
+            rewrite_after_yes=self._rewrites_after_yes,
+        )
         return {
             "num_hermes_tool_calls": len(self._calls),
             "num_generate_image_prompts": len(generate_prompts(self._calls)),
@@ -238,6 +258,7 @@ class TrajectoryAssessment:
             "judge_parse_ok": judge_ok,
             "judge_parse_fail": self._judge_failed,
             "judge_parse_ok_rate": judge_ok / judge_total if judge_total else 0.0,
+            "judge_delta": float(raw_delta),
             "terminal_done": int(self._decision.terminal_done),
             "terminal_policy_reflection": int(self._decision.policy_reflection),
             "forced_reflection_context": int(self._decision.forced_context),
@@ -247,8 +268,18 @@ class TrajectoryAssessment:
             "reward_tool": self._trusted_judge_reward,
         }
 
+    def first_pass_reflection(self, ground_truth: Mapping[str, Any]) -> float:
+        """Score the preferred verdict without credit for revisions preceding it."""
+        verdict = preferred_judge(self._judges)
+        reference = reference_reflection(ground_truth) or judge_feedback(
+            obs.content for obs in self._trajectory.observations if obs.end == verdict.end
+        )
+        return reflection_score(
+            judge_quality(self._judges), reflection_text(self._trajectory.text[verdict.end :]), reference
+        )
+
     def dimension_scores(self, *, task_type: str, expected: int, ground_truth: Mapping[str, Any]) -> dict[str, float]:
-        """Evaluate the five RPCO dimensions, preserving task-specific result counts."""
+        """Evaluate the RPCO dimensions, preserving task-specific result counts."""
         text = self._trajectory.text
         trusted_ends = {hit.end for hit in self._judges}
         reference = reference_reflection(ground_truth) or judge_feedback(
@@ -261,13 +292,23 @@ class TrajectoryAssessment:
         plan_lines = extract_plan_lines(text[:first_call_start])
         submission_images = (
             sum(obs.name == "generate_image" and obs.end < self._judges[0].end for obs in self._trajectory.observations)
-            if task_type == "reflect" and self._judges
+            if self._judges
             else None
         )
-        return {
-            "reflect": reflection_score(judge_quality(self._judges), reflection_text(text), reference)
+        reflect = (
+            reflection_score(judge_quality(self._judges), reflection_text(text[self._judges[0].end :]), reference)
             if self._judges
-            else 0.0,
+            else 0.0
+        )
+        improve, _ = improve_score(
+            self._judges,
+            closed=self.closed,
+            blocked=self._blocked,
+            rewrite_after_yes=self._rewrites_after_yes,
+        )
+        improve = min(improve, reflect)
+        return {
+            "reflect": reflect,
             "plan": plan_coverage(plan_lines, reference_subtasks(ground_truth)),
             "format": format_score(
                 text,
@@ -276,8 +317,6 @@ class TrajectoryAssessment:
                 judged_after_last_generate=bool(judge_indices)
                 and (not generate_indices or max(judge_indices) > max(generate_indices)),
                 terminal_done=self._decision.terminal_done,
-                policy_reflection=self._decision.policy_reflection,
-                forced_context=self._decision.forced_context,
                 plan_lines=plan_lines,
             ),
             "tool": self._trusted_judge_reward,
@@ -291,6 +330,7 @@ class TrajectoryAssessment:
                 judges=self._judges,
                 submission_images=submission_images,
             ),
+            "improve": improve,
         }
 
 
@@ -397,7 +437,7 @@ def resolve_runtime_trajectory(messages: Any) -> Trajectory | None:
                     continue
             else:
                 continue
-            observations.append(ToolObservation(name, content, position + len(content)))
+            observations.append(ToolObservation(name, content, position + len(content), image_id=latest_image))
             parts.append(" " * len(content) + "\n")
             position += len(content) + 1
     return Trajectory("".join(parts), tuple(observations), blocked, tuple(forced_reflection_ends))
@@ -414,6 +454,7 @@ def zero_result(*, method: str, components: Sequence[str]) -> dict[str, float | 
         "judge_parse_ok": 0,
         "judge_parse_fail": 0,
         "judge_parse_ok_rate": 0.0,
+        "judge_delta": 0.0,
         "protocol_ok": 0,
         "rewrite_after_yes": 0,
         "rollout_valid": 0,
@@ -506,24 +547,16 @@ def generate_prompts(calls: Sequence[tuple[int, int, dict[str, Any]]]) -> list[s
 
 
 def assistant_prose(text: str) -> str:
-    """Remove tool syntax from policy prose."""
+    """Remove tool syntax and think blocks from policy prose."""
     prose = TOOL_CALL_RE.sub(" ", text or "")
     prose = TOOL_OBS_LINE_RE.sub(" ", prose)
-    prose = re.sub(r"</?think>", " ", prose, flags=re.IGNORECASE)
+    prose = re.sub(r"<think>.*?</think>|</?think>", " ", prose, flags=re.IGNORECASE | re.DOTALL)
     return re.sub(r"\s+", " ", prose).strip()
 
 
-def assistant_prose_lines(text: str) -> str:
-    """Strip protocol payloads while preserving plan-item line boundaries."""
-    prose = TOOL_CALL_RE.sub("\n", text or "")
-    prose = TOOL_OBS_LINE_RE.sub("", prose)
-    prose = re.sub(r"</?think>", "", prose, flags=re.IGNORECASE)
-    return prose
-
-
 def tokens(text: str) -> set[str]:
-    """Extract normalized unique word tokens for coverage scoring."""
-    return set(re.findall(r"[a-z0-9_']+", (text or "").lower()))
+    """Extract normalized unique word and CJK tokens for coverage scoring."""
+    return set(re.findall(r"[a-z0-9_']+|[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", (text or "").lower()))
 
 
 def coverage(candidate: str, reference: str) -> float:
@@ -560,7 +593,7 @@ def trusted_judges(observations: Iterable[ToolObservation]) -> list[JudgeHit]:
             continue
         window = observation.content
         statuses = JUDGE_STATUS_RE.findall(window)
-        if len(statuses) != 1 or JUDGE_OBS_HEADER not in window:
+        if len(statuses) != 1 or "VL judge on the last generated image" not in window:
             continue
         status = statuses[0].lower().split()
         if any(
@@ -582,7 +615,7 @@ def trusted_judges(observations: Iterable[ToolObservation]) -> list[JudgeHit]:
             values.append(value)
         accepted = good_enough(window)
         if len(values) == 2 and accepted is not None:
-            hits.append(JudgeHit(values[0], values[1], accepted, observation.end))
+            hits.append(JudgeHit(values[0], values[1], accepted, observation.end, image_id=observation.image_id))
     return hits
 
 
@@ -596,7 +629,7 @@ def terminal_decision(trajectory: Trajectory, judges: Sequence[JudgeHit]) -> Ter
     forced_context = forced_end > judge_end
     text = trajectory.text
     anchor = max(judge_end, forced_end)
-    done = r"Done\."
+    done = r"Done\.?"
     suffix = assistant_prose(text[anchor:])
     suffix = re.sub(r"<\|[^>]+\|>|</?tool_response>|</?assistant>", " ", suffix, flags=re.IGNORECASE)
     suffix = re.sub(r"^\s*(?:assistant|user)\s+", "", suffix, flags=re.IGNORECASE)
@@ -619,29 +652,52 @@ def generates_after_first_yes(calls: list[tuple[int, int, dict[str, Any]]], judg
 
 def extract_plan_lines(text: str) -> list[str]:
     """Extract substantive numbered or bulleted policy plan items."""
-    prose = assistant_prose_lines(text)
-    header = re.search(r"\bPlan\s*:", prose, re.IGNORECASE)
-    body = prose[header.end() :] if header else prose
-    return [
-        line
-        for match in re.finditer(r"(?m)^\s*(?:[-*+]|\d+[.)])\s+(.+)$", body)
-        if len(tokens(line := match.group(1).strip())) >= 4
-    ]
+    return plan_lines_from_prose(TOOL_OBS_LINE_RE.sub("", text or ""))
 
 
 def reflection_text(text: str) -> str:
-    """Extract policy reflection prose without its terminal ``Done.`` marker."""
-    prose = assistant_prose(text)
-    match = re.search(r"\bReflection\s*:(.*?)(?:\bDone\.\s*$|$)", prose, re.IGNORECASE | re.DOTALL)
-    return match.group(1).strip() if match else ""
+    """Extract policy reflection prose without its terminal ``Done`` marker."""
+    prose = re.sub(r"\bDone\.?\s*$", "", assistant_prose(text), flags=re.IGNORECASE)
+    return REFLECTION_RE.sub(" ", prose).strip()
+
+
+def preferred_judge(judges: Sequence[JudgeHit]) -> JudgeHit:
+    """Return the first accepted verdict, or the final verdict when none accepted."""
+    return next((hit for hit in judges if hit.good_enough is True), judges[-1])
 
 
 def judge_quality(judges: Sequence[JudgeHit]) -> float:
     """Mean C/A of the first accepted verdict, else of the last verdict."""
     if not judges:
         return 0.0
-    preferred = next((hit for hit in judges if hit.good_enough is True), judges[-1])
+    preferred = preferred_judge(judges)
     return 0.5 * (preferred.correctness + preferred.aesthetics)
+
+
+def improve_score(
+    judges: Sequence[JudgeHit],
+    *,
+    closed: bool,
+    blocked: bool,
+    rewrite_after_yes: int,
+) -> tuple[float, float]:
+    """Return ``(score, raw_delta)`` for judge lift across distinct generated images.
+
+    Gated on a closed, unblocked trajectory with no rewrites after YES, at least two
+    trusted verdicts starting from ``good_enough=False``, and distinct runtime
+    ``image_id`` provenance between the first and preferred verdicts so re-judging the
+    same PNG cannot farm VLM variance.
+    """
+    if not closed or blocked or rewrite_after_yes > 0 or len(judges) < 2:
+        return 0.0, 0.0
+    first = judges[0]
+    if first.good_enough is not False:
+        return 0.0, 0.0
+    best = preferred_judge(judges)
+    if first.image_id is None or best.image_id is None or best.image_id == first.image_id:
+        return 0.0, 0.0
+    raw_delta = ((best.correctness - first.correctness) + (best.aesthetics - first.aesthetics)) / 2.0
+    return max(0.0, min(1.0, raw_delta)), raw_delta
 
 
 def reference_reflection(ground_truth: Mapping[str, Any]) -> str:
@@ -688,14 +744,12 @@ def format_score(
     successful_generates: int,
     judged_after_last_generate: bool,
     terminal_done: bool,
-    policy_reflection: bool,
-    forced_context: bool,
     plan_lines: Sequence[str],
 ) -> float:
     """Fraction of structural protocol checks the trajectory passes.
 
     A valid rollout with fully parsed tool calls earns the first two checks,
-    setting a format floor of 0.4 for reflect and 1/3 for plan.
+    setting a format floor of 0.5 for reflect and 0.4 for plan.
     """
     raw_blocks = len(TOOL_CALL_RE.findall(text))
     calls = extract_tool_calls(text)
@@ -706,11 +760,7 @@ def format_score(
         terminal_done,
     ]
     if task_type == "plan":
-        checks.extend((bool(plan_lines), policy_reflection or forced_context))
-    else:
-        # The loop force-injects Reflection (stripped from prose) then the policy writes Done.
-        # Count forced_context so the default curriculum can still saturate format.
-        checks.append(bool(REFLECTION_RE.search(assistant_prose(text))) or forced_context)
+        checks.append(bool(plan_lines))
     return sum(checks) / len(checks)
 
 
@@ -729,7 +779,7 @@ def result_score(
     if blocked or not terminal_done or successful_generates < 1 or rewrite_after_yes > 0:
         return 0.0
     if task_type == "plan":
-        return float(successful_generates == expected)
+        return float((submission_images if submission_images is not None else successful_generates) == expected)
     counted = successful_generates if submission_images is None else submission_images
     final_yes = bool(judges) and judges[-1].good_enough is True
     # Fail closed on a terminal NO: early-stop alone is not a free result point.
@@ -786,7 +836,7 @@ def require_task_type(ground_truth: Mapping[str, Any], extra_info: Mapping[str, 
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
     task_type = str(raw).strip()
-    return task_type if task_type in TASK_TYPES else None
+    return task_type if task_type in ("reflect", "plan") else None
 
 
 def expected_num_images(ground_truth: Mapping[str, Any], extra_info: Mapping[str, Any]) -> int:

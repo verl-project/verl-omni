@@ -85,6 +85,31 @@ def test_healthy_jsonl_passes_and_normalizes_double_actor_prefix(tmp_path: Path)
     assert summary["step1_invariants"]["latents_dtype"] == "torch.float32"
 
 
+def test_streaming_ocr_checks_the_reward_path_and_weighted_scores(tmp_path: Path) -> None:
+    metrics = {
+        "actor/loss": 0.1,
+        "actor/grad_norm": 1.0,
+        "timing_s/gen": 2.0,
+        "critic/reward/ocr/mean": 0.5,
+        "critic/reward/jpeg/mean": -0.1,
+        "critic/reward/combined/mean": 0.2,
+        "critic/rewards/mean": 0.2,
+    }
+
+    def check(data):
+        path = _write_jsonl(tmp_path / "metrics.jsonl", [{"step": 1, "data": data}])
+        return _checker.check_diffusion_numerical_health(jsonl_path=path, require_streaming_ocr=True)
+
+    assert check(metrics)["passed"]
+    with pytest.raises(ValueError, match="batch reward phase"):
+        check({**metrics, "timing_s/reward": 0.0})
+    for key in ("critic/reward/combined/mean", "critic/rewards/mean"):
+        with pytest.raises(ValueError, match=key):
+            check({**metrics, key: 0.4})
+    with pytest.raises(ValueError, match="critic/reward/ocr/mean"):
+        check({k: v for k, v in metrics.items() if k != "critic/reward/ocr/mean"})
+
+
 def test_console_log_parser_handles_ansi_and_numpy_scalar_wrappers(tmp_path: Path) -> None:
     log = tmp_path / "train.log"
     log.write_text(

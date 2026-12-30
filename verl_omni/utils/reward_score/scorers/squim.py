@@ -146,12 +146,6 @@ async def compute_score_squim_batched(
     return await reward_model.score(request)
 
 
-# Shared per-sample path used by both entries.
-_TARGET_SAMPLE_RATE = 16_000
-_MIN_WAVEFORM_SAMPLES = 16  # rejects garbage before resampling
-_MODEL_MIN_SAMPLES = 64  # the bundle's convolution window
-
-
 @functools.cache
 def _ranges() -> dict[str, tuple[float, float]]:
     """Per-metric (low, high) bounds; the PESQ bounds come from the bundle.
@@ -213,7 +207,10 @@ def _prepare_waveform(solution_audio) -> torch.Tensor:
             f"SQUIM scorer expects a mono waveform with shape (T,) or leading singleton dimensions, "
             f"got {tuple(tensor.shape)}."
         )
-    if tensor.numel() < _MIN_WAVEFORM_SAMPLES:
+    target_sample_rate = 16_000
+    min_waveform_samples = 16  # rejects garbage before resampling
+    model_min_samples = 64  # the bundle's convolution window
+    if tensor.numel() < min_waveform_samples:
         raise ValueError(f"SQUIM scorer received too short a waveform ({tensor.numel()} samples).")
     if not torch.isfinite(tensor).all():
         raise ValueError("SQUIM scorer received a waveform containing NaN or infinity.")
@@ -221,11 +218,11 @@ def _prepare_waveform(solution_audio) -> torch.Tensor:
         raise TypeError(f"SQUIM scorer sample rate must be an integer, got {sample_rate!r}.")
     if int(sample_rate) != sample_rate or int(sample_rate) <= 0:
         raise TypeError(f"SQUIM scorer sample rate must be a positive integer, got {sample_rate!r}.")
-    if int(sample_rate) != _TARGET_SAMPLE_RATE:
+    if int(sample_rate) != target_sample_rate:
         import torchaudio.functional  # the omni extra; deferred so plain imports stay lean
 
-        tensor = torchaudio.functional.resample(tensor, int(sample_rate), _TARGET_SAMPLE_RATE)
-    if tensor.numel() < _MODEL_MIN_SAMPLES:
+        tensor = torchaudio.functional.resample(tensor, int(sample_rate), target_sample_rate)
+    if tensor.numel() < model_min_samples:
         raise ValueError(f"SQUIM scorer received too short a waveform ({tensor.numel()} samples at 16 kHz).")
     return tensor
 

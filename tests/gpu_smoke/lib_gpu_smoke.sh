@@ -9,7 +9,6 @@ cd "${REPO_ROOT}"
 
 log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 pass() { echo "[PASS] $*"; }
-skip() { echo "[SKIP] $*"; }
 fail() { echo "[FAIL] $*"; }
 sep()  { printf '%0.s-' {1..78}; echo; }
 
@@ -157,23 +156,34 @@ run_test() {
 
     set +e
     "$@" 2>&1 | tee "${logfile}"
-    local rc="${PIPESTATUS[0]}"
+    local rc="${PIPESTATUS[0]}" tee_rc="${PIPESTATUS[1]}"
     set -e
+    if [[ "${tee_rc}" -ne 0 ]]; then
+        fail "[${id}] Unable to write test log: tee exit=${tee_rc}"
+    fi
 
     local end_ts; end_ts="$(date +%s)"
     local elapsed=$(( end_ts - start_ts ))
+
+    # The V1 agent loops log and absorb rollout-session errors (the replay buffer
+    # pads or refills the failed prompt groups), so exit 0 alone does not prove a clean run.
+    local log_guard_status=0
+    python3 "${GPU_SMOKE_DIR}/check_gpu_smoke_log.py" --log "${logfile}" || log_guard_status=$?
 
     TEST_IDS+=("${id}")
     TEST_NAMES+=("${name}")
     TEST_DURATIONS+=("${elapsed}s")
     TEST_LOG_FILES+=("${logfile}")
 
-    if [[ "${rc}" -eq 0 ]]; then
+    if [[ "${log_guard_status}" -ne 0 ]]; then
+        TEST_RESULTS+=("FAIL")
+        fail "[${id}] ${name}  (${elapsed}s)  exit=${rc} log_guard=${log_guard_status}"
+    elif [[ "${tee_rc}" -ne 0 ]]; then
+        TEST_RESULTS+=("FAIL")
+        fail "[${id}] ${name}  (${elapsed}s)  exit=${rc} tee_exit=${tee_rc}"
+    elif [[ "${rc}" -eq 0 ]]; then
         TEST_RESULTS+=("PASS")
         pass "[${id}] ${name}  (${elapsed}s)"
-    elif [[ "${rc}" -eq 5 ]]; then
-        TEST_RESULTS+=("SKIP")
-        skip "[${id}] ${name}  (${elapsed}s) (skipped)"
     else
         TEST_RESULTS+=("FAIL")
         fail "[${id}] ${name}  (${elapsed}s)  exit=${rc}"
@@ -187,7 +197,7 @@ gpu_smoke_summary() {
     echo "  SMOKE TEST SUMMARY"
     sep
 
-    local passed=0 failed=0 skipped=0
+    local passed=0 failed=0
     {
         echo "Test Results  -  $(date '+%Y-%m-%d %H:%M:%S')"
         echo "Repo: ${REPO_ROOT}"
@@ -208,7 +218,6 @@ gpu_smoke_summary() {
         case "${result}" in
             PASS) (( ++passed  )) ;;
             FAIL) (( ++failed  )) ;;
-            SKIP) (( ++skipped )) ;;
         esac
 
         printf "%-4s  %-7s  %-8s  %s\n" \
@@ -221,8 +230,8 @@ gpu_smoke_summary() {
 
     sep | tee -a "${SUMMARY_LOG}"
 
-    local total=$(( passed + failed + skipped ))
-    echo "  Total: ${total}  |  Passed: ${passed}  |  Failed: ${failed}  |  Skipped: ${skipped}" \
+    local total=$(( passed + failed ))
+    echo "  Total: ${total}  |  Passed: ${passed}  |  Failed: ${failed}" \
         | tee -a "${SUMMARY_LOG}"
     echo "  Full logs: ${LOG_DIR}" | tee -a "${SUMMARY_LOG}"
     sep | tee -a "${SUMMARY_LOG}"

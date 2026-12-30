@@ -1,6 +1,6 @@
 # GPU Smoke Tests
 
-Last updated: 12/11/2026.
+Last updated: 12/30/2026.
 
 GPU smoke tests validate GPU-only trainer, rollout, worker, reward, and
 agent-loop paths with small workloads. They are intentionally lightweight: use
@@ -15,9 +15,9 @@ The smoke suite is split by code-change coverage under `tests/gpu_smoke/`:
 
 | Group script | CI label | Default GPUs | What it covers |
 |---|---|---|---|
-| [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts |
-| [`run_gpu_smoke_omni_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_omni_e2e.sh) | `ci-e2e-omni` | 2 | Omni trainer end-to-end paths (Qwen3-Omni GSPO/DPO, Qwen3-TTS GRPO, MiniCPM-o 4.5 thinker GSPO, Qwen3-Omni colocate-async) and the Qwen3-Omni true on-policy gate, which runs on Hopper GPUs and is reported as skipped elsewhere |
-| [`run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh) | `ci-e2e-diffusion` | 4 | Diffusion end-to-end training (Qwen-Image-Edit, FlowGRPO, online DPO, DiffusionNFT, MiniMax-H3 on the v1 sync trainer; v1 separate_async; v0 remains for Bagel and the v0 separate layout) |
+| [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts, and the Boogu-Image adapter tests (test 11: boogu-image ships only in the GPU image) |
+| [`run_gpu_smoke_omni_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_omni_e2e.sh) | `ci-e2e-omni` | 2 | Omni trainer end-to-end paths (Qwen3-Omni GSPO/DPO, Qwen3-TTS GRPO, MiniCPM-o 4.5 thinker GSPO, MiniCPM-o 4.5 talker OPD recipe LoRA on the packed actor, Qwen3-Omni colocate-async, Qwen3-Omni on-policy distillation with a frozen `vllm_omni` teacher pool) |
+| [`run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh) | `ci-e2e-diffusion` | 4 | Diffusion end-to-end training and checks: Qwen-Image and Qwen-Image-Edit FlowGRPO, online DPO, DiffusionNFT and DiffusionART on the v1 sync trainer; FlowGRPO v1 separate_async; SD3 FlowGRPO v1 colocate_async; Diffusion OPD v1 sync and separate_async; MiniMax-H3 T2VA FlowGRPO with managed ImageBind, and FL2VA and Ref2VA FlowGRPO with local stub rewards; Boogu-Image DiffusionNFT; Qwen-Image VeOmni LoRA FlowGRPO; v0 Bagel PickScore LoRA FlowGRPO and the v0 separate layout; image-preview, H3 offload-placeholder and V1 checkpoint-recovery pytest cases |
 
 [`run_gpu_smoke_tests.sh`](../../tests/gpu_smoke/run_gpu_smoke_tests.sh) runs all
 groups **sequentially** for local use. 
@@ -77,18 +77,34 @@ Shared helpers live in [`lib_gpu_smoke.sh`](../../tests/gpu_smoke/lib_gpu_smoke.
    [`tests/gpu_smoke/select_gpu_smoke_groups.py`](../../tests/gpu_smoke/select_gpu_smoke_groups.py).
    If the new test — or its fixtures, checkpoint builders, or patch modules —
    lives outside the patterns of the group it belongs to, extend that group's
-   tuple there. The `paths:` filters in `.github/workflows/gpu_smoke.yml` only
-   decide whether the workflow triggers at all (current filters already cover
-   `verl_omni/**`, `tests/gpu_smoke/**`, `tests/agent_loop/**`,
-   `tests/reward_loop/**`, `tests/workers/**`, `tests/special_e2e/**`, and
-   `pyproject.toml`); editing workflow files is CI infrastructure and needs
-   maintainer approval — the selector script is the contributor-owned knob.
+   tuple there. The `paths:` filter in `.github/workflows/gpu_smoke.yml` is
+   the table of GPU-relevant paths: it decides whether the workflow triggers,
+   and the selector drops every changed file outside it, so such a file
+   selects nothing (current filters cover `verl_omni/**`, `tests/gpu_smoke/**`,
+   `tests/agent_loop/**`, `tests/reward_loop/**`, `tests/workers/**`,
+   `tests/special_e2e/**`, `tests/model_merger/**`, and `pyproject.toml`);
+   editing workflow files is CI infrastructure and needs maintainer approval —
+   the selector script is the contributor-owned knob.
 
    A selector pattern does not make the workflow *trigger*: a change touching
    only paths outside the workflow's own `paths:` filters (e.g. an `examples/`
-   launcher) will not start GPU smoke at all, even when a selector pattern
-   matches it. In that case ask a maintainer to extend the filters — that file
-   is CI infrastructure.
+   launcher) will not start GPU smoke at all, and the selector ignores such a
+   file too, so a selector pattern for it has no effect. In that case ask a
+   maintainer to extend the filters — that file is CI infrastructure.
+
+### Swallowed rollout errors fail the test
+
+A `run_test` command that exits `0` can still hide a broken rollout: the V1
+agent loops log a session error (`Session failed for uid=...` or
+`Error in _run_prompt ...`), tag the prompt group `failure`, and let the replay
+buffer pad or refill it, so the trainer finishes normally. `run_test` therefore
+scans each test log with
+[`check_gpu_smoke_log.py`](../../tests/gpu_smoke/check_gpu_smoke_log.py) and
+reports `FAIL ... exit=0 log_guard=1` when it finds such a line (`log_guard=2`
+when the log cannot be read); the traceback follows the matched line in the log.
+Aborted requests retried during weight sync do not raise and do not trip the
+guard. To cover another swallow site, add its log signature to
+`SWALLOWED_ERROR_PATTERNS` in that script.
 
 ## Run Locally
 
@@ -99,8 +115,8 @@ Smoke tests need a working CUDA environment, Ray, and the pinned `verl` /
 `vllm-omni` dependencies. From the repo root:
 
 ```bash
-uv pip install vllm==0.33.0 --torch-backend=auto
-uv pip install -e ".[gpu,dev,audio,omni,ocr,veomni]" --torch-backend=auto
+uv pip install vllm==0.35.0
+uv pip install -e ".[gpu,dev,audio,omni,ocr,veomni]"
 ```
 
 Run `ray stop --force` before starting if a previous Ray session is still active.
@@ -208,9 +224,11 @@ groups for the PR.
 ### Automatic `ready-for-ci` selection
 
 For pull requests, `ready-for-ci` reads the changed file list and selects the
-smallest known group set that covers those paths. The selector also assigns
-non-overlapping `CUDA_VISIBLE_DEVICES` ranges so all selected groups fit within
-8 GPUs:
+smallest known group set that covers those paths. A changed file outside the
+workflow's `paths:` filter selects nothing, and a diff made only of such files
+selects no group: no runner is created and no GPU smoke job runs. The selector
+also assigns non-overlapping `CUDA_VISIBLE_DEVICES` ranges so all selected
+groups fit within 8 GPUs:
 
 | Selected groups | Device assignment |
 |---|---|
@@ -224,10 +242,11 @@ The mapping is intentionally conservative:
 
 | Changed paths | Selected group |
 |---|---|
-| `verl_omni/workers/**`, `verl_omni/agent_loop/**`, `verl_omni/reward_loop/**`, matching GPU tests | `ci-core` |
+| `verl_omni/workers/**`, `verl_omni/agent_loop/**`, `verl_omni/reward_loop/**`, `tests/model_merger/test_boogu_image_*.py`, matching GPU tests | `ci-core` |
 | `verl_omni/trainer/omni/**`, `verl_omni/trainer/config/omni/**`, `tests/special_e2e/*omni*`, `verl_omni/pipelines/qwen3_omni/**`, `verl_omni/pipelines/minicpm/**`, omni e2e scripts | `ci-e2e-omni` |
 | `verl_omni/trainer/diffusion/**`, `verl_omni/trainer/config/diffusion/**`, `verl_omni/pipelines/**` (qwen3_omni/minicpm changes also select `ci-e2e-omni`), diffusion e2e scripts | `ci-e2e-diffusion` |
 | shared CI/test helpers, package metadata, shared trainer config, or unknown GPU-smoke paths | all groups |
+| outside the smoke's push filter (docs, CPU tests, agent instructions, examples) | none |
 
 Pushes to `main` and `v0.*` still run all groups. If future group definitions
 would require more than 8 GPUs in one `ready-for-ci` run, CI fails closed instead
@@ -235,22 +254,27 @@ of oversubscribing devices.
 
 ### Other CI workflows on PRs
 
-Several non-GPU workflows also run when a PR carries any label whose name
-contains `ci` (including the labels above):
+On pull requests, `.github/workflows/pr-ci.yml` runs `pr-lint.yml` and (when
+the diff matches `cpu_unit_tests.yml`'s `paths:` filter) a single
+`cpu_unit_tests.yml` pass before starting `gpu_smoke.yml` and `npu_smoke.yml`.
+Several standalone non-GPU workflows also run when a PR carries any label whose
+name contains `ci`:
 
 - `pre-commit.yml`
-- `cpu_unit_tests.yml`
 - `sanity.yml`
 - `doc.yml`
-- `check-pr-title.yml`
 
-So adding `ci-core` triggers both the core GPU smoke group and the CPU checks.
+`check-pr-format.yml` checks PR title and description automatically on every
+open pull request without a label.
+
+So adding `ci-core` runs lint, matching CPU unit tests, the core GPU smoke
+group, and the standalone CPU checks.
 
 ### Label auto-removal
 
 When new commits are pushed or a PR is reopened, `.github/workflows/drop-ci-labels.yml`
 removes all labels whose names contain `ci`. Re-apply the label you need after
-each push.
+each push. The reason is in {doc}`ci_cd`.
 
 ### Debugging CI failures
 

@@ -404,7 +404,7 @@ class MiniMaxH3PipelineWithLogProb(MiniMaxH3WeightSyncMixin, MiniMaxH3Pipeline, 
         # Take the step count from the schedule, not from num_steps: its boundary count is an upstream convention.
         num_transitions = h3_transition_count(video_sigmas, audio_sigmas)
         if self._flow_grpo_window_size is None:
-            selected = set(range(num_transitions))
+            selected = set(range(num_transitions - 1))
         else:
             window_size = int(self._flow_grpo_window_size)
             low, high = self._flow_grpo_window_range or [0, num_transitions]

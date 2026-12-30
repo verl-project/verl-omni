@@ -1,6 +1,6 @@
 # Qwen3-Omni Thinker GSPO recipes
 
-Last updated: 12/11/2026
+Last updated: 12/22/2026
 
 This directory contains both FSDP2 and Megatron recipes. For non-Megatron
 setup, data preparation and training instructions, see the
@@ -19,14 +19,78 @@ defaults and accept CLI overrides.
 | AVQA LoRA | FSDP2 / GPU | [AVQA LoRA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_avqa_v1.sh) |
 | AVQA full-parameter | FSDP2 / NPU | [AVQA NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh) |
 | NExT-QA full-parameter | FSDP2 / NPU | [NExT-QA NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh) |
+| NExT-QA full-parameter | VeOmni / NPU | [NExT-QA VeOmni NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh) |
 | AudioMCQ full-parameter, separate-async | Megatron / GPU | [AudioMCQ](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh) |
 | AVQA image+audio full-parameter, separate-async | Megatron / GPU | [AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_separate_async.sh) |
 | Original AVQA video+audio full-parameter, separate-async | Megatron / GPU | [AVQA video](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_video_separate_async.sh) |
 | Geo3K full-parameter, separate-async | Megatron / GPU | [Geo3K](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh) |
 
-The following sections describe the **Megatron AudioMCQ**, **AVQA**, and **Geo3K** recipes,
+The following sections describe the **NExT-QA VeOmni NPU**, **Megatron AudioMCQ**, **AVQA**, and **Geo3K** recipes,
 their dependency prerequisites and validation limits. For model-adapter development, see the
 [Megatron integration notes](../../../docs/contributing/integrating_an_omni_model.md#21-megatron-training-adapters).
+
+## NExT-QA with VeOmni on Ascend NPU
+
+[`run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh)
+trains all Thinker parameters with the VeOmni backend using the existing NExT-QA
+dataset (`NextQARLHFDataset`) and reward scorer (`choice_reward.py`).
+
+Install the [NPU training stack](../../../docs/start/install_npu.md), then
+VeOmni 0.1.14 following its
+[Ascend guide](https://github.com/ByteDance-Seed/VeOmni/blob/v0.1.14/docs/hardware_support/get_started_npu.md).
+Source CANN/ATB on every Ray node before launching:
+
+```bash
+MODEL_PATH=/models/Qwen3-Omni-30B-A3B-Instruct \
+TRAIN_FILE=/datasets/NextQA/train.parquet \
+VAL_FILE=/datasets/NextQA/validation.parquet \
+bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh
+```
+
+Defaults are 16 NPUs, rollout TP=4, actor EP=1, prompt batch 32, validation
+batch 128, eight samples per prompt, dynamic micro-batching (12288 actor tokens
+/ 16384 log-prob tokens per NPU), LR `1e-6`, and 500 training steps.
+Prompt/response limits are 8192/1024. Override topology with `N_GPUS_PER_NODE`, `NNODES`,
+`ROLLOUT_TP` and `ACTOR_EP`; trailing Hydra arguments take precedence.
+
+The launcher selects packed FlashAttention (`flash_attention_2`), fused NPU MoE
+(`fused_npu`), chunked CE (`chunk_loss`), and `torch_npu` RMSNorm and text/vision
+RoPE kernels. Reference operators inherit
+actor settings through Hydra interpolation. `MULTI_STREAM_MEMORY_REUSE=2` and
+`VERL_USE_EXTERNAL_MODULES` (preserving any preset hardware plugin prefix) are
+forwarded to Ray workers as strings. Rollout uses `PIECEWISE` graphs and
+`weight_nz_mode=0`. Combined stdout/stderr is saved to a timestamped log;
+`LOG_FILE` and `RUN_TIME` are overridable.
+
+For backend comparisons against FSDP2, match FP32 parameter storage with BF16
+compute precision, hardware, data, and training settings (VeOmni's default
+mixed precision stores FP32 parameters with BF16 compute), and use separate
+output directories rather than resuming across backends. On 16 NPUs through
+step 120 (`val-core/nextqa/reward/mean@1`, performance averaged over steps
+5–120 with fixed micro-batch 1 on both backends for an apples-to-apples
+comparison):
+
+| Metric | FSDP2 FP32 | VeOmni (mbs=1) |
+| --- | ---: | ---: |
+| Validation reward at step 120 | 0.8377 | 0.8397 |
+| Best validation reward (step 100) | 0.8391 | 0.8401 |
+| Mean step time (s) | 333.44 | 236.02 |
+| Mean actor update time (s) | 169.63 | 95.37 |
+| Max logged actor reserved memory (GB) | 55.01 | 44.46 |
+
+With the launcher's shipped `use_dynamic_bsz=true` defaults (12288 actor /
+16384 log-prob tokens per NPU) over the same steps 5–120 on 16 NPUs, VeOmni
+reduces mean step time to 144.63 s (-56.62% vs. FSDP2 FP32, 2.31× speedup;
+median 146.36 s vs. 320.38 s), mean actor update time to 46.71 s (-72.46%),
+and mean old-log-prob time to 16.67 s (vs. 56.94 s), while maintaining
+comparable actor-rollout probability agreement
+(`training/rollout_probs_diff_mean` 0.010896 vs. 0.011239;
+`training/rollout_actor_probs_pearson_corr` 0.998422 vs. 0.998273).
+
+Validation limits: this recipe keeps `use_audio_in_video=false` (explicit
+separate video and audio items) and does not establish joint audio/video
+interleaving correctness. Talker training and LoRA are not supported on the
+VeOmni backend.
 
 ## AudioMCQ with Megatron and V1 separate-async rollout
 
@@ -39,10 +103,13 @@ only the AudioMCQ recipe overrides, and the toy adds its small-model overrides.
 `OmniMegatronEngine` follows verl's Megatron LM forward flow and selects its
 model-specific config preparation and forward through the registered pipeline
 adapter. The Qwen3-Omni pipeline owns the support checks, config mapping and
-explicit BSHD model call that passes audio tensors and lets the Thinker build M-RoPE.
-It uses BSHD, PP1 and CP1;
-the development audio bridge does not implement packed sequences, dynamic
-micro-batching is disabled, and MTP, dynamic CP and router replay are rejected.
+explicit packed THD model call that passes audio tensors and lets the Thinker build M-RoPE.
+It requires `use_remove_padding=true` and runs PP1 and CP1; dynamic micro-batching
+is disabled, and MTP, fused kernels, dynamic CP and router replay are rejected.
+The Thinker receives the dense `[batch, seq]` ids and keep mask that verl's THD
+path builds for VLMs, padded to the `packed_seq_params` handed to the model.
+Megatron-Bridge's Qwen3-Omni Thinker raises on `packed_seq_params` until its
+packed-sequence forward lands, so GPU runs need that Bridge change.
 Optimizer, old-policy snapshots, losses and weight export remain
 upstream implementations.
 An engine-private config view exposes the nested Thinker text dimensions to
@@ -91,6 +158,9 @@ from a clean checkout:
 2. verl #7901, or an equivalent replacement for closed verl #7767, must land
    with regression coverage for equal-length multimodal position IDs, followed
    by the same verl pin bump here.
+3. Megatron-Bridge's Qwen3-Omni Thinker forward must accept `packed_seq_params`:
+   v0.6.2 and main raise `NotImplementedError` for it, so the packed THD call
+   above stops at the first model forward on those releases.
 
 The 150-step acceptance run used the development dependency overrides described
 above; it validates this integration path but is not evidence that the public
@@ -372,9 +442,9 @@ continue from the tokens already produced.
 Use it when long-tail completions leave GPUs idle in `omni_sync` but a separate
 rollout pool is not available.
 
-`trainer.v1.colocate_async.num_warmup_batches` is the number of prompt batches
-submitted before the first update. This launcher sets it to 2, so training
-starts with that prefetch window already in flight.
+`trainer.v1.colocate_async.watermark_batches` is the target in-flight session inventory,
+in train batches: the actor refills the queue up to it before the first update. This
+launcher sets it to 2, so training starts with that prefetch window already in flight.
 
 Two rollout overrides are deliberate for this mode:
 
@@ -390,7 +460,7 @@ Two rollout overrides are deliberate for this mode:
 The [standalone Geo3K launcher](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh)
 reuses `verl_omni/trainer/config/omni_megatron_trainer.yaml` and the existing
 Qwen3-Omni Megatron adapter. It trains the Thinker language model with frozen
-vision/audio towers. The dependency prerequisites and BSHD/PP1/CP1 limitations
+vision/audio towers. The dependency prerequisites and packed THD/PP1/CP1 limitations
 in the AudioMCQ section also apply.
 
 Prepare [Geometry3K](https://huggingface.co/datasets/hiyouga/geometry3k) with the
@@ -411,7 +481,7 @@ bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_asy
 Defaults use eight GPUs: four TP4/EP4 actor GPUs and four TP4 rollout GPUs,
 GRPO advantages with GSPO clipping (`0.0003`/`0.0004`), LR `1e-6`, and 16 prompts
 with 8 samples each. Prompt/response limits are 1024/3072 tokens; old-policy and
-actor microbatches are both one. Dynamic batching, remove padding, reference KL
+actor microbatches are both one. Dynamic batching, reference KL
 and LR warmup are disabled. Precision-aware optimization offloads FP32 optimizer
 states to CPU; the trajectory-lag threshold is one. The launcher requests 150
 updates, full validation before training and every 10 updates, and no checkpoints.

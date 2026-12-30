@@ -31,7 +31,10 @@ mkdir -p "${WORK_DIR}" "${OUTPUT_DIR}"
 MODEL_PATH="${MODEL_PATH:-}"
 if [[ -z "${MODEL_PATH}" ]]; then
     SOURCE_MODEL_PATH="$("${PYTHON_BIN}" -c \
-        'import sys; from huggingface_hub import snapshot_download; print(snapshot_download(sys.argv[1], revision=sys.argv[2]))' \
+        'import sys
+from huggingface_hub import snapshot_download
+
+print(snapshot_download(sys.argv[1], revision=sys.argv[2], allow_patterns=["*.json", "merges.txt"]))' \
         "${MODEL_REPO}" "${MODEL_REVISION}")"
     # The published tiny checkpoint has four codebooks; the production actor
     # contract has 16, so rebuild its small architecture with random 16-codebook weights.
@@ -59,6 +62,12 @@ SAVE_FREQ=-1 \
 RESUME_MODE=disable \
 PYTHON_BIN="${PYTHON_BIN}" \
 bash examples/grpo_trainer/qwen3_tts/run_qwen3_tts_grpo.sh \
+    actor_rollout_ref.actor.use_dynamic_bsz=true \
+    actor_rollout_ref.actor.ppo_max_token_len_per_gpu=2048 \
+    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=true \
+    actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=2048 \
+    actor_rollout_ref.ref.log_prob_use_dynamic_bsz=true \
+    actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=2048 \
     actor_rollout_ref.rollout.n=2 \
     actor_rollout_ref.rollout.agent.num_workers=2 \
     actor_rollout_ref.rollout.max_num_seqs=4 \
@@ -73,8 +82,12 @@ import re
 import sys
 from pathlib import Path
 
-steps = [int(step) for step in re.findall(r"training/global_step:(\d+)(?!\d)", Path(sys.argv[1]).read_text())]
+text = Path(sys.argv[1]).read_text()
+steps = [int(step) for step in re.findall(r"training/global_step:(\d+)(?!\d)", text)]
 if not steps or max(steps) != 2:
     raise SystemExit(f"Expected training/global_step to reach exactly 2, observed {steps!r}")
+packed = [int(count) for count in re.findall(r"Qwen3-TTS talker micro-batch packed (\d+) samples", text)]
+if not packed or max(packed) < 2:
+    raise SystemExit(f"Expected a talker micro-batch with at least 2 packed samples, observed {packed!r}")
 PY
 echo "Qwen3-TTS GRPO e2e smoke passed; artifacts: ${WORK_DIR}"

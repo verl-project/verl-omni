@@ -49,6 +49,12 @@ def test_to_rgb_image_accepts_singleton_batch_and_grayscale() -> None:
     ]
 
 
+def test_to_rgb_image_keeps_dark_uint8_pixels() -> None:
+    tensor = torch.tensor([[[0, 1]], [[1, 0]], [[0, 1]]], dtype=torch.uint8)
+
+    assert np.asarray(_to_rgb_image(tensor)).tolist() == [[[0, 1, 0], [1, 0, 1]]]
+
+
 @pytest.mark.parametrize(
     ("value", "message"),
     [

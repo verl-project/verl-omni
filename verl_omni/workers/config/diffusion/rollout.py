@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import ClassVar, Optional
 
 from omegaconf import MISSING
 from verl.base_config import BaseConfig
@@ -24,6 +24,7 @@ from verl.workers.config.rollout import (
     CheckpointEngineConfig,
     MultiTurnConfig,
     PrometheusConfig,
+    TraceConfig,
 )
 
 __all__ = [
@@ -127,6 +128,7 @@ class DiffusionRolloutConfig(BaseConfig):
         "full_determinism",
         "seed",
         "max_num_seqs",
+        "prefix_cache_namespace",
     }
 
     name: Optional[str] = MISSING
@@ -139,6 +141,8 @@ class DiffusionRolloutConfig(BaseConfig):
     # Base seed for deterministic training rollout RNG. Per-step base is
     # ``seed + global_step - 1``. null disables rollout seeding.
     seed: Optional[int] = 42
+    # V1 sessions per shared initial noise draw; null keeps independent requests.
+    seed_group_size: Optional[int] = field(default=None, kw_only=True)
     full_determinism: bool = False
 
     prompt_length: int = 512
@@ -222,6 +226,12 @@ class DiffusionRolloutConfig(BaseConfig):
 
     # Diffusion models generate latents without autoregressive token prefix caching; keep False.
     enable_prefix_caching: bool = False
+    # vLLM-Omni clears cached prefixes on weight sync.
+    external_kv_cache_invalidation: ClassVar[str] = "reset"
+    # Assigned by verl when the rollout replica starts.
+    prefix_cache_namespace: Optional[str] = None
+
+    trace: TraceConfig = field(default_factory=TraceConfig)
 
     load_format: str = "dummy"
 
@@ -252,8 +262,35 @@ class DiffusionRolloutConfig(BaseConfig):
         """Convert the rollout backend to vLLM-Omni's canonical config form."""
         return {"default": {"backend": self.rollout_attn_backend}}
 
+    def _validate_seed_group(self) -> None:
+        size = self.seed_group_size
+        if size is not None and (type(size) is not int or not 2 <= size <= self.n or self.n % size):
+            raise ValueError("seed_group_size must be an integer of at least 2 and divide rollout.n.")
+
+    def _validate_cps_window(self) -> None:
+        algo = self.algo
+        if algo is None or algo.sde_type != "cps" or algo.sde_window_size is None:
+            return
+        steps = self.pipeline.num_inference_steps
+        window = algo.sde_window_range
+        # Deterministic replay consumes the clean endpoint without optimizing its log probability.
+        if (
+            algo.noise_level == 0
+            and not self.calculate_log_probs
+            and algo.sde_window_size == steps
+            and tuple(window or ()) == (0, steps)
+        ):
+            return
+        if not window or window[1] >= steps:
+            raise ValueError(
+                "The final CPS denoising step adds no noise and cannot be a training timestep. "
+                "Use a window ending below pipeline.num_inference_steps, or capture the entire "
+                f"trajectory with noise_level=0 and calculate_log_probs=false. Got {window=} and {steps=}."
+            )
+
     def __post_init__(self):
         """Validate the diffusion rollout config"""
+        self._validate_seed_group()
         if self.max_prompt_embed_length is not None and self.max_prompt_embed_length <= 0:
             raise ValueError(f"max_prompt_embed_length must be positive when set, got {self.max_prompt_embed_length}.")
         if self.mode == "sync":
@@ -268,6 +305,8 @@ class DiffusionRolloutConfig(BaseConfig):
 
         if self.prompt_embed_cache_size <= 0:
             raise ValueError(f"prompt_embed_cache_size must be positive, got {self.prompt_embed_cache_size}.")
+
+        self._validate_cps_window()
 
         if self.pipeline_model_parallel_size > 1:
             if self.name == "vllm_omni":

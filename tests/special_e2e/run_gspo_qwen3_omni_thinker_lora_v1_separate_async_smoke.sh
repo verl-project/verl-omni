@@ -56,7 +56,6 @@ python3 -m verl_omni.trainer.main_omni \
     data.truncation='error' \
     data.filter_overlong_prompts=true \
     actor_rollout_ref.model.path="${MODEL_PATH}" \
-    +actor_rollout_ref.model.override_config.attn_implementation=sdpa \
     actor_rollout_ref.model.lora_rank=8 \
     actor_rollout_ref.model.lora_alpha=16 \
     actor_rollout_ref.model.lora_dtype=float32 \
@@ -113,7 +112,7 @@ python3 -m verl_omni.trainer.main_omni \
     reward.reward_manager.source=register \
     reward.reward_manager.name=naive \
     trainer.v1.trainer_mode=omni_separate_async \
-    trainer.v1.separate_async.num_warmup_batches=1 \
+    trainer.v1.separate_async.watermark_batches=1 \
     trainer.v1.separate_async.parameter_sync_step=2 \
     trainer.val_before_train=false \
     trainer.balance_batch=True \

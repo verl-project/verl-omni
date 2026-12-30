@@ -32,6 +32,7 @@ __all__ = [
     "pipeline_class",
     "portable_config",
     "resolve_architecture",
+    "strip_veomni_metadata",
     "transformer_class",
     "transformer_schema",
     "weight_files_with_index",
@@ -120,13 +121,25 @@ def portable_config(config: dict) -> dict:
     return result
 
 
+_VEOMNI_CONFIG_METADATA_KEYS = frozenset(
+    {"model_type", "transformers_version", "ops_implementation", "encoder_data_balance", "tie_word_embeddings"}
+)
+
+
+def strip_veomni_metadata(config: dict, cls: type) -> dict:
+    """Drop VeOmni/Transformers serialization metadata when it mirrors a Diffusers config."""
+    if config.get("_class_name") == cls.__name__ and config.get("model_type") == cls.__name__:
+        return {key: value for key, value in config.items() if key not in _VEOMNI_CONFIG_METADATA_KEYS}
+    return config
+
+
 def transformer_schema(
     base: Path, source_config_path: Path, architecture: str
 ) -> tuple[dict[str, tuple[int, ...]], tuple[str, ...]]:
     """Derive the base transformer schema and validate the actor config against it."""
     cls = transformer_class(architecture)
-    base_config = read_json(base / "config.json")
-    source_config = read_json(source_config_path)
+    base_config = strip_veomni_metadata(read_json(base / "config.json"), cls)
+    source_config = strip_veomni_metadata(read_json(source_config_path), cls)
     fields = set(inspect.signature(cls.__init__).parameters) - {"self"}
     for config in (base_config, source_config):
         if config.get("_class_name") != cls.__name__:

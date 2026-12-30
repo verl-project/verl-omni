@@ -1,6 +1,6 @@
 # How to Add Continuous Batching (Step-Execution) Support for a Diffusion Model
 
-Last updated: 07/23/2026.
+Last updated: 12/18/2026.
 
 This guide explains how to extend an existing diffusion rollout adapter so it
 supports **continuous batching through vLLM-Omni step execution**.
@@ -172,14 +172,14 @@ performed only in `forward()` is available.
 A typical signature is:
 
 ```python
-from vllm_omni.diffusion.worker.utils import DiffusionRequestState
+from vllm_omni.diffusion.worker.utils import StepRequestState
 
 
 def prepare_encode(
     self,
-    state: DiffusionRequestState,
+    state: StepRequestState,
     **kwargs,
-) -> DiffusionRequestState:
+) -> StepRequestState:
     ...
 ```
 
@@ -188,7 +188,7 @@ def prepare_encode(
 The Qwen-Image RL adapter receives pre-tokenized prompts. It extracts:
 
 ```text
-prompt_token_ids
+prompt_ids
 prompt_mask
 negative_prompt_ids
 negative_prompt_mask
@@ -704,7 +704,7 @@ remain float32 across concurrent step-execution requests.
 
 The canonical regression test is:
 
-[`tests/workers/rollout/rollout_vllm/test_vllm_omni_generate.py`](../../tests/workers/rollout/rollout_vllm/test_vllm_omni_generate.py)
+[`tests/workers/rollout/vllm/test_vllm_omni_generate.py`](../../tests/workers/rollout/vllm/test_vllm_omni_generate.py)
 
 Run parity checks between `step_execution=False` and `step_execution=True` for:
 

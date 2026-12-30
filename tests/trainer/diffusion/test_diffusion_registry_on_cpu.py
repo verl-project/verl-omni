@@ -90,6 +90,13 @@ class TestKLPenalty:
 
         assert loss_large > loss_small
 
+    def test_zero_std_dev_t_raises(self):
+        mean = torch.randn(2, 16, 3)
+        std_dev_t = torch.tensor([0.5, 0.0]).view(2, 1, 1)
+
+        with pytest.raises(ValueError, match="KLLoss divides by std_dev_t"):
+            self.kl_loss.compute_loss(prev_sample_mean=mean, ref_prev_sample_mean=mean.clone(), std_dev_t=std_dev_t)
+
 
 # ---------------------------------------------------------------------------
 # register_diffusion_loss / get_diffusion_loss_fn
@@ -195,7 +202,7 @@ class TestDiffusionLossRegistry(unittest.TestCase):
         import os
 
         from hydra import compose, initialize_config_dir
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         import verl_omni
         from verl_omni.workers.config.diffusion.actor import FSDPDiffusionActorConfig
@@ -219,6 +226,28 @@ class TestDiffusionLossRegistry(unittest.TestCase):
 
 
 class TestKLLoss:
+    @pytest.mark.parametrize(
+        ("mode", "target", "metric"),
+        [
+            ("kl", "ref_prev_sample_mean", "actor/kl_loss"),
+            ("distill_kl", "teacher_prev_sample_mean", "actor/distill_kl_loss"),
+        ],
+    )
+    @pytest.mark.parametrize("valid", [[True, False, True, False], [False] * 4])
+    def test_balancing_copies_have_zero_loss_and_gradient(self, mode, target, metric, valid):
+        rows = torch.tensor(valid)
+        mean = torch.tensor([1.0, 1.0, -1.5, -1.5], requires_grad=True)
+        result = get_diffusion_loss_fn(mode)(
+            config=None,
+            model_output={"prev_sample_mean": mean[:, None, None], "std_dev_t": torch.ones(4, 1, 1)},
+            data={target: torch.zeros(4, 1, 1), "valid_trajectory": rows},
+        )
+        expected = mean[rows].square().sum() / (2 * len(mean))
+        torch.testing.assert_close(result.loss, expected)
+        assert result.metrics[metric] == pytest.approx(expected.item())
+        result.loss.backward()
+        torch.testing.assert_close(mean.grad, mean.detach() * rows / len(mean))
+
     def test_computes_kl_loss_and_metrics(self):
         class _Config:
             kl_loss_coef = 0.1

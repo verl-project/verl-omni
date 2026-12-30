@@ -1,6 +1,6 @@
 # SD3.5 FlowGRPO training with a latent reward model
 
-Last updated: 07/20/2026
+Last updated: 12/18/2026
 
 Post-train Stable Diffusion 3.5 Medium with FlowGRPO and a
 diffusion-native reward model (DRM).
@@ -95,6 +95,10 @@ network or place it behind an authenticated proxy when trainer and scorer run
 on different hosts.
 
 ## Step 3: Perform FlowGRPO training
+
+The recipe pins `trainer.use_v1=false` and runs on the legacy v0 trainer
+(`main_diffusion`), which is **deprecated** and emits a `DeprecationWarning` at
+launch; no V1 port of the latent-reward recipe exists yet.
 
 Return to the VeRL-Omni environment, expose GPUs 0-6 to the trainer, and launch
 the provided script:

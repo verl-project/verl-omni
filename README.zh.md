@@ -94,9 +94,9 @@
     <th>当前支持状态</th>
   </tr>
   <tr>
-    <td rowspan="6">Qwen-Image</td>
-    <td rowspan="6">扩散生成模型</td>
-    <td rowspan="6">文本 → 图像</td>
+    <td rowspan="8">Qwen-Image</td>
+    <td rowspan="8">扩散生成模型</td>
+    <td rowspan="8">文本 → 图像</td>
     <td>FlowGRPO (+ CPS/SDE)</td>
     <td>✅ 已支持</td>
   </tr>
@@ -121,10 +121,25 @@
     <td>✅ 已支持</td>
   </tr>
   <tr>
+    <td><a href="examples/dualgrpo_trainer/README.md">DualGRPO</a></td>
+    <td>手动 GPU 冒烟；v0 训练器</td>
+  </tr>
+  <tr>
+    <td><a href="docs/algo/diffusionart.md">DiffusionART</a></td>
+    <td>GPU 冒烟 e2e</td>
+  </tr>
+  <tr>
     <td>Qwen-Image-Edit</td>
     <td>扩散生成模型</td>
     <td>文本 + 图像 → 图像</td>
     <td>FlowGRPO (+ CPS/SDE)</td>
+    <td>✅ 已支持</td>
+  </tr>
+  <tr>
+    <td><a href="examples/diffusionnft_trainer/qwen_image_21/README.md">Qwen-Image 2.1</a></td>
+    <td>扩散生成模型</td>
+    <td>文本 → 图像、文本 + 图像 → 图像</td>
+    <td>DiffusionNFT (LoRA)</td>
     <td>✅ 已支持</td>
   </tr>
   <tr>
@@ -144,6 +159,13 @@
   <tr>
     <td><a href="examples/omninft_trainer/README.md">OmniNFT</a></td>
     <td>✅ 已支持</td>
+  </tr>
+  <tr>
+    <td><a href="examples/flowgrpo_trainer/minimax_h3_image/README.md">MiniMax H3 Image</a></td>
+    <td>扩散生成模型</td>
+    <td>文本 → 图像</td>
+    <td>FlowGRPO</td>
+    <td>CPU 已测试；加速器验证待定</td>
   </tr>
   <tr>
     <td rowspan="2"><b>MiniMax-H3</b></td>

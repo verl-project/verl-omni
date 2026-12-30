@@ -14,7 +14,7 @@ exec bash "$SCRIPT_DIR/run_sd35_medium_ocr_lora_v1.sh" \
     actor_rollout_ref.rollout.pipeline.num_inference_steps=4 \
     actor_rollout_ref.rollout.pipeline.height=256 \
     actor_rollout_ref.rollout.pipeline.width=256 \
-    'actor_rollout_ref.rollout.algo.sde_window_range=[0,4]' \
+    'actor_rollout_ref.rollout.algo.sde_window_range=[0,3]' \
     actor_rollout_ref.actor.ppo_mini_batch_size=2 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2 \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2 \

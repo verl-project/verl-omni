@@ -61,6 +61,8 @@ def main() -> None:
         ]
     if chosen == "mismatch":
         witnesses[0]["grads"] = [-3.0, 4.0]
+    if chosen == "loss_mismatch":
+        witnesses[0]["loss"] = [1.1]
     if chosen == "param_mismatch":
         witnesses[0]["params"] = [-5.0, 6.0]
     if chosen == "shape":
@@ -69,9 +71,8 @@ def main() -> None:
         witnesses[0]["grads"] = [3.0]
     if chosen == "nonfinite":
         witnesses[0]["loss"] = [float("nan")]
-    result = {
-        key: request[key] for key in ("trial_id", "microbatch", "accumulation", "steps", "workload", "workload_digest")
-    }
+    token_mode = "token_budget" in request
+    result = dict(request) if token_mode else {key: value for key, value in request.items() if key != "effective_batch"}
     result.update(
         status="ok",
         reason="",
@@ -81,6 +82,45 @@ def main() -> None:
     )
     if chosen in ("oom", "failure"):
         result.update(status=chosen, reason=chosen, initial_state_digest=None, update_seconds=[], witnesses=[])
+    if token_mode:
+        budget = request["token_budget"]
+        result["evidence"] = (
+            {
+                "packed_token_counts": [16] if budget >= 16 else [8, 8],
+                "action_tokens": 7,
+                "batch_digest": "a" * 64,
+                "peak_memory_bytes": 128 if chosen == "low_memory" else 256,
+            }
+            if result["status"] == "ok"
+            else None
+        )
+        if chosen == "wrong_effective_batch":
+            result["effective_batch"] += 1
+        if chosen == "wrong_budget":
+            result["token_budget"] += 1
+        if chosen == "missing_evidence":
+            del result["evidence"]
+        if chosen == "extra_evidence":
+            result["evidence"]["extra"] = True
+        if chosen == "oom_with_evidence":
+            result.update(status="oom", reason=chosen, initial_state_digest=None, update_seconds=[], witnesses=[])
+        if chosen == "batch_mismatch":
+            result["evidence"]["batch_digest"] = "b" * 64
+        if chosen == "action_mismatch":
+            result["evidence"]["action_tokens"] += 1
+        for mode, key, value in (
+            ("over_budget", "packed_token_counts", [budget + 1]),
+            ("empty_counts", "packed_token_counts", []),
+            ("bad_count", "packed_token_counts", [True]),
+            ("too_many_packs", "packed_token_counts", [1] * (request["effective_batch"] + 1)),
+            ("total_token_mismatch", "packed_token_counts", [8, 7]),
+            ("zero_action_tokens", "action_tokens", 0),
+            ("too_many_actions", "action_tokens", 17),
+            ("bad_digest", "batch_digest", "A" * 64),
+            ("bad_memory", "peak_memory_bytes", 1.5),
+        ):
+            if chosen == mode:
+                result["evidence"][key] = value
     if chosen == "identity":
         result["accumulation"] += 1
     if chosen == "wrong_trial":

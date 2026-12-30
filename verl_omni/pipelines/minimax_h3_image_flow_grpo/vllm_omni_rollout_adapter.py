@@ -85,12 +85,6 @@ class MiniMaxH3ImageFlowGRPOPipeline(MiniMaxH3RolloutWeightSyncMixin, MiniMaxH3I
     def _encode_text(self, prompt: str, references: list[Any]) -> tuple[torch.Tensor, torch.Tensor]:
         return self.encode_prompt(prompt, references)
 
-    def _ensure_prompt_text(self, request: Any) -> None:
-        """Include the canonical token IDs in the native prompt-cache key."""
-        super()._ensure_prompt_text(request)
-        if self._h3_prompt_ids is not None:
-            request.prompts[0]["prompt"] = f"[pretokenized:{self._h3_prompt_ids.tolist()}]"
-
     def _denoise(self, *, hidden, text_tags, grids, anchors, target_noise, latent_h, latent_w, num_steps):
         native = pipeline_minimax_h3_image
         sampling = self._sampling

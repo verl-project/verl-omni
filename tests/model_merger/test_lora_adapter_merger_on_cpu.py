@@ -30,23 +30,38 @@ from hydra import compose, initialize_config_dir
 from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file
 
+from verl_omni.model_merger.fsdp_model_merger import _lora_task_type_from_actor_config
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import _merge_fsdp_lora_tensors, _to_peft_lora_key
+
 
 @pytest.fixture
 def api(monkeypatch):
     # Isolate training/GPU registration; checkpoint I/O and PEFT remain real.
     before = set(sys.modules)
     root = Path(__file__).parents[2]
-    for name in ("verl_omni", "verl_omni.utils"):
+    # The engine packages are stubbed too: their real ``__init__`` files register FSDP engines, and the
+    # teardown below drops the modules without undoing that registration.
+    for name in (
+        "verl_omni",
+        "verl_omni.utils",
+        "verl_omni.workers",
+        "verl_omni.workers.engine",
+        "verl_omni.workers.engine.fsdp",
+        "verl_omni.workers.engine.fsdp.utils",
+    ):
         if name not in sys.modules:
             package = ModuleType(name)
             package.__path__ = [str(root.joinpath(*name.split(".")))]
             monkeypatch.setitem(sys.modules, name, package)
-    if "verl.utils.fsdp_utils" not in sys.modules:
-        upstream = ModuleType("verl.utils.fsdp_utils")
-        for name in ("fsdp_version", "collect_lora_params", "layered_summon_lora_params"):
-            setattr(upstream, name, Mock(side_effect=AssertionError("Offline export must not call live FSDP")))
-        monkeypatch.setitem(sys.modules, upstream.__name__, upstream)
-    yield importlib.import_module("verl_omni.utils.fsdp_utils")
+    # Import the real upstream module first so verl's sibling modules keep their real bindings;
+    # the mock intercepts verl_omni's own imports and falls through to the real module otherwise.
+    real_upstream = importlib.import_module("verl.workers.engine.fsdp.utils.fsdp_utils")
+    upstream = ModuleType("verl.workers.engine.fsdp.utils.fsdp_utils")
+    for name in ("fsdp_version", "collect_lora_params", "layered_summon_lora_params"):
+        setattr(upstream, name, Mock(side_effect=AssertionError("Offline export must not call live FSDP")))
+    upstream.__getattr__ = lambda attr: getattr(real_upstream, attr)
+    monkeypatch.setitem(sys.modules, upstream.__name__, upstream)
+    yield importlib.import_module("verl_omni.workers.engine.fsdp.utils.fsdp_utils")
     for name in set(sys.modules) - before:
         if name.startswith("verl_omni."):
             sys.modules.pop(name, None)
@@ -98,6 +113,77 @@ def case(tmp_path):
 def run_cli(monkeypatch, arguments):
     monkeypatch.setattr(sys, "argv", ["model_merger", *arguments])
     runpy.run_module("verl_omni.model_merger", run_name="__main__")
+
+
+def test_peft_lora_key_preserves_dit_by_default_and_strips_when_requested():
+    assert (
+        _to_peft_lora_key("dit.transformer_blocks.0.attn.to_q.lora_A.default.weight")
+        == "base_model.model.dit.transformer_blocks.0.attn.to_q.lora_A.weight"
+    )
+    assert (
+        _to_peft_lora_key("dit.transformer_blocks.0.attn.to_q.lora_A.default.weight", strip_dit_prefix=True)
+        == "base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight"
+    )
+    assert (
+        _to_peft_lora_key(
+            "base_model.model.dit.transformer_blocks.0.attn.to_q.lora_B.default.weight", strip_dit_prefix=True
+        )
+        == "base_model.model.transformer_blocks.0.attn.to_q.lora_B.weight"
+    )
+    assert (
+        _to_peft_lora_key("transformer_blocks.0.attn.to_q.lora_A.default.weight", strip_dit_prefix=True)
+        == "base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight"
+    )
+
+
+def test_merge_fsdp_lora_rejects_normalized_key_collisions(tmp_path):
+    rank_file = tmp_path / "rank.pt"
+    torch.save(
+        {
+            "dit.proj.lora_A.default.weight": torch.ones(2, 2),
+            "proj.lora_A.default.weight": torch.zeros(2, 2),
+        },
+        rank_file,
+    )
+
+    with pytest.raises(ValueError, match="Duplicate LoRA adapter key after normalization"):
+        _merge_fsdp_lora_tensors([rank_file], strip_dit_prefix=True)
+
+    preserved, _ = _merge_fsdp_lora_tensors([rank_file])
+    assert set(preserved) == {
+        "base_model.model.dit.proj.lora_A.weight",
+        "base_model.model.proj.lora_A.weight",
+    }
+
+
+def test_lora_task_type_requires_an_actor_config_marker():
+    with pytest.raises(ValueError, match="Cannot determine LoRA task_type"):
+        _lora_task_type_from_actor_config({"hidden_size": 16})
+
+
+def test_lora_task_type_ignores_veomni_native_diffusion_config():
+    actor_config = {
+        "model_type": "MiniMaxH3DiTModel",
+        "architectures": ["MiniMaxH3DiTModel"],
+        "attention_head_dim": 32,
+        "hidden_size": 16,
+    }
+    assert _lora_task_type_from_actor_config(actor_config) is None
+
+
+def test_lora_task_type_defaults_to_causal_for_transformers_configs():
+    assert _lora_task_type_from_actor_config({"model_type": "custom_arch"}) == "CAUSAL_LM"
+    assert (
+        _lora_task_type_from_actor_config(
+            {"model_type": "custom_arch", "architectures": ["CustomForSequenceClassification"]}
+        )
+        == "CAUSAL_LM"
+    )
+
+
+def test_lora_task_type_detects_causal_lm_architecture_fallback():
+    actor_config = {"model_type": "custom_omni", "architectures": ["CustomOmniForConditionalGeneration"]}
+    assert _lora_task_type_from_actor_config(actor_config) == "CAUSAL_LM"
 
 
 @pytest.mark.parametrize("adapter_name", ["default", "old"])

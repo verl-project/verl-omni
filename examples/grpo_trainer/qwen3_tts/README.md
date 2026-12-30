@@ -42,7 +42,7 @@ uv pip install --no-deps --reinstall \
 
 The pinned Qwen3-TTS revision is the upstream Transformers 5 support change
 from Qwen3-TTS PR #360. Its package metadata requires Transformers 5.15.1 or
-newer, which the repository range (`>=5.16.1,<5.20.0`) satisfies. The
+newer, which the repository range (`>=5.16.1,<5.19.0`) satisfies. The
 commit archive keeps the exact revision installable even when its source branch
 is no longer advertised by the upstream Git remote. The `--no-deps` flag keeps
 the archive's own pins — for example `accelerate==1.12.0`, below the
@@ -128,6 +128,37 @@ reference keep persistent parameters in FP32, while FSDP uses BF16 parameters
 for forward and backward computation with FP32 gradient reduction and buffers.
 The actor's AdamW state therefore remains FP32, and rollout inference remains
 BF16.
+
+### Listen to validation samples
+
+To save up to eight clips per validation step and log them to W&B, append
+these overrides to the launch command above.
+
+```bash
+trainer.v1.log_val_audio=true \
+trainer.log_val_generations=8 \
+trainer.logger='["console","wandb"]'
+```
+
+For SwanLab, use `trainer.logger='["console","swanlab"]'`. Omit the
+`trainer.logger` override to save WAV files locally with the recipe's
+default console logger. Each session contributes its final output in replay order.
+
+Each validation writes WAV files under `$OUTPUT_DIR/validation/audio/<step>/<attempt>/`.
+Repeating a step keeps the previous clips and replaces the step's JSONL
+only after the new file is complete. Failed attempts can leave unlisted
+clips, so use the JSONL to select samples for listening.
+
+In `$OUTPUT_DIR/validation/<step>.jsonl`, resolve `validation_audio_path`
+relative to the validation directory to compare speech with its `input`,
+`score`, and any ASR diagnostics. The field is null when no WAV was saved.
+This name is reserved for validation exports. A scorer's own `audio_path`
+is preserved.
+
+W&B and SwanLab log playable clips under `val/audios/sample_N`. If encoding
+or upload fails, the table shows `[audio unavailable]`. Only enable these
+trackers for prompts and audio you intend to share. Audio logging defaults
+to off. A zero sample limit disables audio reads.
 
 For a two-update implementation smoke test:
 

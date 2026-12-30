@@ -109,7 +109,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     +actor_rollout_ref.rollout.pipeline.output_type=pt \
     actor_rollout_ref.rollout.algo.noise_level=0.8 \
     actor_rollout_ref.rollout.algo.sde_type=cps \
-    actor_rollout_ref.rollout.algo.sde_window_range="[0,10]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[0,9]" \
     actor_rollout_ref.rollout.algo.sde_window_size=3 \
     actor_rollout_ref.rollout.algo.sde_contiguous=False \
     actor_rollout_ref.rollout.algo.sde_window_seed=42 \

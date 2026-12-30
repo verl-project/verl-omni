@@ -14,6 +14,7 @@
 """CPU regression tests for diffusion V1 parameter-sync cycles."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -21,11 +22,24 @@ import torch
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 from verl import DataProto
-from verl.experimental.separation.engine_workers import DetachActorWorker
+from verl.single_controller.base.worker import DispatchInfo
 from verl.trainer.config import HybridRolloutSwitchConfig
-from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
+from verl.workers.engine_workers import DetachActorWorker
 
-from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_ADV_ESTIMATOR_REGISTRY
+from verl_omni.trainer.diffusion.diffusion_algos import (
+    DIFFUSION_ADV_ESTIMATOR_REGISTRY,
+    ESTIMATOR_FIELDS_REGISTRY,
+    compute_flow_grpo_outcome_advantage,
+    register_diffusion_adv_est,
+)
+from verl_omni.trainer.diffusion.ray_diffusion_trainer import CompositePolicyGradientRayTrainer, compute_advantage
+from verl_omni.trainer.diffusion.v1 import tq_utils
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
+    DiffusionStreamingDataloaderAsync,
+    DiffusionStreamingDataloaderAsyncActor,
+    create_diffusion_streaming_dataloader_actor_cls,
+    resolve_poll_interval,
+)
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     HybridEngineMode,
@@ -49,6 +63,8 @@ def _separate_async_config(*, train_batch_size=8, ppo_mini_batch_size=2, paramet
             },
             "trainer": {
                 "v1": {
+                    "trainer_mode": "separate_async",
+                    "sampler": {},
                     "separate_async": {
                         "parameter_sync_step": parameter_sync_step,
                         "num_warmup_batches": 0,
@@ -64,7 +80,7 @@ def _separate_async_config(*, train_batch_size=8, ppo_mini_batch_size=2, paramet
 def test_separate_async_validates_parameter_sync_batches(monkeypatch):
     def base_init(self, config):
         self.config = config
-        self.replay_buffer = None
+        self.streaming_dataloader = None
 
     monkeypatch.setattr(PolicyGradientDiffusionTrainerV1, "__init__", base_init)
     trainer = PolicyGradientDiffusionTrainerV1SeparateAsync(_separate_async_config())
@@ -82,14 +98,14 @@ def test_separate_async_validates_parameter_sync_batches(monkeypatch):
             PolicyGradientDiffusionTrainerV1SeparateAsync(config)
 
 
-def test_separate_async_uses_upstream_async_replay_buffer():
+def test_separate_async_selects_the_async_streaming_dataloader():
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
     trainer.trainer_mode = "separate_async"
-    trainer._add_prompts_to_generate = lambda count: count
     trainer.config = OmegaConf.create(
         {
             "trainer": {
                 "v1": {
+                    "trainer_mode": "separate_async",
                     "separate_async": {"parameter_sync_step": 4},
                     "sampler": {
                         "max_off_policy_threshold": 8,
@@ -102,10 +118,10 @@ def test_separate_async_uses_upstream_async_replay_buffer():
         }
     )
 
-    replay_buffer = trainer._build_replay_buffer()
+    actor_cls = create_diffusion_streaming_dataloader_actor_cls(trainer.config)
 
-    assert isinstance(replay_buffer, ReplayBufferAsync)
-    assert replay_buffer.refill_fn is trainer._add_prompts_to_generate
+    assert actor_cls is DiffusionStreamingDataloaderAsyncActor
+    assert resolve_poll_interval("separate_async", trainer.config.trainer.v1.sampler.get("poll_interval", None)) == 2.0
 
 
 def test_base_step_samples_one_mini_batch_per_local_update():
@@ -143,6 +159,10 @@ def test_base_step_samples_one_mini_batch_per_local_update():
     assert metrics["training/off_policy/evicted_samples"] == 4
 
 
+def _actor_dispatch_info(dp_size: int) -> list[DispatchInfo]:
+    return [DispatchInfo(dp_rank=rank, is_mp_src=True) for rank in range(dp_size)]
+
+
 @pytest.mark.parametrize(
     ("batch_size", "dp_size", "message"),
     [
@@ -153,10 +173,8 @@ def test_base_step_samples_one_mini_batch_per_local_update():
 def test_separate_async_refuses_to_pad_invalid_local_batch(batch_size, dp_size, message):
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
     trainer.trainer_mode = "separate_async"
-    if dp_size == 1:
-        trainer.actor_rollout_wg = SimpleNamespace()
-    else:
-        trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: list(range(dp_size)))
+    dispatch = _actor_dispatch_info(dp_size)
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: dispatch)
     trainer.config = OmegaConf.create(
         {
             "actor_rollout_ref": {
@@ -184,7 +202,9 @@ class _SyncTrainerStub(PolicyGradientDiffusionTrainerV1):
 def test_sync_balance_batch_marks_duplicated_pad_rows():
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
-    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    dispatch = [DispatchInfo(dp_rank=rank, is_mp_src=src) for rank in range(4) for src in (True, False)]
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: dispatch)
+    assert trainer._actor_dp_size == 4
     trainer.config = OmegaConf.create(
         {
             "actor_rollout_ref": {
@@ -209,7 +229,7 @@ def test_sync_balance_batch_marks_duplicated_pad_rows():
 def test_sync_pad_rows_do_not_shift_real_row_advantages(global_std):
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
-    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: _actor_dispatch_info(4))
     trainer.config = OmegaConf.create(
         {
             "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 2}, "rollout": {"n": 2}},
@@ -235,6 +255,7 @@ def test_sync_pad_rows_do_not_shift_real_row_advantages(global_std):
     torch.testing.assert_close(advantages[:6], expected)
     assert torch.all(advantages[6:] == 0.0)
     assert "_balance_is_pad" not in advantage_batch.non_tensor_batch
+    torch.testing.assert_close(advantage_batch.batch["valid_trajectory"], torch.arange(8) < 6)
 
 
 def _rollout_corr_logprob_batch():
@@ -261,7 +282,7 @@ def test_sync_pad_rows_do_not_skew_rollout_correction():
     )
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
-    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: _actor_dispatch_info(4))
     trainer.config = OmegaConf.create(
         {
             "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 2}, "rollout": {"n": 2}},
@@ -305,7 +326,7 @@ def test_sync_pad_rows_do_not_skew_rollout_correction():
 def test_sync_pad_rows_do_not_skew_rollout_corr_diagnostics_only():
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
-    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: _actor_dispatch_info(4))
     trainer.config = OmegaConf.create(
         {
             "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 2}, "rollout": {"n": 2}},
@@ -341,7 +362,7 @@ def test_sync_pad_rows_do_not_skew_rollout_corr_diagnostics_only():
 def test_sync_padded_single_score_has_zero_advantage(global_std):
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
-    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1])
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: _actor_dispatch_info(2))
     trainer.config = OmegaConf.create(
         {
             "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 1}, "rollout": {"n": 2}},
@@ -359,6 +380,98 @@ def test_sync_padded_single_score_has_zero_advantage(global_std):
     torch.testing.assert_close(advantages, torch.zeros(2, 1))
 
 
+@pytest.mark.parametrize("metadata", [False, True])
+@patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
+@patch.dict(ESTIMATOR_FIELDS_REGISTRY)
+def test_estimator_fields(monkeypatch, metadata):
+    @register_diffusion_adv_est("plain")
+    @register_diffusion_adv_est("scaled", trajectory_fields=("all_timesteps", "scale"))
+    def scaled_scores(sample_level_rewards, index, config, all_timesteps=None, scale=None):
+        if scale is None:
+            return sample_level_rewards, sample_level_rewards
+        assert index.tolist() == ["a", "b"]
+        assert scale.tolist() == [2, 3]
+        scores = sample_level_rewards * all_timesteps * torch.tensor(scale.tolist())[:, None]
+        return scores, scores
+
+    trainer = object.__new__(_SyncTrainerStub)
+    trainer.config = OmegaConf.create({"algorithm": {"adv_estimator": "scaled", "global_std": False}})
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+    trainer.worker_side_trajectory = True
+    trainer.trajectory_cache_max_bytes = 0
+    stored = {
+        "prompts": torch.ones(3, 1),
+        "rm_scores": torch.ones(3, 1),
+        "all_timesteps": torch.tensor([[3], [8], [4]]),
+        "uid": ["a", "pad", "b"],
+    }
+    if metadata:
+        stored["extra_fields"] = [{"scale": value} for value in (2, 0, 3)]
+    else:
+        stored["scale"] = torch.tensor([2, 0, 3])
+
+    def get_fields(select_fields, **_):
+        return {key: value for key, value in stored.items() if key in select_fields}
+
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_get", get_fields)
+    meta = KVBatchMeta(
+        partition_id="train",
+        keys=["a_0_0", "pad_0_0", "b_0_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": idx} for idx in range(3)],
+    )
+    batch = trainer._read_training_batch(meta)
+    batch.non_tensor_batch["_balance_is_pad"] = np.array([False, True, False])
+    result = trainer._compute_advantage(batch)
+    torch.testing.assert_close(result.batch["advantages"], torch.tensor([[6.0], [0.0], [12.0]]))
+    del stored["extra_fields" if metadata else "scale"]
+    with pytest.raises(ValueError, match="requires trajectory field 'scale'"):
+        trainer._compute_advantage(trainer._read_training_batch(meta))
+    trainer.config.algorithm.adv_estimator = "plain"
+    result = trainer._compute_advantage(trainer._read_training_batch(meta))
+    torch.testing.assert_close(result.batch["advantages"], stored["rm_scores"])
+
+
+@patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
+@patch.dict(ESTIMATOR_FIELDS_REGISTRY)
+@pytest.mark.parametrize("field", ["index", "global_std"])
+def test_reserved_field(field):
+    register_diffusion_adv_est("reserved", trajectory_fields=(field,))(compute_flow_grpo_outcome_advantage)
+    batch = DataProto.from_single_dict(
+        {"sample_level_rewards": torch.ones(2, 1), "uid": np.array(["a", "a"]), field: np.array([1, 2])}
+    )
+    with pytest.raises(ValueError, match=f"'{field}' would replace"):
+        compute_advantage(batch, "reserved")
+
+
+@patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
+@patch.dict(ESTIMATOR_FIELDS_REGISTRY)
+def test_ar_advantages():
+    @register_diffusion_adv_est("scaled", trajectory_fields=("all_timesteps", "old_log_probs"))
+    def scaled_rewards(sample_level_rewards, index, config, all_timesteps=1, old_log_probs=2):
+        return sample_level_rewards * all_timesteps * old_log_probs, sample_level_rewards
+
+    trainer = object.__new__(CompositePolicyGradientRayTrainer)
+    trainer.config = OmegaConf.create(
+        {"algorithm": {"adv_estimator": "scaled", "global_std": False, "rollout_correction": {"bypass_mode": True}}}
+    )
+    trainer.freeze_diffusion = trainer.skip_old_log_prob = False
+    trainer._update_actor = trainer._update_ar_actor = lambda batch: batch
+    uid = np.array(["a", "b"])
+    ar_batch = DataProto.from_single_dict({"rollout_ar_log_probs": torch.zeros(2, 1), "uid": uid})
+    batch = DataProto.from_single_dict(
+        {"rollout_log_probs": torch.ones(2, 1), "all_timesteps": torch.tensor([[3], [4]]), "uid": uid}
+    )
+    rewards = torch.ones(2, 1)
+    ar_batch, batch, *_ = trainer._composite_step_policy_update(ar_batch, batch, {}, {}, rewards, {}, rewards, {})
+    assert ar_batch.batch["advantages"].tolist() == [[2], [2]]
+    assert batch.batch["advantages"].tolist() == [[3], [4]]
+
+    sync_trainer = object.__new__(_SyncTrainerStub)
+    sync_trainer.config = trainer.config
+    ar_batch = DataProto.from_single_dict({"rm_scores": rewards, "old_log_probs": torch.zeros(2, 1), "uid": uid})
+    assert sync_trainer._compute_ar_advantage(ar_batch).batch["advantages"].tolist() == [[2], [2]]
+
+
 def test_sync_pad_rows_keep_reward_baselines(monkeypatch):
     def baseline_shift(sample_level_rewards, index, reward_baselines, config=None):
         advantages = sample_level_rewards - reward_baselines
@@ -367,7 +480,7 @@ def test_sync_pad_rows_keep_reward_baselines(monkeypatch):
     monkeypatch.setitem(DIFFUSION_ADV_ESTIMATOR_REGISTRY, "baseline_shift", baseline_shift)
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
-    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: [0, 1, 2, 3])
+    trainer.actor_rollout_wg = SimpleNamespace(_query_dispatch_info=lambda _mesh_name: _actor_dispatch_info(4))
     trainer.config = OmegaConf.create(
         {
             "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 1}, "rollout": {"n": 2}},
@@ -389,12 +502,28 @@ def test_sync_pad_rows_keep_reward_baselines(monkeypatch):
     torch.testing.assert_close(advantages, torch.tensor([[0.5], [-0.5], [0.0], [0.0]]))
 
 
-def test_sync_balance_batch_queries_actor_dispatch_info_once():
+@pytest.mark.parametrize(
+    ("worker_group", "error", "message"),
+    [
+        (SimpleNamespace(), AttributeError, "_query_dispatch_info"),
+        (SimpleNamespace(_query_dispatch_info=lambda _mesh_name: []), ValueError, "empty"),
+    ],
+    ids=["missing-query", "empty-mesh"],
+)
+def test_actor_dp_size_rejects_missing_dispatch_info(worker_group, error, message):
+    trainer = object.__new__(_SyncTrainerStub)
+    trainer.actor_rollout_wg = worker_group
+    with pytest.raises(error, match=message):
+        _ = trainer._actor_dp_size
+
+
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_sync_balance_batch_queries_actor_dispatch_info_once(dp_size):
     queries = []
 
     def query_dispatch_info(mesh_name):
         queries.append(mesh_name)
-        return [0, 1]
+        return _actor_dispatch_info(dp_size)
 
     trainer = object.__new__(_SyncTrainerStub)
     trainer.trainer_mode = "sync"
@@ -405,6 +534,7 @@ def test_sync_balance_batch_queries_actor_dispatch_info_once():
     for _ in range(3):
         assert len(trainer._balance_batch(data, {})) == 4
 
+    assert trainer._actor_dp_size == dp_size
     assert queries == ["actor"]
 
 
@@ -414,11 +544,14 @@ def test_separate_async_uses_single_prompt_generation_batches_for_exact_refill()
     trainer.config = OmegaConf.create(
         {
             "data": {"train_batch_size": 8, "gen_batch_size": 8},
-            "trainer": {"v1": {"sampler": {"drop_incomplete_groups": False}}},
+            "trainer": {"v1": {"trainer_mode": "separate_async", "sampler": {"drop_incomplete_groups": False}}},
         }
     )
+    actor = DiffusionStreamingDataloaderAsync.__new__(DiffusionStreamingDataloaderAsync)
+    actor.config = trainer.config
+    actor.trainer_mode = "separate_async"
 
-    assert trainer._generation_batch_size() == 1
+    assert actor._generation_batch_size() == 1
 
 
 def test_sync_compatible_prefetches_all_local_batches_before_training():
@@ -429,7 +562,6 @@ def test_sync_compatible_prefetches_all_local_batches_before_training():
     trainer.timing_raw = {}
     trainer.current_mode = HybridEngineMode.TRAINER
     events = []
-    trainer._add_batch_to_generate = lambda: events.append("feed")
     trainer.on_sample_begin = lambda: events.append("sample_begin")
     trainer.on_sample_end = lambda: events.append("sample_end")
 
@@ -456,7 +588,7 @@ def test_sync_compatible_prefetches_all_local_batches_before_training():
     metrics = {}
     batch = PolicyGradientDiffusionTrainerV1.step(trainer, metrics, {})
 
-    assert events == ["feed", "sample_begin", "sample_0", "sample_1", "sample_end", "train_0", "train_1"]
+    assert events == ["sample_begin", "sample_0", "sample_1", "sample_end", "train_0", "train_1"]
     assert batch.keys == ["sample-0", "sample-1"]
     assert metrics["actor/loss/mean"] == pytest.approx(0.5)
 

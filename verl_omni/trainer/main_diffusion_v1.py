@@ -21,16 +21,33 @@ import hydra
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
-from verl.trainer.constants_ppo import available_physical_cores, get_ppo_ray_runtime_env
-from verl.utils.device import auto_set_device, is_cuda_available
-from verl.utils.import_utils import load_class_from_fqn
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+from verl.trainer.constants_ppo import (
+    available_physical_cores,
+    batch_invariant_requested,
+    export_batch_invariant_env,
+    get_ppo_ray_runtime_env,
+)
+from verl.utils.distributed.device import auto_set_device, is_cuda_available
+from verl.utils.misc.import_utils import load_class_from_fqn
 
-from verl_omni.utils.config import export_full_determinism_env, validate_config
-from verl_omni.utils.diffusion_attention import validate_attention_consistency
-from verl_omni.utils.rl_insight import enable_rl_insight
+from verl_omni.trainer.data_actor_runtime_env import data_actor_runtime_env
+from verl_omni.trainer.utils.diffusion_attention import validate_attention_consistency
+from verl_omni.trainer.utils.nsight import resolve_controller_nsight_options
+from verl_omni.utils.distributed.determinism import (
+    prepare_determinism,
+    validate_determinism_runtime_env,
+)
+from verl_omni.utils.logger.rl_insight import enable_rl_insight
+from verl_omni.utils.misc.config import (
+    export_full_determinism_env,
+    validate_composite_v1_config,
+    validate_config,
+)
 from verl_omni.workers.config.reward import (
     get_reward_model_entries,
     has_fsdp_reward_models,
+    named_streaming_enabled,
     normalize_reward_config,
     parse_reward_model_config,
     validate_reward_model_terms,
@@ -39,6 +56,7 @@ from verl_omni.workers.config.reward import (
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S = float(os.getenv("VERL_STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S", "30"))
 
 
 def run_diffusion_v1(config, task_runner_class=None) -> None:
@@ -51,28 +69,35 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         task_runner_class: For recipe to change TaskRunner.
     """
     config = normalize_reward_config(config)
+    OmegaConf.resolve(config)
+    prepare_determinism(config)
     warn_deprecated_reward_config(config)
-    # Reject unsupported profiling combinations before starting Ray or workers.
-    if OmegaConf.select(config, "global_profiler.steps"):
-        if (
-            OmegaConf.select(config, "global_profiler.tool") == "nsys"
-            and OmegaConf.select(
-                config, "global_profiler.global_tool_config.nsys.controller_nsight_options.capture-range"
-            )
-            == "cudaProfilerApi"
-        ):
-            raise ValueError(
-                "Diffusion V1 does not support controller-side Nsight capture-range=cudaProfilerApi. "
-                "Remove global_profiler.global_tool_config.nsys.controller_nsight_options.capture-range; "
-                "worker-side capture-range settings are unaffected."
-            )
-        if OmegaConf.select(config, "actor_rollout_ref.rollout.profiler.enable", default=False) and OmegaConf.select(
-            config, "global_profiler.profile_continuous_steps", default=False
-        ):
-            raise ValueError(
-                "Diffusion V1 rollout profiling requires global_profiler.profile_continuous_steps=False. "
-                "Disable actor_rollout_ref.rollout.profiler.enable for actor-only continuous profiling."
-            )
+    if named_streaming_enabled(config):
+        manager_class_fqn = OmegaConf.select(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class")
+        if manager_class_fqn:
+            from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ
+
+            manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
+            if not (
+                isinstance(manager_cls, type)
+                and issubclass(manager_cls, DiffusionAgentLoopManagerTQ)
+                and callable(manager_cls.create)
+                and callable(manager_cls.raise_if_reward_failed)
+            ):
+                raise ValueError(
+                    "Named reward streaming requires agent_loop_manager_class to extend "
+                    "DiffusionAgentLoopManagerTQ with callable create and raise_if_reward_failed methods"
+                )
+    validate_composite_v1_config(config)
+    if (
+        OmegaConf.select(config, "global_profiler.steps")
+        and OmegaConf.select(config, "actor_rollout_ref.rollout.profiler.enable", default=False)
+        and OmegaConf.select(config, "global_profiler.profile_continuous_steps", default=False)
+    ):
+        raise ValueError(
+            "Diffusion V1 rollout profiling requires global_profiler.profile_continuous_steps=False. "
+            "Disable actor_rollout_ref.rollout.profiler.enable to profile continuous windows."
+        )
 
     # TransferQueue is required for v1; force-enable it before ray.init() so
     # TRANSFER_QUEUE_ENABLE is exported to every worker through the runtime env.
@@ -80,6 +105,9 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     enable_rl_insight(config)
 
     export_full_determinism_env(config)
+    if OmegaConf.select(config, "critic", default=None) is not None and batch_invariant_requested(config):
+        export_batch_invariant_env()
+
     ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
     # Merge into a fresh config: user-provided env_vars may be in struct mode.
     runtime_env = OmegaConf.merge(
@@ -88,6 +116,7 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     )
     if config.transfer_queue.enable:
         runtime_env = OmegaConf.merge(runtime_env, {"env_vars": {"TRANSFER_QUEUE_ENABLE": "1"}})
+    validate_determinism_runtime_env(config, runtime_env)
     if not ray.is_initialized():
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
@@ -103,12 +132,11 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         and OmegaConf.select(config, "global_profiler.steps") is not None
         and len(OmegaConf.select(config, "global_profiler.steps")) > 0
     ):
-        from verl.utils.import_utils import is_nvtx_available
+        from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
-        from verl_omni.trainer.main_diffusion import _resolve_controller_nsight_options
 
-        nsight_options = _resolve_controller_nsight_options(config)
+        nsight_options = resolve_controller_nsight_options(config)
         runner_runtime_env["nsight"] = nsight_options
     runner = task_runner_class.options(runtime_env=runner_runtime_env).remote()
     ray.get(runner.run.remote(config))
@@ -118,21 +146,20 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
         ray.timeline(filename=timeline_json_file)
 
 
-def finish_training_resources(trainer, config, close_queue, primary_error=None, close_agent_loops=None):
-    """Close the opted-in FSDP deployment and queue on every fit/init exit."""
+def finish_training_resources(trainer, config, close_queue, primary_error=None, shutdown_streaming_dataloader=None):
+    """Settle agent work, release owned reward models and always attempt queue shutdown."""
     errors = [] if primary_error is None else [primary_error]
-    if close_agent_loops is not None:
+    if shutdown_streaming_dataloader is not None:
         try:
-            close_agent_loops()
+            shutdown_streaming_dataloader()
         except BaseException as exc:
             errors.append(exc)
-    if has_fsdp_reward_models(config) and trainer is not None:
+    try:
         manager = getattr(trainer, "reward_loop_manager", None)
-        if manager is not None:
-            try:
-                asyncio.run(manager.multi_reward_model_manager.close_native_models())
-            except BaseException as exc:
-                errors.append(exc)
+        if manager is not None and (has_fsdp_reward_models(config) or named_streaming_enabled(config)):
+            asyncio.run(manager.multi_reward_model_manager.close_native_models())
+    except BaseException as exc:
+        errors.append(exc)
     try:
         close_queue()
     except BaseException as exc:
@@ -148,7 +175,7 @@ class DiffusionTaskRunnerV1:
     def __init__(self):
         self.config = None
         self.trainer = None
-        self.agent_loop_manager = None
+        self.streaming_dataloader = None
 
         # Mirror verl's TaskRunnerV1: the job-wide OMP default is gone from the
         # runtime env (#8592 scopes it to the offload-carrying training workers),
@@ -157,36 +184,34 @@ class DiffusionTaskRunnerV1:
         os.environ["OMP_NUM_THREADS"] = value
         torch.set_num_threads(int(value))
 
-    def init_agent_loop_manager(self):
-        from verl_omni.agent_loop import create_diffusion_agent_loop_manager
+    def init_streaming_dataloader(self):
+        """Spawn the diffusion data actor (dataset, replay sampling, rollout dispatch) on this node."""
+        from verl_omni.trainer.diffusion.v1.streaming_dataloader import create_diffusion_streaming_dataloader_actor_cls
 
-        manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
-        if manager_class_fqn:
-            agent_loop_manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
-            self.agent_loop_manager = agent_loop_manager_cls.create(
-                config=self.config,
-                llm_client=self.trainer.get_llm_client(),
-                reward_loop_worker_handles=self.trainer.get_reward_handles(),
-            )
-        else:
-            self.agent_loop_manager = create_diffusion_agent_loop_manager(
-                config=self.config,
-                llm_client=self.trainer.get_llm_client(),
-                reward_loop_worker_handles=self.trainer.get_reward_handles(),
-            )
+        dataloader_cls = create_diffusion_streaming_dataloader_actor_cls(self.config)
+        self.streaming_dataloader = dataloader_cls.options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(
+                node_id=ray.get_runtime_context().get_node_id(),
+                soft=False,
+            ),
+            runtime_env=data_actor_runtime_env(),
+        ).remote(config=self.config, tokenizer=self.trainer.tokenizer, processor=self.trainer.processor)
 
-    def _close_agent_loops(self):
-        if self.agent_loop_manager is None or self.config.actor_rollout_ref.rollout.agent.get(
-            "agent_loop_manager_class"
-        ):
+    def _shutdown_streaming_dataloader(self):
+        if self.streaming_dataloader is None:
             return
-        ray.get([worker.close.remote() for worker in self.agent_loop_manager.agent_loop_workers], timeout=30)
+        try:
+            ray.get(self.streaming_dataloader.shutdown.remote(), timeout=STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S)
+        except Exception:
+            logger.warning("StreamingDataloader shutdown failed during cleanup", exc_info=True)
+        finally:
+            ray.kill(self.streaming_dataloader)
 
     def run(self, config: DictConfig):
         """Run the v1 diffusion training process."""
         import transfer_queue as tq
 
-        from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls
+        from verl_omni.trainer.diffusion.v1 import resolve_diffusion_trainer_cls
 
         # TransferQueue is required for v1; force-enable it regardless of the yaml default.
         config.transfer_queue.enable = True
@@ -198,15 +223,18 @@ class DiffusionTaskRunnerV1:
         tq.init(config.transfer_queue)
         primary_error = None
         try:
-            trainer_cls = get_diffusion_trainer_cls(config.trainer.v1.trainer_mode)
+            trainer_cls = resolve_diffusion_trainer_cls(config)
             self.trainer = trainer_cls(config=config)
-            self.trainer.init()
-            self.init_agent_loop_manager()
-            self.trainer.fit(self.agent_loop_manager)
+            self.trainer.init_tokenizer()
+            self.init_streaming_dataloader()
+            self.trainer.init(streaming_dataloader=self.streaming_dataloader)
+            self.trainer.fit(streaming_dataloader=self.streaming_dataloader)
         except BaseException as exc:
             primary_error = exc
         finally:
-            finish_training_resources(self.trainer, config, tq.close, primary_error, self._close_agent_loops)
+            finish_training_resources(
+                self.trainer, config, tq.close, primary_error, self._shutdown_streaming_dataloader
+            )
 
 
 @hydra.main(config_path="./config", config_name="diffusion_trainer", version_base=None)

@@ -1,6 +1,6 @@
 # How to Integrate a New Policy-Gradient Algorithm for Diffusion Model
 
-Last updated: 10/27/2026.
+Last updated: 12/24/2026.
 
 This guide explains how to add a new PPO-like policy-gradient algorithm to
 VeRL-Omni's diffusion trainer. Policy-gradient diffusion algorithms operate on
@@ -133,24 +133,28 @@ def compute_flow_grpo_outcome_advantage(
     norm_adv_by_std_in_grpo: bool = True,
     global_std: bool = True,
     config: DiffusionAlgoConfig | None = None,
-    **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Group-normalised outcome advantage used by FlowGRPO."""
     ...
     return advantages, returns
 ```
 
-The estimator receives `sample_level_rewards` (shape `(B,)`) and the
+The estimator receives `sample_level_rewards` (shape `(B, T)` for `T` credited steps) and the
 group `index` (the prompt UID). Return the `(advantages, returns)` pair
 as full-batch tensors.
 
 If your new algorithm reuses an existing estimator verbatim, just set
 `algorithm.adv_estimator=<existing_name>` in your launch script.
 
-If your estimator needs additional kwargs that are not already wired by
-[`compute_advantage`](../../verl_omni/trainer/diffusion/ray_diffusion_trainer.py),
-extend the `if adv_estimator == DiffusionAdvantageEstimator.<NAME>:` branch in
-`ray_diffusion_trainer.compute_advantage` to forward them.
+Put estimator settings on `DiffusionAlgoConfig`, passed as `config`. For extra
+per-row inputs, declare `trajectory_fields=("initial_seed", "all_timesteps")`
+on each `@register_diffusion_adv_est(...)` that needs them, including aliases.
+V1 reads these fields even with worker-side trajectories, excludes padding,
+and passes the tensor or metadata values as keyword arguments. The composite
+trainer refuses `initial_seed` and passes other fields only to the DiT call, so
+give those arguments defaults for its AR call.
+Requesting `initial_seed` requires `uses_seed_groups = True` on the loss and
+[seed groups](integrating_a_diffusion_model.md#43-request-level-batching-optional).
 
 ---
 
@@ -329,9 +333,11 @@ Document any algorithm-specific knobs in the example's `README.md`.
 
 ---
 
-## Step 7 — Smoke Test
+## Step 7 — Smoke Test (on Request)
 
-Add an end-to-end smoke test under `tests/special_e2e/` modelled on
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it:
+add an end-to-end smoke test under `tests/special_e2e/` modelled on
 [`tests/special_e2e/run_flowgrpo_qwen_image.sh`](../../tests/special_e2e/run_flowgrpo_qwen_image.sh)
 and register it in
 [`tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh)
@@ -350,17 +356,16 @@ step) against a `tiny-random/<ModelName>` checkpoint.
       estimator function is registered with
       `@register_diffusion_adv_est(...)`.
 - [ ] Loss function registered with `@register_diffusion_loss("<name>")`
-      and added to `DiffusionLossConfig.valid_modes`.
+      and added to `valid_modes` in `DiffusionLossConfig.__post_init__`.
 - [ ] One `(architecture, algorithm)` adapter pair per supported model,
       both decorated with `@register(architecture, algorithm="<name>")`.
 - [ ] `verl_omni/pipelines/__init__.py` star-imports the new package.
-- [ ] Any new `DiffusionAlgoConfig` field is mirrored in both
-      [`diffusion_rollout.yaml`](../../verl_omni/trainer/config/diffusion/rollout/diffusion_rollout.yaml)
-      and
-      [`diffusion_model.yaml`](../../verl_omni/trainer/config/diffusion/model/diffusion_model.yaml).
+- [ ] Driver settings go in `diffusion_trainer.yaml`; mirror shared rollout
+      and replay settings as described in Step 5.
 - [ ] Example launch script under `examples/<algo>_trainer/`.
-- [ ] Smoke test under `tests/special_e2e/run_<algo>_<model>.sh` wired
-      into `tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`.
+- [ ] If a reviewer asked for a smoke test, the script under
+      `tests/special_e2e/run_<algo>_<model>.sh` is wired into
+      `tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`.
 - [ ] If the registry or adapter contract changed, update
       [`integrating_a_diffusion_model.md`](integrating_a_diffusion_model.md)
       to match.

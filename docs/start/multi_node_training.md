@@ -1,7 +1,7 @@
 (multi_node_training)=
 # Multi-Node Training
 
-Last updated: 07/29/2026
+Last updated: 12/18/2026
 
 Scale FlowGRPO (or any diffusion RL) training across multiple nodes. This guide
 uses the Qwen-Image OCR LoRA example to explain every change needed when moving
@@ -21,7 +21,9 @@ The reference multi-node script
 (`examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_multi_node.sh`) runs on
 `NNODES × GPUS_PER_NODE` GPUs (default: 2 × 4 = 8) and achieves roughly linear
 throughput scaling by increasing the global batch size while keeping per-GPU
-work constant.
+work constant. The script pins `trainer.use_v1=false` and runs on the legacy v0
+trainer (`main_diffusion`), which is **deprecated** and emits a
+`DeprecationWarning` at launch; no V1 multi-node recipe exists yet.
 
 ### What changes and what stays the same
 

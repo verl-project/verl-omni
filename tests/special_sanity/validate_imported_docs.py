@@ -38,7 +38,7 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--allow-list",
-        default=["omegaconf.open_dict"],
+        default=[],
         help="a list of third_party dependencies that do not have proper docs :(",
     )
     p.add_argument(

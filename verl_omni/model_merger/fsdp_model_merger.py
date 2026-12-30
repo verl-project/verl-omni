@@ -22,8 +22,9 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
-from verl_omni.utils.fsdp_utils import export_fsdp_lora_adapter
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import export_fsdp_lora_adapter
 
+from .architectures import NATIVE_TRANSFORMERS
 from .base_model_merger import BaseModelMerger, ExportPlan, MergeResult
 from .diffusers_contract import (
     check_pipeline,
@@ -56,6 +57,59 @@ from .utils import (
 _NativeExportPlanner = Callable[["FSDPModelMerger", Path, Path, Path, Mapping | None], ExportPlan]
 _NATIVE_EXPORTS: dict[str, _NativeExportPlanner] = {"MiniMaxH3Pipeline": minimax_h3.plan_native_export}
 
+_H3_NATIVE_CLASS = NATIVE_TRANSFORMERS["MiniMaxH3Pipeline"]
+_DIFFUSION_CONFIG_MARKERS = frozenset(
+    {
+        "latents_dim",
+        "audio_latents_dim",
+        "rope_inv_freq_len",
+        "adaln_out_features",
+        "final_adaln_out_features",
+        "patch_size",
+        "num_refiner_layers",
+        "ffn_hidden_size",
+        "condition_model_type",
+    }
+)
+
+
+def _lora_task_type_from_actor_config(actor_config: Mapping) -> str | None:
+    """Classify LoRA task type without misreading VeOmni native diffusion metadata."""
+    if "_class_name" in actor_config or "_diffusers_version" in actor_config:
+        return None
+    model_type = actor_config.get("model_type")
+    if isinstance(model_type, str) and model_type:
+        try:
+            from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+            if model_type in CONFIG_MAPPING:
+                return "CAUSAL_LM"
+        except ImportError:
+            pass
+    architectures = actor_config.get("architectures") or ()
+    if isinstance(architectures, str):
+        architectures = (architectures,)
+    if model_type == _H3_NATIVE_CLASS or _H3_NATIVE_CLASS in architectures:
+        return None
+    if any(
+        isinstance(name, str) and name.endswith(("ForCausalLM", "ForConditionalGeneration")) for name in architectures
+    ):
+        return "CAUSAL_LM"
+    if any(key in actor_config for key in _DIFFUSION_CONFIG_MARKERS):
+        return None
+    if not isinstance(model_type, str) or not model_type:
+        raise ValueError("Cannot determine LoRA task_type: actor config has no model_type or architectures")
+    return "CAUSAL_LM"
+
+
+def _strip_dit_prefix(state: Mapping[str, torch.Tensor]) -> Mapping[str, torch.Tensor]:
+    """Map VeOmni's ``dit.`` wrapper prefix back onto the canonical transformer schema."""
+    if state and all(key.startswith("dit.") for key in state):
+        stripped = {key.removeprefix("dit."): value for key, value in state.items()}
+        if len(stripped) == len(state):
+            return stripped
+    return state
+
 
 class FSDPModelMerger(BaseModelMerger):
     """Recover FSDP checkpoints and publish Diffusers or native-layout artifacts."""
@@ -83,6 +137,7 @@ class FSDPModelMerger(BaseModelMerger):
                     state = normalized
                 elif any("lora_" in key for key in state):
                     state = extract_base_state_dict(state)
+                state = _strip_dit_prefix(state)
                 if states and set(state) != set(states[0]):
                     raise ValueError("Model rank files disagree on tensor names")
                 states.append(state)
@@ -183,6 +238,7 @@ class FSDPModelMerger(BaseModelMerger):
             target,
             self.config.base_model,
             adapter_name=self.config.adapter_name,
+            strip_dit_prefix=True,
         )
         # verl defaults missing task types to CAUSAL_LM when saving checkpoint metadata. That is
         # only right for omni actors, whose saved HF config is a transformers config.
@@ -191,8 +247,7 @@ class FSDPModelMerger(BaseModelMerger):
         if not actor_config_path.is_file():
             raise FileNotFoundError(actor_config_path)
         actor_config = read_json(actor_config_path)
-        causal_lm = "model_type" in actor_config and "_class_name" not in actor_config
-        adapter_config["task_type"] = "CAUSAL_LM" if causal_lm else None
+        adapter_config["task_type"] = _lora_task_type_from_actor_config(actor_config)
         write_json(target / "adapter_config.json", adapter_config)
         weights = load_file(target / "adapter_model.safetensors")
         manifest = {

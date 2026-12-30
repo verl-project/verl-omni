@@ -1,4 +1,4 @@
-# Format checks enforced on CI:
+# Format convention this file follows; CI enforces it only for the YAMLs listed in tests/special_sanity/test_config_docs.py:
 # 1. Comments must appear above each field.
 # 2. There must be a blank line between each field.
 # 3. Inline comments (after a field on the same line) are not allowed.

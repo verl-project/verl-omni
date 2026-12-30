@@ -18,15 +18,11 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 from peft import LoraConfig
-from verl.utils.py_functional import convert_to_regular_types
+from verl.utils.misc.py_functional import convert_to_regular_types
 
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.misc.config import resolve_lora_config
 
 logger = logging.getLogger(__name__)
-
-# peft stores adapter weights in per-adapter containers on each tuner layer.
-_ADAPTER_MODULE_CONTAINERS = ("lora_A", "lora_B", "lora_magnitude_vector")
-_ADAPTER_PARAMETER_CONTAINERS = ("lora_embedding_A", "lora_embedding_B")
 
 
 def cast_adapter_params_to_base(module: torch.nn.Module) -> None:
@@ -45,12 +41,13 @@ def cast_adapter_params_to_base(module: torch.nn.Module) -> None:
         base_param = next(submodule.get_base_layer().parameters(), None)
         if base_param is None:
             continue
-        for attr in _ADAPTER_MODULE_CONTAINERS:
+        # peft stores adapter weights in per-adapter containers on each tuner layer.
+        for attr in ("lora_A", "lora_B", "lora_magnitude_vector"):
             container = getattr(submodule, attr, None)
             if isinstance(container, torch.nn.ModuleDict):
                 for adapter_name, layer in container.items():
                     container[adapter_name] = layer.to(device=base_param.device, dtype=base_param.dtype)
-        for attr in _ADAPTER_PARAMETER_CONTAINERS:
+        for attr in ("lora_embedding_A", "lora_embedding_B"):
             container = getattr(submodule, attr, None)
             if isinstance(container, torch.nn.ParameterDict):
                 for adapter_name, param in container.items():
@@ -60,6 +57,15 @@ def cast_adapter_params_to_base(module: torch.nn.Module) -> None:
                     )
 
 
+def set_lora_input_casting(module: torch.nn.Module, enabled: bool) -> None:
+    """Toggle PEFT input-dtype casting on every ``BaseTunerLayer`` in ``module``."""
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    for submodule in module.modules():
+        if isinstance(submodule, BaseTunerLayer):
+            submodule.cast_input_dtype_enabled = enabled
+
+
 def apply_lora_dtype(module: torch.nn.Module, target_dtype: torch.dtype) -> None:
     """Cast every LoRA adapter parameter to ``target_dtype`` and pin adapter inputs.
 
@@ -67,14 +73,10 @@ def apply_lora_dtype(module: torch.nn.Module, target_dtype: torch.dtype) -> None
     so a requires_grad-filtered cast leaves "old" policy adapters in the base
     dtype and mixes dtypes inside FSDP wrapping units and optimizer states.
     """
-    from peft.tuners.tuners_utils import BaseTunerLayer
-
     for name, param in module.named_parameters():
         if ".lora_" in name or name.startswith("lora_"):
             param.data = param.data.to(target_dtype)
-    for submodule in module.modules():
-        if isinstance(submodule, BaseTunerLayer):
-            submodule.cast_input_dtype_enabled = False
+    set_lora_input_casting(module, enabled=False)
 
 
 class LoRAAdapterMixin:
@@ -87,7 +89,7 @@ class LoRAAdapterMixin:
         extra_adapters = tuple(adapter for adapter in policy_state_adapters if adapter not in ("default", "reference"))
         primary_adapter = policy_state_adapters[0]
         if lora_adapter_path is not None:
-            from verl.utils.fs import copy_to_local
+            from verl.utils.misc.fs import copy_to_local
 
             print(f"Loading pre-trained LoRA adapter to from: {lora_adapter_path}")
             local_adapter_path = copy_to_local(lora_adapter_path, use_shm=self.model_config.use_shm)
@@ -120,7 +122,7 @@ class LoRAAdapterMixin:
 
         lora_dtype = getattr(self.model_config, "lora_dtype", None)
         if lora_dtype is not None:
-            from verl.utils.torch_dtypes import PrecisionType
+            from verl.utils.tensor.torch_dtypes import PrecisionType
 
             apply_lora_dtype(module, PrecisionType.to_dtype(lora_dtype))
 
@@ -129,10 +131,14 @@ class LoRAAdapterMixin:
     @contextmanager
     def _adapter_state_context(self):
         """Open writable adapter parameter access (FSDP summon when applicable)."""
-        from verl.utils.fsdp_utils import fsdp_version, load_fsdp_model_to_gpu, offload_fsdp_model_to_cpu
-        from verl.utils.memory_utils import aggressive_empty_cache
+        from verl.utils.profiler.memory_utils import aggressive_empty_cache
+        from verl.workers.engine.fsdp.utils.fsdp_utils import (
+            fsdp_version,
+            load_fsdp_model_to_gpu,
+            offload_fsdp_model_to_cpu,
+        )
 
-        from verl_omni.utils.fsdp_utils import fsdp_summon_full_params
+        from verl_omni.workers.engine.fsdp.utils.fsdp_utils import fsdp_summon_full_params
 
         is_fsdp_module = fsdp_version(self.module) in (1, 2)
         is_offload_param = getattr(self, "_is_offload_param", False)

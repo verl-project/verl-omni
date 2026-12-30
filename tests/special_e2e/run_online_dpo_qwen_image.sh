@@ -5,7 +5,7 @@
 # Flow: dummy OCR parquet -> vllm_omni rollout -> genrm_ocr reward (vllm Qwen3-VL) ->
 #       online DPO pairing -> ref noise pred -> FSDP LoRA actor update.
 #
-# Requires: vllm-omni, diffusers>=0.37, Levenshtein,
+# Requires: vllm-omni, diffusers>=0.43.0, Levenshtein,
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
 #   tiny qwen3-vl  at ~/models/tiny-random/qwen3-vl
 #
@@ -30,7 +30,7 @@ max_prompt_length=256
 # Smoke: pin local FLASH_ATTN (product default remains FLASH_ATTN_3_HUB).
 # Use exit-code checks only — importing verl/vllm may print INFO lines on stdout.
 if [[ -z "${ATTN_BACKEND:-}" || -z "${ROLLOUT_ATTN_BACKEND:-}" ]]; then
-    if python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
+    if python3 -c 'from verl_omni.trainer.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
         ATTN_BACKEND=${ATTN_BACKEND:-_flash_3_varlen_hub}
         ROLLOUT_ATTN_BACKEND=${ROLLOUT_ATTN_BACKEND:-FLASH_ATTN}
     else

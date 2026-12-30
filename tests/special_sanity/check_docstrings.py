@@ -90,6 +90,7 @@ def main():
 
     files_to_check = [
         "verl_omni/trainer/main_diffusion.py",
+        "verl_omni/trainer/main_omni.py",
         "verl_omni/trainer/diffusion/ray_diffusion_trainer.py",
         "verl_omni/trainer/diffusion/diffusion_algos.py",
         "verl_omni/trainer/diffusion/diffusion_metric_utils.py",

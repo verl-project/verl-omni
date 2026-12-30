@@ -18,11 +18,11 @@ the produced modality from the adapter-declared ``DiffusionIOSpec`` instead of
 inferring it from tensor rank, so a missing declaration is a bug.
 """
 
+import importlib
 from dataclasses import asdict
 
 import pytest
 
-pytest.importorskip("verl_omni.pipelines.model_base")
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import DiffusionIOSpec
 
@@ -49,6 +49,12 @@ _PRIMARY_MODALITY = [
         "image",
     ),
     ("verl_omni.pipelines.qwen_image_dpo.vllm_omni_rollout_adapter", "QwenImagePipeline", "dpo", "image"),
+    (
+        "verl_omni.pipelines.qwen_image_diffusion_art.vllm_omni_rollout_adapter",
+        "QwenImagePipeline",
+        "diffusion_art",
+        "image",
+    ),
     # dual_grpo / mix_grpo subclass QwenImagePipelineWithLogProb and inherit the spec.
     ("verl_omni.pipelines.qwen_image_dual_grpo.vllm_omni_rollout_adapter", "QwenImagePipeline", "dual_grpo", "image"),
     ("verl_omni.pipelines.qwen_image_mix_grpo.vllm_omni_rollout_adapter", "QwenImagePipeline", "mix_grpo", "image"),
@@ -65,7 +71,9 @@ _PRIMARY_MODALITY = [
     ("verl_omni.pipelines.wan22_dance_grpo.vllm_omni_rollout_adapter", "WanPipeline", "dance_grpo", "video"),
     ("verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter", "LTX2Pipeline", "flow_grpo", "video"),
     ("verl_omni.pipelines.ltx2_omni_nft.vllm_omni_rollout_adapter", "LTX2Pipeline", "omni_nft", "video"),
+    ("verl_omni.pipelines.ltx2_diffusion_art.vllm_omni_rollout_adapter", "LTX2Pipeline", "diffusion_art", "video"),
     ("verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter", "MiniMaxH3Pipeline", "flow_grpo", "video"),
+    ("verl_omni.pipelines.minimax_h3_pdmd.vllm_omni_rollout_adapter", "MiniMaxH3Pipeline", "pdmd", "video"),
     (
         "verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter",
         "MiniMaxH3Pipeline",
@@ -77,6 +85,7 @@ _PRIMARY_MODALITY = [
 # (architecture, algorithm, declared audio sample rate) for joint video/audio pipelines.
 _JOINT_AUDIO_SAMPLE_RATE = [
     ("verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter", "MiniMaxH3Pipeline", "flow_grpo", 32000),
+    ("verl_omni.pipelines.minimax_h3_pdmd.vllm_omni_rollout_adapter", "MiniMaxH3Pipeline", "pdmd", 32000),
     (
         "verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter",
         "MiniMaxH3Pipeline",
@@ -85,6 +94,7 @@ _JOINT_AUDIO_SAMPLE_RATE = [
     ),
     ("verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter", "LTX2Pipeline", "flow_grpo", 24000),
     ("verl_omni.pipelines.ltx2_omni_nft.vllm_omni_rollout_adapter", "LTX2Pipeline", "omni_nft", 24000),
+    ("verl_omni.pipelines.ltx2_diffusion_art.vllm_omni_rollout_adapter", "LTX2Pipeline", "diffusion_art", 24000),
 ]
 
 
@@ -112,7 +122,7 @@ def test_invalid_named_declarations_are_rejected(artifacts):
 
 @pytest.mark.parametrize(("module", "architecture", "algorithm", "modality"), _PRIMARY_MODALITY)
 def test_registered_pipeline_declares_primary_modality(module, architecture, algorithm, modality):
-    pytest.importorskip(module)
+    importlib.import_module(module)
     cls = VllmOmniPipelineBase.get_class(architecture, algorithm)
     assert cls is not None, f"{architecture}/{algorithm} is not registered"
     spec = getattr(cls, "diffusion_io_spec", None)
@@ -125,7 +135,7 @@ def test_registered_pipeline_declares_primary_modality(module, architecture, alg
 
 @pytest.mark.parametrize(("module", "architecture", "algorithm", "sample_rate"), _JOINT_AUDIO_SAMPLE_RATE)
 def test_joint_pipeline_declares_audio_stream(module, architecture, algorithm, sample_rate):
-    pytest.importorskip(module)
+    importlib.import_module(module)
     cls = VllmOmniPipelineBase.get_class(architecture, algorithm)
     spec = getattr(cls, "diffusion_io_spec", None)
     assert spec is not None

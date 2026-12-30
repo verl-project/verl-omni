@@ -177,7 +177,8 @@ def test_necessary_comments_docstrings_and_literals_are_preserved(source: str) -
         ("tests/workers/test_example_on_cpu.py", ["CM001"]),
         ("examples/model/prepare.py", ["CM001"]),
         ("docs/example.py", []),
-        ("scripts/local_probe.py", []),
+        ("scripts/local_probe.py", ["CM001"]),
+        ("tools/consistency_checking/probe.py", ["CM001"]),
         ("examples/model/run_train.sh", []),
     ],
 )

@@ -1,6 +1,6 @@
 # FLUX.1-dev DanceGRPO
 
-Last updated: 09/07/2026
+Last updated: 12/18/2026
 
 This directory contains an Ascend NPU-only launcher for full-parameter
 FLUX.1-dev DanceGRPO training with HPSv2 reward. Its default configuration uses:
@@ -25,7 +25,7 @@ Convert the files to the same chat-style parquet schema used by the other
 DanceGRPO examples:
 
 ```bash
-python3 examples/dancegrpo_trainer/flux1/dataprocess/prepare_prompts.py \
+python3 examples/dancegrpo_trainer/flux1/data_process/prepare_prompts.py \
   --train-path /path/to/train.txt \
   --test-path /path/to/test.txt \
   --output-dir "${WORKSPACE:-$HOME}/data/hpsv2"
@@ -58,6 +58,9 @@ deserialization for compatibility with the published weights.
 ## Run with HPSv2
 
 From the repository root:
+
+The launcher runs the legacy v0 diffusion trainer (`main_diffusion`), which is
+**deprecated** and emits a `DeprecationWarning` at launch; FLUX.1-dev has no V1 recipe yet.
 
 ```bash
 export MODEL_NAME=/path/to/FLUX.1-dev

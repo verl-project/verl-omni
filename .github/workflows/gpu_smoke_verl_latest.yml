@@ -21,12 +21,24 @@ jobs:
   setup:
     if: github.repository_owner == 'verl-project'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      runner-label: ${{ steps.create-runner.outputs.runner-label }}
-      mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id }}
+      runner-label: ${{ steps.create-runner.outputs.runner-label || steps.create-runner-retry.outputs.runner-label }}
+      mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id || steps.create-runner-retry.outputs.mlp-task-id }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - id: create-runner
+        continue-on-error: true
+        uses: volcengine/vemlp-github-runner@v1
+        with:
+          mode: "create"
+          faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
+          mlp-image: "${{ env.IMAGE }}"
+      - name: Wait before retrying runner creation
+        if: steps.create-runner.outcome == 'failure'
+        run: sleep 15
+      - id: create-runner-retry
+        if: steps.create-runner.outcome == 'failure'
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "create"
@@ -63,15 +75,20 @@ jobs:
         env:
           UV_EXTRA_INDEX_URL: https://pypi.org/simple
           PIP_EXTRA_INDEX_URL: https://pypi.org/simple
+          UV_HTTP_RETRIES: "5"
           UV_SYSTEM_PYTHON: "1"
           UV_BREAK_SYSTEM_PACKAGES: "1"
           PIP_BREAK_SYSTEM_PACKAGES: "1"
         run: |
+          set -euo pipefail
           export UV_CACHE_DIR="${UV_CACHE_DIR:-${HOME}/.cache/uv}"
           git config --global http.postBuffer 524288000 || true
-          uv pip install --system --break-system-packages -e ".[gpu,dev,audio,omni,ocr]"
-          uv pip install --system --break-system-packages --no-deps --reinstall "verl @ git+https://github.com/verl-project/verl.git@main"
-          uv pip install --system --break-system-packages --no-deps \
+          bash .github/actions/run-with-retry/run_with_retry.sh \
+            uv pip install --system --break-system-packages -e ".[gpu,dev,audio,omni,ocr,fa2]"
+          bash .github/actions/run-with-retry/run_with_retry.sh \
+            uv pip install --system --break-system-packages --no-deps --reinstall "verl @ git+https://github.com/verl-project/verl.git@main"
+          bash .github/actions/run-with-retry/run_with_retry.sh \
+            uv pip install --system --break-system-packages --no-deps \
             "boogu-image @ git+https://github.com/boogu-project/Boogu-Image.git@$(cat .github/boogu_image_pin.txt)"
           if ! command -v python >/dev/null 2>&1; then
             ln -sfn "$(command -v python3)" /usr/local/bin/python
@@ -81,16 +98,35 @@ jobs:
         continue-on-error: true
         run: |
           ray stop --force
-          bash tests/gpu_smoke/run_gpu_smoke_tests.sh --num-gpus 8
+          bash tests/gpu_smoke/run_gpu_smoke_tests.sh
 
   cleanup:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [setup, gpu_smoke_tests]
-    if: always()
+    if: always() && needs.setup.outputs.mlp-task-id != ''
     steps:
       - id: destroy-runner
+        continue-on-error: true
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "destroy"
           faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
           mlp-task-id: "${{ needs.setup.outputs.mlp-task-id }}"
+      - name: Wait before retrying runner cleanup
+        if: steps.destroy-runner.outcome == 'failure'
+        run: sleep 15
+      - id: destroy-runner-retry
+        if: steps.destroy-runner.outcome == 'failure'
+        continue-on-error: true
+        uses: volcengine/vemlp-github-runner@v1
+        with:
+          mode: "destroy"
+          faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
+          mlp-task-id: "${{ needs.setup.outputs.mlp-task-id }}"
+      - name: Warn if runner cleanup failed
+        if: steps.destroy-runner-retry.outcome == 'failure'
+        env:
+          MLP_TASK_ID: ${{ needs.setup.outputs.mlp-task-id }}
+        run: |
+          echo "::warning::Failed to destroy dynamic runner ${MLP_TASK_ID} after retry; check the Volcengine runner endpoint."

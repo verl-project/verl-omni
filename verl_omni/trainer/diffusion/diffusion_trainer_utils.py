@@ -16,6 +16,8 @@
 import math
 from typing import Any, Optional
 
+import numpy as np
+import torch
 from verl import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 
@@ -25,6 +27,25 @@ MEDIA_ARTIFACT_FIELD_PREFIX = "media_artifact__"
 MEDIA_ARTIFACT_METADATA_FIELDS = frozenset(
     {"media_artifact_specs", "primary_artifact", "preview_artifact", "media_artifact_context"}
 )
+
+
+def group_index_from_uid(uid: np.ndarray) -> tuple[torch.Tensor, int]:
+    """Number prompts ``0, 1, ...`` in order of first appearance of their ``uid``.
+
+    Returns:
+        ``(group_index, num_groups)`` with ``group_index`` an int64 tensor of shape ``(B,)``.
+    """
+    _, first, inverse = np.unique(np.asarray(uid), return_index=True, return_inverse=True)
+    rank = np.empty_like(first)
+    rank[np.argsort(first, kind="stable")] = np.arange(first.size)
+    group_index = torch.from_numpy(rank[inverse.reshape(-1)].astype(np.int64))
+    return group_index, int(first.size)
+
+
+def extract_reward(batch: DataProto) -> tuple[torch.Tensor, dict[str, np.ndarray]]:
+    """Read the score tensor and the per-example fields declared by the reward worker."""
+    keys = batch.meta_info.get("reward_extra_keys", [])
+    return batch.batch["rm_scores"], {key: batch.non_tensor_batch[key] for key in keys}
 
 
 def _to_diffusion_worker_tensordict(batch: DataProto):
@@ -80,27 +101,183 @@ def track_nonfinite_grad_streak(streak: int, grad_norm: Optional[float]) -> int:
 
 def skip_old_log_prob(config) -> bool:
     """Whether the policy-gradient update reads none of the recomputed old log-probs, so the stage can be skipped."""
-    from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
+    from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY, get_diffusion_loss_fn
     from verl_omni.trainer.diffusion.rollout_correction import rollout_correction_enabled
 
-    if config.algorithm.get("trainer_type", "policy_gradient") != "policy_gradient":
+    if config.algorithm.get("trainer_type", "policy_gradient") not in {
+        "policy_gradient",
+        "composite_policy_gradient",
+    }:
         return False
     loss_fn = get_diffusion_loss_fn(config.actor_rollout_ref.actor.diffusion_loss.get("loss_mode", "flow_grpo"))
+    fields = {*loss_fn.required_data_keys, *ESTIMATOR_FIELDS_REGISTRY.get(config.algorithm.get("adv_estimator"), ())}
     reads_log_probs = "log_probs" in loss_fn.required_model_output_keys or bool(
-        {"old_log_probs", "old_prev_sample_mean"} & set(loss_fn.required_data_keys)
+        {"old_log_probs", "old_prev_sample_mean"} & fields
     )
     return not reads_log_probs and not rollout_correction_enabled(config.algorithm.get("rollout_correction", None))
+
+
+def _rollout_correction_requested(config) -> bool:
+    from verl_omni.trainer.diffusion.rollout_correction import rollout_correction_enabled
+
+    for owner in (config.algorithm, config.actor_rollout_ref.actor):
+        correction = owner.get("rollout_correction")
+        if correction and (correction.get("bypass_mode", False) or rollout_correction_enabled(correction)):
+            return True
+    return False
+
+
+def reuse_proximal_anchor(config) -> bool:
+    """Whether each step's first mini-batch takes its old log-probs from its own training forward (V1 trainers).
+
+    Raises:
+        ValueError: If the flag is on and the run misses one of its requirements.
+    """
+    from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY
+
+    if not config.trainer.get("reuse_proximal_anchor", False):
+        return False
+    actor = config.actor_rollout_ref.actor
+    fields = ESTIMATOR_FIELDS_REGISTRY.get(config.algorithm.adv_estimator, ())
+    requirements = {
+        "the V1 trainer (verl_omni.trainer.main_diffusion_v1)": config.trainer.get("use_v1", False),
+        "algorithm.trainer_type=policy_gradient": config.algorithm.trainer_type == "policy_gradient",
+        "actor_rollout_ref.model.model_type=diffusion_model": (
+            config.actor_rollout_ref.model.model_type == "diffusion_model"
+        ),
+        "an FSDP actor": actor.strategy in {"fsdp", "fsdp2"},
+        "actor.ppo_epochs=1": actor.ppo_epochs == 1,
+        "actor.shuffle=false": not actor.shuffle,
+        "algorithm and actor rollout_correction without bypass_mode, rollout_is or rollout_rs": (
+            not _rollout_correction_requested(config)
+        ),
+        "a loss that reads the old log-probs": not skip_old_log_prob(config),
+        "an algorithm.adv_estimator that reads neither old_log_probs nor old_prev_sample_mean": (
+            "old_log_probs" not in fields and "old_prev_sample_mean" not in fields
+        ),
+    }
+    if missing := [name for name, met in requirements.items() if not met]:
+        raise ValueError(f"trainer.reuse_proximal_anchor=true requires {', '.join(missing)}.")
+    return True
+
+
+def _validate_trajectory_distillation(config, enabled: bool, method: str) -> None:
+    """Check that student replay covers a deterministic trajectory and has a local teacher."""
+    if enabled:
+        raise ValueError(
+            f"{method.upper()} uses the frozen base checkpoint as its teacher; set distillation.enabled=false."
+        )
+    rollout = config.actor_rollout_ref.rollout
+    num_steps = rollout.pipeline.get("num_inference_steps")
+    size = rollout.algo.get("sde_window_size")
+    window = rollout.algo.get("sde_window_range")
+    if num_steps is None or size is None or window is None:
+        raise ValueError(
+            f"{method.upper()} captures every boundary state only with "
+            "actor_rollout_ref.rollout.pipeline.num_inference_steps, "
+            "rollout.algo.sde_window_size=num_inference_steps, and "
+            "rollout.algo.sde_window_range=[0, num_inference_steps]."
+        )
+    if int(size) != int(num_steps) or tuple(int(step) for step in window) != (0, int(num_steps)):
+        raise ValueError(
+            f"{method.upper()} requires actor_rollout_ref.rollout.algo.sde_window_size={num_steps} and "
+            f"sde_window_range=[0, {num_steps}]; got size={size} and range={window}."
+        )
+    noise_level = rollout.algo.get("noise_level")
+    guidance = rollout.pipeline.get("guidance_scale")
+    model_steps = config.actor_rollout_ref.model.pipeline.get("num_inference_steps")
+    if model_steps is None or int(model_steps) != int(num_steps):
+        raise ValueError(
+            f"{method.upper()} matches the actor scheduler to the rollout trajectory; set "
+            f"actor_rollout_ref.model.pipeline.num_inference_steps={num_steps} to match the rollout, "
+            f"got {model_steps}."
+        )
+    model_resolution = (
+        config.actor_rollout_ref.model.pipeline.get("height"),
+        config.actor_rollout_ref.model.pipeline.get("width"),
+    )
+    rollout_resolution = (rollout.pipeline.get("height"), rollout.pipeline.get("width"))
+    if None in model_resolution or None in rollout_resolution or model_resolution != rollout_resolution:
+        raise ValueError(
+            f"{method.upper()} needs matching schedules. With dynamic shifting the sigma grid "
+            "depends on resolution, so set actor_rollout_ref.model.pipeline.height/width equal to the rollout, "
+            f"got model={tuple(model_resolution)} and rollout={tuple(rollout_resolution)}."
+        )
+    actor = config.actor_rollout_ref.actor
+    if int(actor.ppo_epochs) != 1:
+        raise ValueError(
+            f"{method.upper()} requires actor_rollout_ref.actor.ppo_epochs=1 so each step performs one actor update."
+        )
+    train_batch_size = int(config.data.train_batch_size)
+    mini_batch_size = int(actor.ppo_mini_batch_size)
+    if train_batch_size != mini_batch_size:
+        raise ValueError(
+            f"{method.upper()} performs one optimizer update per step; set data.train_batch_size equal to "
+            f"actor_rollout_ref.actor.ppo_mini_batch_size ({mini_batch_size}), got {train_batch_size}."
+        )
+    model = config.actor_rollout_ref.model
+    if model.get("algorithm") != method:
+        raise ValueError(f"{method.upper()} requires actor_rollout_ref.model.algorithm={method}.")
+    adapters = set(model.get("policy_state_adapters", ()))
+    required_adapters = {"fake"}
+    if method == "tdm" and config.tdm.get("ema_decay") is not None:
+        required_adapters.add("ema")
+    if not required_adapters <= adapters:
+        raise ValueError(
+            f"{method.upper()} requires actor_rollout_ref.model.policy_state_adapters to include "
+            f"{sorted(required_adapters)}, got {sorted(adapters)}."
+        )
+    if bool(config.trainer.v1.get("worker_side_trajectory", False)):
+        raise ValueError(f"{method.upper()} requires trainer.v1.worker_side_trajectory=false.")
+    if noise_level is None or float(noise_level) != 0.0:
+        raise ValueError(
+            f"{method.upper()} requires a deterministic student rollout: set rollout.algo.noise_level=0.0."
+        )
+    if guidance is not None and float(guidance) > 1.0:
+        raise ValueError(
+            f"{method.upper()} requires an unguided student rollout: set rollout.pipeline.guidance_scale<=1.0."
+        )
+
+
+def _validate_local_distillation(config, enabled: bool, trainer_type: str, loss_mode: str) -> None:
+    if trainer_type != "distillation":
+        raise ValueError(f"loss_mode={loss_mode} requires algorithm.trainer_type=distillation.")
+    actor = config.actor_rollout_ref.actor
+    method = config.algorithm.get("distillation_method", "tdm")
+    if method not in {"tdm", "pdmd"} or loss_mode != method:
+        raise ValueError(f"algorithm.trainer_type=distillation requires loss_mode={method}, got {loss_mode!r}.")
+    _validate_trajectory_distillation(config, enabled, method)
+    if method == "pdmd":
+        if _rollout_correction_requested(config):
+            raise ValueError(
+                "PDMD does not consume rollout_correction weights. Set bypass_mode=false, rollout_is=null and "
+                "rollout_rs=null under algorithm.rollout_correction and actor_rollout_ref.actor.rollout_correction."
+            )
+        if actor.use_kl_loss or actor.use_distill_loss:
+            raise ValueError("PDMD requires use_kl_loss=false and use_distill_loss=false.")
+        if actor.strategy != "fsdp2" or config.actor_rollout_ref.model.lora_rank <= 0:
+            raise ValueError("PDMD requires LoRA with strategy=fsdp2.")
+        if actor.ppo_micro_batch_size_per_gpu != 1:
+            raise ValueError("PDMD requires ppo_micro_batch_size_per_gpu=1.")
+        rollout = config.actor_rollout_ref.rollout
+        if (rollout.pipeline.get("true_cfg_scale") or 1) > 1:
+            raise ValueError("PDMD requires true_cfg_scale<=1.0.")
 
 
 def validate_distillation_config(config) -> None:
     """Cross-check the distillation switch against the losses that consume teacher outputs."""
     actor = config.actor_rollout_ref.actor
-    distill_active = actor.diffusion_loss.get("loss_mode", "flow_grpo") == "distill_kl" or actor.use_distill_loss
+    trainer_type = config.algorithm.get("trainer_type", "policy_gradient")
+    loss_mode = actor.diffusion_loss.get("loss_mode", "flow_grpo")
     enabled = is_distillation_enabled(config.get("distillation"))
+    if trainer_type == "distillation" or loss_mode in {"tdm", "pdmd"}:
+        _validate_local_distillation(config, enabled, trainer_type, loss_mode)
+        return
+    distill_active = loss_mode in ("distill_kl", "distill_fm_mse") or actor.use_distill_loss
     if enabled and not distill_active:
         raise ValueError(
             "distillation.enabled=true but no distillation loss is active; set "
-            "actor.diffusion_loss.loss_mode=distill_kl or actor.use_distill_loss=true."
+            "actor.diffusion_loss.loss_mode=distill_kl or distill_fm_mse, or actor.use_distill_loss=true."
         )
     if distill_active and not enabled:
         raise ValueError(
@@ -123,11 +300,16 @@ def validate_distillation_config(config) -> None:
                 )
     if enabled and actor.use_distill_loss and actor.distill_loss_mode != "distill_kl":
         raise NotImplementedError(
-            f"The teacher runtime produces teacher_prev_sample_mean, which only distill_kl consumes, "
-            f"but got distill_loss_mode={actor.distill_loss_mode!r} (distill_fm_mse has no producer here)."
+            f"distill_loss_mode={actor.distill_loss_mode!r} is not supported: distill_fm_mse needs noise-free steps, "
+            "which leave the main loss no usable log-probs. Use it as diffusion_loss.loss_mode."
         )
-    if enabled and config.algorithm.trainer_type != "policy_gradient":
-        raise NotImplementedError("Diffusion distillation requires algorithm.trainer_type=policy_gradient.")
+    if loss_mode == "distill_fm_mse" and (config.actor_rollout_ref.model.algo.noise_level != 0 or actor.use_kl_loss):
+        raise ValueError(
+            "loss_mode=distill_fm_mse needs noise-free steps and the reference KL noisy ones: set "
+            "model.algo.noise_level=0.0 (defaults to rollout.algo.noise_level) and actor.use_kl_loss=false."
+        )
+    if enabled and trainer_type != "policy_gradient":
+        raise NotImplementedError("Distillation losses require algorithm.trainer_type=policy_gradient.")
     if enabled and config.distillation.get("scheduler", "inline") == "one_step_off":
         v1 = config.trainer.get("use_v1", False) and config.trainer.v1.trainer_mode == "separate_async"
         if not v1 or config.distillation.nnodes <= 0:

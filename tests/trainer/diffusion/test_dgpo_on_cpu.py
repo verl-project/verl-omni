@@ -26,7 +26,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from verl import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.config.algorithm import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_algos import DGPOLoss, get_diffusion_loss_fn
@@ -272,7 +272,6 @@ def test_linear_to_0_3_matches_the_dgpo_reference_ema():
 
 def test_sd3_dgpo_rollout_is_a_deterministic_euler_ode():
     """The DGPO rollout forces noise level 0 and drops the per-step trajectory."""
-    pytest.importorskip("vllm_omni.diffusion.models.sd3.pipeline_sd3")
     from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
     from verl_omni.pipelines.sd3_dgpo import StableDiffusion3DGPOPipeline
 

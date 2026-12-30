@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock, call, sentinel
 import pytest
 
 import verl_omni.workers.engine_workers as ew
-from verl_omni.utils.config import LoRASettings
+from verl_omni.utils.misc.config import LoRASettings
 
 
 @pytest.fixture

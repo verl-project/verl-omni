@@ -1,9 +1,9 @@
 # DPO Training
 
-Last updated: 09/03/2026
+Last updated: 12/18/2026
 
 This directory contains examples for **direct-preference** training (DPO and
-related losses). Three workflows are supported:
+related losses). Four workflows are supported:
 
 1. **Qwen-Image online DPO** — rollout and reward run each training step;
    preference pairs are formed from live samples.
@@ -12,6 +12,9 @@ related losses). Three workflows are supported:
 3. **SD3.5 offline DPO** — win/lose pairs and precomputed tensors are prepared
    ahead of time; training reads them from parquet without rollout or reward
    workers.
+4. **MiniCPM offline DPO** — turn-based preference rows train MiniCPM
+   multimodal understanding through the omni trainer; see the
+   [MiniCPM recipe](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/minicpm/README.md).
 
 For implementation details on adding or extending direct-preference algorithms,
 see

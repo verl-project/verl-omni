@@ -1,5 +1,5 @@
 # Qwen3-Omni Thinker GSPO Trainer
-Last updated: 11/12/2026
+Last updated: 12/28/2026
 
 
 This example shows how to post-train the **Qwen3-Omni-30B-A3B Thinker** with
@@ -408,9 +408,9 @@ scripts. Beyond the teacher block shared with the OPD recipe, the script sets:
   — the agent loop that asks the teacher for hidden states and lifts them onto
   the batch as a first-class tensor field.
 - `+...rollout.engine_kwargs.vllm_omni.block_size=128`, and the teacher's
-  `enable_chunked_prefill=false`: hidden states are only emitted for the tokens
-  scheduled in the step that finishes prefill, so a chunked prefill would
-  return partial tensors.
+  `enable_chunked_prefill=false` and `enable_prefix_caching=false`: hidden
+  states are only emitted for the tokens scheduled in the step that finishes
+  prefill, and the engine raises on a chunked prefill or a prefix-cache hit.
 
 See [`docs/algo/omni_opd.md`](../../docs/algo/omni_opd.md#full-vocabulary-opd-nitrobrew)
 for the mechanism and the additional config keys.
@@ -470,8 +470,9 @@ and returns a binary exact-match score against the tagged dataset label.
 
 ### Run NPU training
 
-Use the dedicated V1 AVQA NPU launcher. It uses FSDP2 with CPU offload, a
-16-NPU topology, rollout TP=4, and four rollout workers without changing the
+Use the dedicated V1 AVQA NPU launcher. It uses FSDP2 with CPU offload and a
+16-NPU topology, rollout TP=2 with eight rollout workers by default
+(`ROLLOUT_TP=4`, four workers, is the validated override), without changing the
 existing generic NPU script.
 
 ```bash
@@ -735,6 +736,42 @@ Keep `flash_attention_2`: sdpa breaks train/rollout consistency. See the
 [integrating guide](../../docs/contributing/integrating_an_omni_model.md) for
 the rollout memory-sizing knobs the script sets.
 
+### Video QA
+
+Prepare the data first — the launcher's default `TRAIN_FILE` / `VAL_FILE`
+point at these outputs:
+
+```bash
+# synthetic digit clips (deterministic, for end-to-end smoke of the video path)
+python examples/gspo_trainer/data_process/minicpm_video.py \
+    --synthetic --output-dir ~/data/minicpm_video_qa
+```
+
+Then launch:
+
+```bash
+bash examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_video_v1.sh
+```
+
+The same thinker GSPO recipe with video-only prompts.
+[`MiniCPMORLHFDataset`](../../verl_omni/utils/dataset/omni_rl_datasets.py)
+decodes each `videos` block on the training nodes (PyAV) and samples
+one frame per second up to the block's `max_frames` (default 32; the engine
+caps any video at 64). Every sampled frame renders as one 448×448 single-slice
+image span on both sides — the rollout expands vLLM-Omni's own video
+placeholder and the actor recompute routes the frames through the remote
+processor's images channel under the same `max_slice_nums=1,
+use_image_id=False` budget, so the two token streams stay identical. Budget
+`max_prompt_length` for roughly 64 tokens per sampled frame plus the image start/end
+markers (one 448×448 single-slice span per frame through the resampler). A
+request cannot mix real images with video frames yet — both expand to image
+spans, and the engine-slot collapse cannot tell them apart; the loader raises
+instead of guessing.
+
+`minicpm_video.py` also converts real annotation JSONs
+(`{"video", "question", "options", "answer"}` records) the same way
+[`avqa_video.py`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/data_process/avqa_video.py) builds Qwen3 rows.
+
 ### Run disaggregated (separate-async)
 
 ```bash
@@ -812,7 +849,7 @@ binary `<answer>` exact-match reward): `critic/rewards/mean` rose from ~0.73 to
 ## VeOmni full-parameter Thinker training
 
 [`run_qwen3_omni_thinker_gspo_veomni.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh)
-uses VeOmni **0.1.12** (PyPI) with FSDP2 and expert parallelism for the
+uses VeOmni **0.1.14** (PyPI) with FSDP2 and expert parallelism for the
 actor/reference, and vLLM-Omni for text rollout. Follow the
 [installation guide](../../docs/start/install.md#optional-engine-backends) on
 every node and prepare the MMK12 parquet files above. The Ray cluster must
@@ -827,10 +864,12 @@ bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh
 ```
 
 The full text backbone is trainable; vision/audio encoders remain frozen.
-Supported inputs are **text and images**, with packed inputs and Ulysses size 1.
-Audio/video inputs, Talker training, LoRA and direct-preference training are
-not supported. Defaults use rollout TP=2 and actor EP=8; EP must divide the
-GPU world size and expert count.
+This GPU recipe uses **text and images**, with packed inputs and Ulysses size 1.
+The adapter also supports audio packing, video features, and Ascend NPU training
+for the [NExT-QA VeOmni NPU recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/README.md#next-qa-with-veomni-on-ascend-npu),
+where NPU setup, results, and validation limits are documented. Talker training,
+LoRA and direct-preference training are not supported. Defaults use rollout TP=2
+and actor EP=8; EP must divide the GPU world size and expert count.
 
 The recipe uses LR `2e-6` with cosine decay to zero and no warmup. Validation
 explicitly sets `temperature=0.0`. Hydra overrides go last, for example
@@ -864,15 +903,35 @@ examples/gspo_trainer/
 │   ├── run_qwen3_omni_thinker_gspo_lora_mmk12_v1_nitrobrew_opd_npu.sh  ← V1 OPD script (NPU, MMK12, full-vocabulary)
 │   ├── run_qwen3_omni_thinker_gspo_avqa_v1.sh    ← V1 launch script (NPU, AVQA)
 │   ├── run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh  ← V1 launch script (NPU, NExT-QA)
+│   ├── run_qwen3_omni_thinker_gspo_veomni.sh         ← V1 launch script (GPU, VeOmni, MMK12)
+│   ├── run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh  ← V1 launch script (NPU, VeOmni, NExT-QA)
 │   ├── run_qwen3_omni_thinker_gspo_lora_math_dapo_separate_async_npu_v1.sh  ← V1 launch script (NPU, separate-async, math_dapo)
+│   ├── run_qwen3_omni_thinker_sdpo_lora_mmk12_v1.sh  ← V1 self-distillation script (GPU, LoRA, MMK12; SDPO_MODE=sdpo|opsd)
+│   ├── run_qwen3_omni_thinker_gspo_lora_math_dapo_nitrobrew_opd_separate_async_npu.sh  ← V1 OPD script (NPU, separate-async, math_dapo, full-vocabulary Nitrobrew)
 ├── data_process/
 │   ├── mmk12.py                                      ← MMK12 → verl RL parquet converter
 │   ├── avqa.py                                       ← AVQA → verl RL parquet converter
 │   └── nextqa.py                                     ← NExT-QA → verl RL parquet converter
 ├── minicpm/
 │   ├── run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh ← V1 launch script (MiniCPM-o 4.5, LoRA r=32, audio + image)
-│   └── run_minicpmo_4_5_thinker_gspo_lora_avqa_separate_async_v1.sh ← V1 launch script (same, disaggregated 2+2 GPUs)
+│   ├── run_minicpmo_4_5_thinker_gspo_lora_avqa_separate_async_v1.sh ← V1 launch script (same, disaggregated 2+2 GPUs)
+│   └── run_minicpmo_4_5_thinker_gspo_lora_video_v1.sh ← V1 launch script (same, video QA)
 └── README.md                                         ← (this file)
 ```
 
 For the GPU Megatron Geo3K image-conditioned recipe, see the [Qwen3-Omni guide](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/README.md#geo3k-image-conditioned-megatron-separate-async).
+
+Two launchers the sections above do not cover:
+
+- `run_qwen3_omni_thinker_sdpo_lora_mmk12_v1.sh` runs multimodal on-policy
+  self-distillation with LoRA on MMK12 (`distillation.self_teacher.enabled=true`),
+  reusing the student's own rollout servers instead of a teacher pool.
+  `SDPO_MODE=sdpo` (default) distills from winning sibling rollouts plus verifier
+  feedback, falling back to GSPO on all-fail groups; `SDPO_MODE=opsd` distills
+  from the ground-truth reference solutions. Every Ray worker needs
+  `math-verify` and `qwen-vl-utils`.
+- `run_qwen3_omni_thinker_gspo_lora_math_dapo_nitrobrew_opd_separate_async_npu.sh`
+  runs GSPO with the `dapo` reward manager on the `omni_separate_async` V1 trainer
+  across 16 NPUs (4 trainer, 8 standalone rollout at TP=2, 4 teacher at TP=2),
+  adding the full-vocabulary Nitrobrew KL on a teacher checkpoint to the task
+  reward (`distillation.enabled=true`).

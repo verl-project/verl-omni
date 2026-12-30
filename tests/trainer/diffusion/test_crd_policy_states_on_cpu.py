@@ -16,12 +16,14 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 from omegaconf import OmegaConf
 
 from tests.workers.crd_fsdp_checkpoint import Engine
 from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import old_policy_decay
+from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
 
@@ -43,6 +45,7 @@ def make_trainer(engine):
                 "reference_policy_decay_schedule": "copy",
                 "reference_policy_update_interval": 1,
             },
+            "trainer": {"total_epochs": 1},
         }
     )
     return trainer
@@ -65,7 +68,7 @@ def test_ema_snapshots_are_independent_and_restore_trainability():
     assert [k for k, v in engine.module.lora_A.items() if v.requires_grad] == ["default"]
 
 
-def test_serialized_snapshots_resume_without_reinitialization(tmp_path):
+def test_serialized_snapshots_resume_without_reinitialization(tmp_path, monkeypatch):
     engine = Engine()
     trainer = make_trainer(engine)
     trainer.global_steps = 2
@@ -77,7 +80,6 @@ def test_serialized_snapshots_resume_without_reinitialization(tmp_path):
     # Run the real setup/init order, stubbing only cluster and model startup.
     for method in (
         "_init_tokenizer",
-        "_init_dataloader",
         "_init_dump_executor",
         "_init_resource_pool_mgr",
         "_normalize_dynamic_bsz_config",
@@ -86,15 +88,77 @@ def test_serialized_snapshots_resume_without_reinitialization(tmp_path):
         "on_init_end",
     ):
         setattr(resumed, method, MagicMock())
+
+    def init_dataloader():
+        # No trainer.total_training_steps is configured, so the step budget awaits the data actor.
+        resumed.val_dataset = []
+        resumed.steps_per_epoch = resumed.total_training_steps = None
+
+    resumed._init_dataloader = init_dataloader
+    resumed.get_llm_client = lambda: None
+    resumed.get_reward_handles = lambda: None
+    monkeypatch.setattr(trainer_base_module.ray, "get", lambda value, **kwargs: value)
+    dataset_info = {"steps_per_epoch": 1, "train_dataset_size": 2}
+    actor = SimpleNamespace(
+        get_train_dataloader_info=SimpleNamespace(remote=lambda: dataset_info),
+        init_agent_loop_manager=SimpleNamespace(remote=lambda **kwargs: dataset_info),
+    )
     resumed.resource_pool_manager = SimpleNamespace(create_resource_pool=lambda: None, resource_pool_dict={})
     resumed.checkpoint_manager = SimpleNamespace(sleep_replicas=lambda: None)
     resumed._load_checkpoint = lambda: resumed.actor_rollout_wg.module.load_state_dict(
         torch.load(path, weights_only=True)
     )
-    resumed.init()
+    resumed.init(streaming_dataloader=actor)
+    assert resumed.total_training_steps == dataset_info["steps_per_epoch"]
     for key, value in saved.items():
         torch.testing.assert_close(resumed.actor_rollout_wg.module.state_dict()[key], value)
     assert not torch.equal(saved["lora_A.default"], saved["lora_A.old"])
+
+
+@pytest.mark.parametrize("has_checkpoint", [True, False])
+def test_v0_old_adapter_is_initialized_only_before_checkpoint_restoration(tmp_path, monkeypatch, has_checkpoint):
+    """The v0 rollout receives the checkpointed old policy on resume and the current policy on a fresh run."""
+    from verl_omni.trainer.diffusion.ray_diffusion_trainer import DirectPreferenceRayTrainer
+
+    engine = Engine()
+    if has_checkpoint:
+        actor_dir = tmp_path / "global_step_2" / "actor"
+        actor_dir.mkdir(parents=True)
+        torch.save({**engine.module.state_dict(), "lora_A.old": torch.tensor([3.0])}, actor_dir / "model.pt")
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text("2")
+    engine.load_checkpoint = lambda path, **_: engine.module.load_state_dict(
+        torch.load(f"{path}/model.pt", weights_only=True)
+    )
+    synced_old = []
+    trainer = object.__new__(DirectPreferenceRayTrainer)
+    trainer.actor_rollout_wg = engine
+    trainer._has_old_adapter = True
+    trainer.checkpoint_manager = SimpleNamespace(
+        update_weights=lambda step: synced_old.append(engine.module.lora_A["old"].item())
+    )
+    trainer.train_dataloader = [None]
+    trainer.total_training_steps = 2
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "project_name": "test",
+                "experiment_name": "test",
+                "logger": [],
+                "resume_mode": "auto",
+                "default_local_dir": str(tmp_path),
+                "default_hdfs_dir": None,
+                "del_local_ckpt_after_load": False,
+                "val_before_train": False,
+                "total_epochs": 0,
+            },
+            "global_profiler": {"steps": None},
+        }
+    )
+    monkeypatch.setattr("verl.utils.logger.tracking.Tracking", MagicMock())
+
+    trainer.fit()
+
+    assert synced_old == [3.0 if has_checkpoint else 4.0]
 
 
 def test_fresh_snapshots_copy_current_weights():

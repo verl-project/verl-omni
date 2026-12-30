@@ -24,21 +24,25 @@ import subprocess
 from pathlib import Path
 
 
-def get_changed_files() -> list[Path]:
-    result = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=AM", "origin/main...HEAD"], stdout=subprocess.PIPE, text=True
-    )
-    return [Path(f) for f in result.stdout.splitlines() if f.endswith(".py")]
+def _git_diff(*args: str, base: str) -> str:
+    """Return `git diff` output for the `base...HEAD` range, or exit 1 when that range cannot be resolved."""
+    try:
+        result = subprocess.run(["git", "diff", f"{base}...HEAD", *args], capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(
+            f"Cannot resolve the range {base}...HEAD (git exit {error.returncode}): {error.stderr.strip()}"
+        ) from error
+    return result.stdout
 
 
-def get_changed_lines(file_path: Path) -> set[int]:
-    result = subprocess.run(
-        ["git", "diff", "-U0", "origin/main...HEAD", "--", str(file_path)],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
+def get_changed_files(base: str) -> list[Path]:
+    return [Path(f) for f in _git_diff("--name-only", "--diff-filter=AM", base=base).splitlines() if f.endswith(".py")]
+
+
+def get_changed_lines(file_path: Path, base: str) -> set[int]:
+    result = _git_diff("-U0", "--", str(file_path), base=base)
     lines: set[int] = set()
-    for line in result.stdout.splitlines():
+    for line in result.splitlines():
         if line.startswith("@@"):
             for part in line.split():
                 try:
@@ -125,6 +129,7 @@ def main() -> None:
         help="Check all lines in the file instead of only changed lines based on git",
     )
     parser.add_argument("--debug", action="store_true", help="Add debugging logs")
+    parser.add_argument("--base", default="origin/main", help="Ref the HEAD is diffed against")
     args = parser.parse_args()
 
     total_changed = 0
@@ -132,14 +137,14 @@ def main() -> None:
     all_warnings: list[tuple[Path, int, str]] = []
     all_failures: list[tuple[Path, int, str]] = []
 
-    target_files = [args.target_file] if args.target_file is not None else get_changed_files()
+    target_files = [args.target_file] if args.target_file is not None else get_changed_files(args.base)
     for fpath in target_files:
         if "tests/" in str(fpath):
             continue
         if args.all_lines:
             changed_lines = [i + 1 for i in range(len(open(fpath).readlines()))]
         else:
-            changed_lines = get_changed_lines(fpath)
+            changed_lines = get_changed_lines(fpath, args.base)
         annotated, total, warning_lines, failure_lines = check_file(fpath, changed_lines, args.debug)
         total_annotated += annotated
         total_changed += total

@@ -21,52 +21,40 @@ import warnings
 import hydra
 import ray
 from omegaconf import OmegaConf
-from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
+from verl.trainer.constants_ppo import (
+    batch_invariant_requested,
+    export_batch_invariant_env,
+    get_ppo_ray_runtime_env,
+)
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo.utils import need_reference_policy
-from verl.utils.device import auto_set_device, is_cuda_available
+from verl.utils.distributed.device import auto_set_device, is_cuda_available
 
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     CompositePolicyGradientRayTrainer,
     DirectPreferenceRayTrainer,
     PolicyGradientRayTrainer,
-    use_composite_policy_gradient,
-    validate_separate_config,
 )
-from verl_omni.utils.config import (
+from verl_omni.trainer.utils.diffusion_attention import validate_attention_consistency
+from verl_omni.trainer.utils.nsight import resolve_controller_nsight_options
+from verl_omni.utils.distributed.determinism import (
+    prepare_determinism,
+    validate_determinism_runtime_env,
+)
+from verl_omni.utils.logger.rl_insight import enable_rl_insight
+from verl_omni.utils.misc.config import (
     determinism_requested,
     export_full_determinism_env,
     resolve_lora_config,
     validate_config,
 )
-from verl_omni.utils.diffusion_attention import validate_attention_consistency
-from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers.config.reward import (
     normalize_reward_config,
     reward_pool_is_separate,
     reward_role_required,
+    streaming_reward_enabled,
     warn_deprecated_reward_config,
 )
-
-
-def _count_controller_capture_ranges(profile_steps: list[int], profile_continuous_steps: bool) -> int:
-    """Return the number of CUDA profiler capture ranges emitted by the controller."""
-    steps = sorted(set(profile_steps))
-    if not profile_continuous_steps:
-        return len(steps)
-    return sum(index == 0 or step != steps[index - 1] + 1 for index, step in enumerate(steps))
-
-
-def _resolve_controller_nsight_options(config) -> dict:
-    """Resolve controller Nsight options for the configured profiling steps."""
-    nsight_options = OmegaConf.to_container(config.global_profiler.global_tool_config.nsys.controller_nsight_options)
-    if nsight_options.get("capture-range") == "cudaProfilerApi" and nsight_options.get("capture-range-end") is None:
-        capture_count = _count_controller_capture_ranges(
-            OmegaConf.select(config, "global_profiler.steps"),
-            OmegaConf.select(config, "global_profiler.profile_continuous_steps", default=False),
-        )
-        nsight_options["capture-range-end"] = f"repeat-shutdown:{capture_count}"
-    return nsight_options
 
 
 @hydra.main(config_path="./config", config_name="diffusion_trainer", version_base=None)
@@ -79,6 +67,7 @@ def main(config):
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     OmegaConf.resolve(config)
+    config = normalize_reward_config(config)
     validate_config(config)
     validate_attention_consistency(config)
     run_diffusion(config)
@@ -127,7 +116,7 @@ def _deprecate_v0_trainer(config) -> None:
     if uses_v1_trainer(config):
         warnings.warn(
             "The legacy (v0) diffusion trainer is deprecated and will be removed in a future release. "
-            "The V1 trainer (TransferQueue + ReplayBuffer) is the default since v0.3.0; launch "
+            "The V1 trainer (TransferQueue + StreamingDataloader) is the default since v0.3.0; launch "
             "`python -m verl_omni.trainer.main_diffusion_v1` to use it.",
             DeprecationWarning,
             stacklevel=2,
@@ -146,14 +135,18 @@ def run_diffusion(config, task_runner_class=None) -> None:
     """
     config = normalize_reward_config(config)
     OmegaConf.resolve(config)
+    prepare_determinism(config)
     _deprecate_v0_trainer(config)
+    validate_config(config)
     warn_deprecated_reward_config(config)
-    validate_separate_config(config)
+    streaming_reward_enabled(config)
     enable_rl_insight(config)
     _validate_grm_reward_function(config)
     # Before ray.init() so actors inherit these via runtime_env.
     if _determinism_requested(config):
         _export_full_determinism_env(config)
+    if OmegaConf.select(config, "critic", default=None) is not None and batch_invariant_requested(config):
+        export_batch_invariant_env()
 
     # Check if Ray is not initialized
     if not ray.is_initialized():
@@ -166,6 +159,7 @@ def run_diffusion(config, task_runner_class=None) -> None:
         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
 
         runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
+        validate_determinism_runtime_env(config, runtime_env)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
@@ -181,10 +175,10 @@ def run_diffusion(config, task_runner_class=None) -> None:
         and OmegaConf.select(config, "global_profiler.steps") is not None
         and len(OmegaConf.select(config, "global_profiler.steps")) > 0
     ):
-        from verl.utils.import_utils import is_nvtx_available
+        from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
-        nsight_options = _resolve_controller_nsight_options(config)
+        nsight_options = resolve_controller_nsight_options(config)
         runner = task_runner_class.options(runtime_env={"nsight": nsight_options}).remote()
     else:
         runner = task_runner_class.remote()
@@ -198,19 +192,22 @@ def run_diffusion(config, task_runner_class=None) -> None:
 
 
 def _get_trainer_cls(config):
-    """Return the trainer class selected by ``algorithm.trainer_type``.
-
-    ``trainer.train_ar`` selects ``CompositePolicyGradientRayTrainer`` for DualGRPO.
-    """
+    """Return the trainer class selected by ``algorithm.trainer_type``."""
     trainer_type = config.algorithm.trainer_type
     if trainer_type == "policy_gradient":
-        if use_composite_policy_gradient(config):
-            return CompositePolicyGradientRayTrainer
         return PolicyGradientRayTrainer
+    if trainer_type == "composite_policy_gradient":
+        return CompositePolicyGradientRayTrainer
     if trainer_type == "direct_preference":
         return DirectPreferenceRayTrainer
+    if trainer_type == "distillation":
+        raise NotImplementedError(
+            "algorithm.trainer_type=distillation runs on the v1 trainer; launch "
+            "`python -m verl_omni.trainer.main_diffusion_v1` with algorithm.distillation_method=tdm or pdmd."
+        )
     raise ValueError(
-        f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: 'policy_gradient', 'direct_preference'."
+        f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: "
+        "'policy_gradient', 'composite_policy_gradient', 'direct_preference'."
     )
 
 
@@ -232,7 +229,7 @@ class TaskRunner:
     def add_actor_rollout_worker(self, config):
         """Add actor (and optional rollout/ref) workers using the unified model engine."""
         from verl.single_controller.ray import RayWorkerGroup
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
@@ -289,14 +286,14 @@ class TaskRunner:
             teacher_pool = [distillation_config.n_gpus_per_node] * distillation_config.nnodes
             resource_pool_spec["teacher_pool"] = teacher_pool
 
-        from verl.trainer.ppo.ray_trainer import ResourcePoolManager
+        from verl.single_controller.ray import ResourcePoolManager
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
         return resource_pool_manager
 
     def add_reward_model_resource_pool(self, config):
         """Register reward-model GPU pool for online sampling (used by RewardLoopManager)."""
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         if config.algorithm.sample_source == "online":
             if reward_role_required(config):
@@ -311,7 +308,7 @@ class TaskRunner:
 
     def add_teacher_model_worker(self, config, teacher_model_cls):
         """Add standalone teacher model workers when distillation runs on its own resource pool."""
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         distillation_config = config.get("distillation")
         if is_distillation_enabled(distillation_config) and distillation_config.nnodes > 0:
@@ -326,7 +323,7 @@ class TaskRunner:
         if resolve_lora_config(config.actor_rollout_ref.model).enabled:
             return
 
-        from verl.trainer.ppo.ray_trainer import Role
+        from verl.trainer.ppo.utils import Role
 
         self.role_worker_mapping[Role.RefPolicy] = ray.remote(ref_policy_cls)
         self.mapping[Role.RefPolicy] = "global_pool"
@@ -343,7 +340,7 @@ class TaskRunner:
 
         from omegaconf import OmegaConf
 
-        from verl_omni.utils.fs import resolve_model_local_dir
+        from verl_omni.utils.misc.fs import resolve_model_local_dir
 
         print(f"TaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
         pprint(OmegaConf.to_container(config, resolve=True))

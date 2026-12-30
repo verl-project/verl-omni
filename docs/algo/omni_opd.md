@@ -1,6 +1,6 @@
 # Qwen3-Omni On-Policy Distillation
 
-Last updated: 10/13/2026.
+Last updated: 12/28/2026.
 
 ## Background
 
@@ -144,6 +144,10 @@ The teacher's rollout-engine config. The omni-relevant keys:
 - `+inference.engine_kwargs.vllm_omni.max_logprobs=<int>` — only needed for
   top-k losses (`loss_mode=forward_kl_topk`); auto-seeded to
   `distillation_loss.topk` when unset, and validated `>= topk`.
+- `enable_chunked_prefill=false` and `enable_prefix_caching=false` — **required**
+  for hidden-state teacher scoring (full-vocabulary OPD): the engine returns
+  the prompt rows from the step that finishes prefill, so a partial prefill or
+  a prefix-cache hit makes it raise instead of returning partial states.
 
 ### `distillation.teacher_models` naming pitfall
 
@@ -168,12 +172,14 @@ routing semantics.
 - `topk` (int) — top-k size for `forward_kl_topk`.
 - `kd_temperature` (float) — softens both distributions before the KL in the
   full-vocabulary modes. Default: `1.0`.
+  In `nitrobrew` and `nitrobrew_reverse_kl`, the kernel undoes the engine's logit
+  scaling so `actor_rollout_ref.rollout.temperature` affects only sampling.
 - `log_prob_min_clamp` (float) — floors the student's per-token log-probs in the
   forward KL (`nitrobrew` only), capping each token's loss when the student
   assigns near-zero probability to teacher mass. The backward differentiates
-  the floored loss, matching the top-k path's autograd behaviour. `None`
-  disables it; the default `-10.0` caps a token's KL contribution at 10 nats
-  from the student side. The reverse KL is not clamped.
+  the floored loss, matching the top-k path's autograd behaviour. The default
+  `None` disables it; `-10.0`, for example, caps a token's KL contribution at
+  10 nats from the student side. The reverse KL is not clamped.
 
 ## Full-Vocabulary OPD (nitrobrew)
 
@@ -200,7 +206,7 @@ The kernel never builds that tensor.
 2. **The unembedding is distributed to the actor.** `h @ W.T` needs the
    teacher's `lm_head` weight, so the driver reads it once out of the teacher
    checkpoint's safetensors — `thinker.lm_head.weight`, falling back to a tied
-   embedding (`verl_omni/utils/lm_head.py`) — without loading a full HF model,
+   embedding (`verl_omni/trainer/omni/lm_head.py`) — without loading a full HF model,
    and pushes one bf16 CPU matrix per teacher to every actor rank. The actor's
    `update_actor` factors them into each micro-batch as `teacher_unembeds` /
    `teacher_key_to_id`.
@@ -236,14 +242,15 @@ directly rather than folded into the policy-gradient reward.
   `+actor_rollout_ref.rollout.agent.agent_loop_manager_class=verl_omni.experimental.nitrobrew_opd_agent_loop.NitrobrewOPDAgentLoopManagerTQ`,
   which adds the hidden-state teacher client and the batch lift on top of the
   standard manager.
-- **Teacher engine.** `enable_chunked_prefill=false` is required: hidden states
-  are emitted for the tokens scheduled in the step that finishes prefill, and a
-  chunked prefill would hand the accumulator partial tensors. The
-  hidden-states patch asserts this.
+- **Teacher engine.** `enable_chunked_prefill=false` and
+  `enable_prefix_caching=false` are required: hidden states are emitted for the
+  tokens scheduled in the step that finishes prefill, and the vLLM-Omni engine
+  rejects a hidden-state request in either case.
 - **Sequence length.** `max_num_batched_tokens` must cover the whole
   `prompt_length + response_length`, since the teacher scores it in one forward
-  pass. Everything else from the teacher's `inference.*` block above applies
-  unchanged.
+  pass; with chunked prefill disabled vLLM also requires it to be at least
+  `max_model_len`. Everything else from the teacher's `inference.*` block above
+  applies unchanged.
 - **Sequence parallelism.** Not supported on the NPU backend — keep the
   rollout's sequence-parallel size at 1. The loss itself shards
   `teacher_key_ids` on the same Ulysses boundary as the hidden states, so the
@@ -290,6 +297,9 @@ distillation:
         max_model_len: 16640
         prompt_length: 4160        # student prompt length
         response_length: 12288     # student response length
+        enable_chunked_prefill: false
+        enable_prefix_caching: false
+        max_num_batched_tokens: 16640
         engine_kwargs:
           vllm_omni:
             output_mode: ar

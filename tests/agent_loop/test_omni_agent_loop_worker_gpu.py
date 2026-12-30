@@ -35,15 +35,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 import ray
-from omegaconf import DictConfig, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from PIL import Image
 from verl.protocol import DataProto
-from verl.workers.rollout.llm_server import LLMServerManager
 
+from tests.smoke_rendezvous import configure_gloo_file_store
 from tests.special_e2e.build_qwen3_omni_tiny_random import ensure_tiny_qwen3_omni_checkpoint
 from tests.utils.gpu_test_topology import empty_gpu_cache, enabled_gpu_count, resolve_requested_num_gpus
 from verl_omni.agent_loop.omni_agent_loop import OmniAgentLoopManager, OmniAgentLoopWorker
 from verl_omni.tools.trajectory import resolve_run_dir
+from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 
 
 def _register_vllm_omni_rollout_on_ray_worker() -> None:
@@ -55,7 +56,9 @@ def _register_vllm_omni_rollout_on_ray_worker() -> None:
     import verl_omni.workers.rollout.base  # noqa: F401
 
 
-pytestmark = pytest.mark.skipif(not enabled_gpu_count(), reason="GPU required for L2 agent-loop smoke")
+@pytest.fixture(autouse=True)
+def _require_gpu() -> None:
+    assert enabled_gpu_count(), "GPU required for L2 agent-loop smoke"
 
 
 def _png_b64(color=(12, 34, 56)) -> str:
@@ -114,8 +117,7 @@ def init_config(tmp_path_factory) -> tuple[DictConfig, Path]:
     from hydra import compose, initialize_config_dir
 
     requested_gpus = resolve_requested_num_gpus(default_num_gpus=2)
-    if requested_gpus < 1:
-        pytest.skip("No GPU devices visible")
+    assert requested_gpus >= 1, "No GPU devices visible"
     tp_size = min(2, requested_gpus)
 
     model_path = ensure_tiny_qwen3_omni_checkpoint(
@@ -193,15 +195,33 @@ def init_config(tmp_path_factory) -> tuple[DictConfig, Path]:
         config.agentic_image_gen.force_first_end_step = 200
         config.agentic_image_gen.force_reflection_after_judge = False
         config.agentic_image_gen.e2e_root = str(run_root)
+    OmegaConf.resolve(config)
 
     return config, run_root
 
 
-def _gpu_ray_runtime_env() -> dict:
+def _configure_gpu_ray_worker() -> None:
+    configure_gloo_file_store()
+    _register_vllm_omni_rollout_on_ray_worker()
+
+
+def _gpu_smoke_ray_num_cpus() -> int:
+    num_cpus = min(8, os.cpu_count() or 8)
+    if hasattr(os, "sched_getaffinity"):
+        num_cpus = min(num_cpus, len(os.sched_getaffinity(0)))
+    if allocated_cpus := os.getenv("SLURM_CPUS_PER_TASK"):
+        num_cpus = min(num_cpus, int(allocated_cpus))
+    if num_cpus < 1:
+        raise ValueError("The image-generation smoke Ray CPU count must be positive")
+    return num_cpus
+
+
+def _gpu_ray_runtime_env(file_store_dir: Path) -> dict:
     """Ray runtime env for the GPU tool agent-loop smoke."""
     return {
-        "worker_process_setup_hook": _register_vllm_omni_rollout_on_ray_worker,
+        "worker_process_setup_hook": _configure_gpu_ray_worker,
         "env_vars": {
+            "VERL_SMOKE_FILESTORE_DIR": str(file_store_dir),
             "TOKENIZERS_PARALLELISM": "true",
             "NCCL_DEBUG": "WARN",
             "VLLM_LOGGING_LEVEL": "INFO",
@@ -210,18 +230,19 @@ def _gpu_ray_runtime_env() -> dict:
     }
 
 
-def run_omni_agent_loop_image_gen(config, ray_runtime_env):
+def run_omni_agent_loop_image_gen(config, ray_runtime_env, *, ray_init_kwargs: dict | None = None):
     """Run the shared tool-loop workload and assertions."""
     with _FakeDiffusionServer() as tool_url:
         with open_dict(config):
             config.agentic_image_gen.diffusion_tool_url = tool_url
 
-        ray.init(runtime_env=ray_runtime_env)
+        ray.init(runtime_env=ray_runtime_env, **(ray_init_kwargs or {}))
         try:
             llm_server_manager = LLMServerManager.create(config=config)
+            ray.get(llm_server_manager.init_standalone_pool.remote(config=config))
             agent_loop_manager = OmniAgentLoopManager.create(
                 config=config,
-                llm_client=llm_server_manager.get_client(),
+                llm_client=LLMServerManager.build_client(llm_server_manager, config),
             )
 
             assert getattr(agent_loop_manager, "_monitor_tokenizer", None) is not None
@@ -292,7 +313,9 @@ def run_omni_agent_loop_image_gen(config, ray_runtime_env):
             empty_gpu_cache()
 
 
-def test_omni_agent_loop_worker_image_gen_generate_sequences(init_config):
+def test_omni_agent_loop_worker_image_gen_generate_sequences(init_config, tmp_path, monkeypatch):
     """Exercise the shared image-generation contract with the GPU runtime."""
     config, _run_root = init_config
-    run_omni_agent_loop_image_gen(config, _gpu_ray_runtime_env())
+    monkeypatch.setenv("RAY_core_worker_num_server_call_thread", "1")
+    ray_init_kwargs = {"address": "local", "num_cpus": _gpu_smoke_ray_num_cpus()}
+    run_omni_agent_loop_image_gen(config, _gpu_ray_runtime_env(tmp_path), ray_init_kwargs=ray_init_kwargs)

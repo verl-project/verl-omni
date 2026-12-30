@@ -139,21 +139,29 @@ def _sanitize_sample_index(sample_index: object | None) -> str:
         return re.sub(r"[^\w.\-]+", "_", raw)[:64] or "unknown"
 
 
-def build_trajectory_relpath(*, step: int | None, sample_index: object | None, rollout_n: int) -> str:
+def build_trajectory_relpath(
+    *, step: int | None, sample_index: object | None, rollout_n: int, validate: bool = False
+) -> str:
     """Build a trajectory relative path for one sample/rollout.
 
     Args:
         step: Global step (``None`` → ``step_unknown``).
         sample_index: Dataset sample index.
         rollout_n: Rollout index within the sample.
+        validate: Validation rollouts omit the ``.00`` suffix when ``rollout_n == 0``
+            and preserve ``.{rollout_n:02d}`` when ``rollout_n != 0`` so
+            ``val_kwargs.n > 1`` rollouts never collide.
 
     Returns:
-        Path like ``step_XXXXXX/sample_{index}.{rollout_n:02d}``.
+        Path like ``step_XXXXXX/sample_{index}.{rollout_n:02d}`` (or
+        ``step_XXXXXX/sample_{index}`` for single-rollout validation).
     """
     try:
         step_i = int(step) if step is not None else -1
     except (TypeError, ValueError):
         step_i = -1
     step_part = f"step_{step_i:06d}" if step_i >= 0 else "step_unknown"
-    sample_part = f"sample_{_sanitize_sample_index(sample_index)}.{int(rollout_n):02d}"
+    rollout_i = int(rollout_n)
+    sample_id = _sanitize_sample_index(sample_index)
+    sample_part = f"sample_{sample_id}" if (validate and rollout_i == 0) else f"sample_{sample_id}.{rollout_i:02d}"
     return f"{step_part}/{sample_part}"

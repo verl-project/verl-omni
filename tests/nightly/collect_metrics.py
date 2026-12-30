@@ -48,6 +48,8 @@ _HIGHER_IS_BETTER_KEYS = {
 _PER_KEY_THRESHOLDS = {
     "timing_s/update_weights": 0.20,
 }
+# Best quartile resists shared-runner slow bursts and single-step lucky baselines.
+_COMPARISON_STATISTIC = {"lower": "p25", "higher": "p75"}
 _SUPPORTED_MFU_CONFIGS = {
     ("qwen-image", "flowgrpo"),
     ("qwen-image", "diffusion-nft"),
@@ -140,6 +142,17 @@ def _numeric_metrics(record: dict) -> dict[str, float]:
     return numeric
 
 
+def _percentile(ordered: list[float], quantile: float) -> float:
+    if not ordered:
+        raise ValueError("Cannot compute percentile of an empty series")
+    if not 0.0 <= quantile <= 1.0:
+        raise ValueError(f"Quantile must be in [0, 1], got {quantile}")
+    pos = (len(ordered) - 1) * quantile
+    lower = int(pos)
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (pos - lower)
+
+
 def _summarize(records: list[dict]) -> dict[str, dict[str, float]]:
     values: dict[str, list[float]] = {}
     for record in records:
@@ -149,11 +162,14 @@ def _summarize(records: list[dict]) -> dict[str, dict[str, float]]:
     for key, items in sorted(values.items()):
         if not items:
             continue
+        ordered = sorted(items)
         summary[key] = {
-            "count": float(len(items)),
-            "min": min(items),
-            "max": max(items),
-            "mean": sum(items) / len(items),
+            "count": float(len(ordered)),
+            "min": ordered[0],
+            "p25": _percentile(ordered, 0.25),
+            "p75": _percentile(ordered, 0.75),
+            "max": ordered[-1],
+            "mean": sum(ordered) / len(ordered),
         }
     return summary
 
@@ -196,14 +212,17 @@ def _compare_summary(current: dict, baseline: dict, threshold: float) -> tuple[b
             passed = False
             continue
         current_stats = current[key]
-        baseline_mean = baseline_stats.get("mean")
-        current_mean = current_stats.get("mean")
-        if baseline_mean is None or current_mean is None:
-            continue
-        if abs(baseline_mean) < 1e-12:
-            rel_delta = 0.0 if abs(current_mean) < 1e-12 else float("inf")
+        statistic = _COMPARISON_STATISTIC[direction]
+        baseline_value = baseline_stats.get(statistic)
+        current_value = current_stats.get(statistic)
+        if baseline_value is None or current_value is None:
+            raise ValueError(
+                f"Missing '{statistic}' statistic for '{key}'; pass metrics_for_compare or refresh the baseline."
+            )
+        if abs(baseline_value) < 1e-12:
+            rel_delta = 0.0 if abs(current_value) < 1e-12 else float("inf")
         else:
-            rel_delta = (current_mean - baseline_mean) / abs(baseline_mean)
+            rel_delta = (current_value - baseline_value) / abs(baseline_value)
         effective_threshold = _threshold_for_key(key, threshold)
         if direction == "lower":
             failed = rel_delta > effective_threshold
@@ -214,8 +233,11 @@ def _compare_summary(current: dict, baseline: dict, threshold: float) -> tuple[b
         if failed:
             passed = False
         report[key] = {
-            "baseline_mean": baseline_mean,
-            "current_mean": current_mean,
+            "statistic": statistic,
+            "baseline_value": baseline_value,
+            "current_value": current_value,
+            "baseline_mean": baseline_stats.get("mean"),
+            "current_mean": current_stats.get("mean"),
             "direction": direction,
             "relative_delta": rel_delta,
             "threshold": effective_threshold,
@@ -269,7 +291,9 @@ def _print_conclusion(passed: bool, output: dict, report_path: Path) -> None:
         print("=" * 80)
         return
 
-    failed_items = [(key, stats) for key, stats in compare.items() if stats.get("failed")]
+    failed_items = [
+        (key, stats) for key, stats in compare.items() if stats.get("failed") or stats.get("missing_in_current")
+    ]
     print("=" * 80)
     print(f"[PERF] PERFORMANCE COMPARISON: {'PASS' if passed else 'FAIL'}")
     print(f"[PERF] Default threshold: {output['threshold']:.2%}")
@@ -288,15 +312,18 @@ def _print_conclusion(passed: bool, output: dict, report_path: Path) -> None:
             "timing_s/update_actor",
             "timing_s/update_weights",
         )
-        rows = [(key, compare[key]) for key in preferred_keys if key in compare]
+        rows = [(key, compare[key]) for key in preferred_keys if key in compare and "statistic" in compare[key]]
 
     if rows:
         print("[PERF] Key comparison rows:")
         for key, stats in rows[:10]:
+            if stats.get("missing_in_current"):
+                print(f"[PERF] {key}: missing in current, status=FAIL")
+                continue
             print(
                 "[PERF] "
-                f"{key}: baseline={stats['baseline_mean']:.6g}, "
-                f"current={stats['current_mean']:.6g}, "
+                f"{key} ({stats['statistic']}): baseline={stats['baseline_value']:.6g}, "
+                f"current={stats['current_value']:.6g}, "
                 f"delta={_format_delta(stats['relative_delta'])}, "
                 f"threshold={stats['threshold']:.2%}, "
                 f"direction={stats['direction']}, "
@@ -334,9 +361,14 @@ def collect(args: argparse.Namespace) -> tuple[bool, dict]:
     if baseline and baseline.exists():
         with baseline.open("r", encoding="utf-8") as file:
             baseline_payload = json.load(file)
+        baseline_summary = baseline_payload.get("summary_for_compare", {})
+        baseline_records = baseline_payload.get("metrics_for_compare")
+        if baseline_records:
+            recomputed = _summarize(baseline_records)
+            baseline_summary = {key: {**recomputed.get(key, {}), **stats} for key, stats in baseline_summary.items()}
         passed, compare_report = _compare_summary(
             summary,
-            baseline_payload.get("summary_for_compare", {}),
+            baseline_summary,
             args.threshold,
         )
         output["baseline_compare"] = compare_report

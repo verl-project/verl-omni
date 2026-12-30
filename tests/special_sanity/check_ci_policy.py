@@ -21,6 +21,8 @@ import tomllib
 from argparse import ArgumentParser
 from pathlib import PurePosixPath
 
+from check_pr_lint import PR_TITLE_ENV, is_pin_bump, is_refactor
+
 STRICT_PROTECTED_DIRECTORIES = (".github/workflows/", ".github/actions/")
 SANITY_DIRECTORY = "tests/special_sanity/"
 NEW_SANITY_FILE_RE = re.compile(r"tests/special_sanity/(?:check|test)_[a-z0-9_]+\.py")
@@ -50,7 +52,7 @@ def _git(*args: str) -> bytes:
 def _lint_config(revision: str) -> tuple[dict | None, dict | None, dict | None] | object:
     try:
         tools = tomllib.loads(_git("show", f"{revision}:pyproject.toml").decode("utf-8")).get("tool", {})
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError, subprocess.CalledProcessError):
         return object()
     return tools.get("ruff"), tools.get("mypy"), tools.get("pytest")
 
@@ -72,18 +74,33 @@ def mixed_changes(base: str, head: str) -> tuple[list[str], list[str]]:
     ancestor = _git("merge-base", base, head).decode("ascii").strip()
     diff = _git("diff", "--name-status", "--no-renames", "-z", ancestor, head, "--")
     fields = os.fsdecode(diff).split("\0")[:-1]
-    implementation = sorted(path for path in fields[1::2] if path.startswith(IMPLEMENTATION_DIRECTORIES))
-    if not implementation:
-        return [], []
-
+    implementation = []
     checks = []
     for status, path in zip(fields[::2], fields[1::2], strict=True):
         protected = _is_protected_check(status, path)
         if protected is not None:
             checks.append(protected)
-        elif path == "pyproject.toml" and (status != "M" or _lint_config(ancestor) != _lint_config(head)):
+        elif path.startswith(IMPLEMENTATION_DIRECTORIES):
+            implementation.append(path)
+        if path == "pyproject.toml" and (status != "M" or _lint_config(ancestor) != _lint_config(head)):
             checks.append("pyproject.toml (Ruff, mypy, or pytest config)")
-    return (sorted(checks), implementation) if checks else ([], [])
+    return (sorted(checks), sorted(implementation)) if checks and implementation else ([], [])
+
+
+def _lint_config_changed(ancestor: str, head: str) -> bool:
+    """Separate a dependency bump from Ruff, mypy or pytest config maintenance, wherever that configuration lives."""
+    changed = [
+        path
+        for path in os.fsdecode(_git("diff", "--name-only", "--no-renames", "-z", ancestor, head)).split("\0")
+        if path
+    ]
+    for path in changed:
+        basename = PurePosixPath(path).name
+        if basename in PROTECTED_ANY_DEPTH_FILENAMES or (basename == "pyproject.toml" and path != "pyproject.toml"):
+            return True
+    if "pyproject.toml" not in changed:
+        return False
+    return _lint_config(ancestor) != _lint_config(head)
 
 
 def main() -> int:
@@ -92,6 +109,14 @@ def main() -> int:
     parser.add_argument("base")
     parser.add_argument("head")
     args = parser.parse_args()
+    ancestor = _git("merge-base", args.base, args.head).decode("ascii").strip()
+    lint_config_changed = _lint_config_changed(ancestor, args.head)
+    if is_pin_bump(ancestor, args.head) and not lint_config_changed:
+        print("Pin bump: check and implementation changes may land together.")
+        return 0
+    if is_refactor(os.environ.get(PR_TITLE_ENV)) and not lint_config_changed:
+        print("Refactor PR: check and implementation changes may land together.")
+        return 0
     checks, implementation = mixed_changes(args.base, args.head)
     if checks:
         print("Fix the flagged implementation or propose check maintenance in a separate PR for review.")

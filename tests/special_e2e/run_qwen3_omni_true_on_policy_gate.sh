@@ -19,8 +19,8 @@
 # sides), and 4 decoder layers (vLLM-Omni's hf_numerics mode needs more of them than deepstack levels).
 #
 # Requires: verl, verl-omni, vllm-omni installed; Hopper GPUs (the rollout picks FlashAttention-3,
-# which the actor matches through the hub kernel). On other GPUs the script exits with code 5,
-# which the GPU smoke runner reports as skipped.
+# which the actor matches through the hub kernel). It is not part of the automated smoke lanes
+# (L20 runners cannot run it); drive it manually on a Hopper machine.
 #
 # Override via env: MODEL_PATH, DATA_DIR, OUTPUT_DIR. Arguments are appended to both runs as Hydra overrides.
 set -xeuo pipefail
@@ -30,10 +30,10 @@ export CPATH=/usr/include${CPATH:+:$CPATH}
 export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
 export VERL_USE_EXTERNAL_MODULES=${VERL_USE_EXTERNAL_MODULES:+${VERL_USE_EXTERNAL_MODULES},}verl_omni
 
-capability=$(python3 -c "import torch; print(torch.cuda.get_device_capability())")
+capability=$(python3 -c "import torch; print(torch.cuda.get_device_capability() if torch.cuda.is_available() else None)")
 if [ "${capability}" != "(9, 0)" ]; then
-    echo "The true on-policy gate needs Hopper GPUs; skipping."
-    exit 5
+    echo "The true on-policy gate needs Hopper GPUs; refusing to run (it is not automatable elsewhere)." >&2
+    exit 1
 fi
 
 NUM_GPUS=2

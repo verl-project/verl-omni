@@ -42,7 +42,6 @@ RejectionLineage: TypeAlias = Literal["direct_parse", "source_preparation", "syn
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RESERVED_PROTOCOL_HEADER_RE = re.compile(r"^(Reflection|Action|Edit):", re.MULTILINE)
 _PIPELINE_VARIANTS = {"direct_parse", "pair_0_1_turn", "prompt_k_turn"}
-_DATA_SPLITS = {"train", "validation", "test"}
 
 
 class RejectionReason(str, Enum):
@@ -515,10 +514,11 @@ def require_nonempty_text(
 
 def validate_data_split(split: Any) -> DataSplit:
     """Validate a canonical train, validation, or test split name."""
-    if not isinstance(split, str) or split not in _DATA_SPLITS:
+    data_splits = {"train", "validation", "test"}
+    if not isinstance(split, str) or split not in data_splits:
         raise VisualReflectionDataError(
             RejectionReason.INVALID_SPLIT,
-            f"split must be one of {sorted(_DATA_SPLITS)}, got {split!r}",
+            f"split must be one of {sorted(data_splits)}, got {split!r}",
             field="split",
         )
     return split  # type: ignore[return-value]

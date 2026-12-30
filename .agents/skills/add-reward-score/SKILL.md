@@ -6,7 +6,15 @@ description: Guide for adding a new reward scorer to verl-omni and wiring it int
 # Add a Reward Scorer
 
 One new file under `verl_omni/utils/reward_score/`, then select it from the run
-config — there is no code registration step.
+config — there is no code registration step for the flat free-function scorers.
+The class-based `scorers/` package (`pkg://...scorers.<name>`) is the exception:
+a new `RewardScorer` subclass carries `@register_scorer("<name>")`, which runs
+when `scorers/__init__.py` imports its module, so it also needs one import line
+there; the import alone registers nothing. Registration only makes the class
+resolvable. A run selects it through a named native model
+(`reward.models.<name>.executor.model`) that a reward term submits to; the
+[reward-scorer guide](../../../docs/contributing/integrating_a_reward_scorer.md#selecting-a-class-based-scorer-from-config)
+shows the keys.
 
 The signature, return, failure, and caching contracts live in the
 [reward rule](../../rules/reward.md); read it first, this skill does not repeat it.
@@ -20,8 +28,10 @@ request/response protocol for a remote scorer service).
 grep -rn "^async def compute_score\|^def compute_score" verl_omni/utils/reward_score/*.py
 ```
 
-`genrm_ocr.py::compute_score_ocr` is the most-copied remote pattern and the one most
-`examples/` scripts use; `jpeg_compressibility.py` is the minimal rule-based one;
+`genrm_ocr.py::compute_score_ocr` is the remote pattern most `examples/` scripts
+select. It is a compatibility wrapper that re-exports
+`vlm_as_a_judge.py::compute_score_ocr`, where the VLM-as-a-judge scorers live and
+which new code should import; `jpeg_compressibility.py` is the minimal rule-based one;
 `hpsv3_reward.py` is the reference for a locally-loaded preference model.
 `reward_utils.py` holds the tensor/PIL conversion helpers — use them rather than
 re-deriving the conversion.
@@ -55,6 +65,11 @@ def test_score_is_finite_on_cpu():
     out = <name>.compute_score(solution_image=image)
     assert 0.0 <= out["score"]
 ```
+
+A class-based scorer is tested through `score_batch` on a list of per-sample
+keyword dictionaries, under `tests/utils/reward_score/scorers/`; the guide's
+[Tests](../../../docs/contributing/integrating_a_reward_scorer.md#tests) section
+lists the invariants to assert.
 
 <!--
 MAINTAINER GUIDE — keep this procedural; contracts belong in rules/reward.md. Update

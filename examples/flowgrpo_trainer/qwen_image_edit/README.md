@@ -1,6 +1,6 @@
 # Qwen-Image-Edit-2511 FlowGRPO training
 
-Last updated: 08/26/2026
+Last updated: 12/18/2026
 
 This guide shows how to prepare an image-edit dataset and train
 [Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511)
@@ -87,7 +87,9 @@ condition image per sample.
 
 ## Launch Training
 
-The example recipe trains a LoRA adapter with PickScore:
+The example recipe trains a LoRA adapter with PickScore. This launcher runs
+the legacy v0 diffusion trainer (`main_diffusion`), which is
+**deprecated** and emits a `DeprecationWarning` at launch; the V1 sync launcher below is the supported path:
 
 ```bash
 WORKSPACE=$PWD \
@@ -162,7 +164,7 @@ Set `TRAIN_FILES` and `VAL_FILES` to use different parquet files.
 | `REWARD_WORKERS` | `4` | Asynchronous reward worker count. |
 | `IMAGE_RESOLUTION` | `512` | Square target output resolution. |
 | `MAX_PROMPT_LENGTH` | `8192` | Token and prompt-embedding length limit. |
-| `PICKSCORE_MODEL_PATH` | `yuvalkirstain/PickScore_v1` | PickScore checkpoint for the native reward model. |
+| `PICKSCORE_MODEL_PATH` | required on NPU | PickScore checkpoint for the native reward model; the NPU launcher aborts unless it is set. Only the NPU launcher reads it — the GPU launchers use the scorer's built-in `yuvalkirstain/PickScore_v1`. |
 | `NATIVE_REWARD_DEVICES` | `[0,1,2,3]` (CUDA) / `[0,...,15]` (NPU) | Native-subpool bundle indices; one full PickScore instance per entry. |
 | `REWARD_OFFLOAD` | `true` | `true` wakes/sleeps around scoring; `false` keeps the reward model resident. The meaning is identical for engine and native models. |
 

@@ -15,9 +15,10 @@
 """Exercise review-derived Python rules with legal and illegal source snippets."""
 
 import ast
+from pathlib import Path
 
 import pytest
-from check_ast_rules import findings
+from check_ast_rules import EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES, TRAINER_NAME_EXEMPT_CLASSES, findings
 
 CORE = "verl_omni/trainer/diffusion/example.py"
 ADAPTER = "verl_omni/pipelines/example/training_adapter.py"
@@ -31,6 +32,11 @@ SDE_HELPER = "verl_omni/pipelines/example/common.py"
 REQUEST_SEED = "generator.manual_seed(hash(request.request_id))\n"
 MASK_LENGTH = "txt_seq_lens = prompt_embeds_mask.sum(dim=1).tolist()\n"
 SMOKE_PATH = "tests/workers/test_example.py"
+ENGINE = "verl_omni/workers/engine/fsdp/example.py"
+REGISTER = '@EngineRegistry.register(model_type="example")\n'
+AGENT_LOOP = "verl_omni/agent_loop/dpo_agent_loop.py"
+TRAINER = "verl_omni/trainer/diffusion/example.py"
+WORKER = "verl_omni/workers/engine_workers.py"
 
 
 @pytest.mark.parametrize(
@@ -173,12 +179,12 @@ def test_cpu_marker_cannot_hide_a_misnamed_cpu_test(source: str, expected: list[
 @pytest.mark.parametrize(
     ("path", "source", "expected"),
     [
-        (CORE, "from verl_omni.utils.tracking import _export_video", ["VO003"]),
+        (CORE, "from verl_omni.utils.logger.tracking import _export_video", ["VO003"]),
         (CORE, "from ...utils.tracking import _export_video as export", ["VO003"]),
         (CORE, "from .utils import _local", []),
         (CORE, "from . import _local", []),
-        (CORE, "from verl_omni.utils.tracking import export_video", []),
-        (CORE, "from verl_omni.utils.tracking import __all__", []),
+        (CORE, "from verl_omni.utils.logger.tracking import export_video", []),
+        (CORE, "from verl_omni.utils.logger.tracking import __all__", []),
         (ADAPTER, "import verl_omni.pipelines.sibling._private as shared", ["VO003"]),
         (ADAPTER, "from ..sibling.common import _prepare", ["VO003"]),
         (ADAPTER, "from .common import _prepare", []),
@@ -190,7 +196,7 @@ def test_cpu_marker_cannot_hide_a_misnamed_cpu_test(source: str, expected: list[
         ("verl_omni/utils/reward_score/scorers/first.py", "from ..reward_utils import _get_audio", []),
         ("verl_omni/utils/reward_score/desync.py", "from .reward_utils import _get_audio", []),
         ("verl_omni/pipelines/foo/sub/mod.py", "from ..common import _helper", []),
-        (TEST, "from verl_omni.utils.tracking import _export_video", []),
+        (TEST, "from verl_omni.utils.logger.tracking import _export_video", []),
     ],
 )
 def test_private_imports_respect_module_boundaries(path: str, source: str, expected: list[str]) -> None:
@@ -330,7 +336,9 @@ def test_training_adapters_remain_stateless(source: str, expected: list[str]) ->
 )
 def test_config_dataclass_contract_has_precise_scope(source: str, expected: list[str]) -> None:
     assert [code for _line, code, _message in findings(CONFIG, ast.parse(source))] == expected
-    assert "VO011" not in [code for _line, code, _message in findings("verl_omni/utils/example.py", ast.parse(source))]
+    assert "VO011" not in [
+        code for _line, code, _message in findings("verl_omni/utils/misc/example.py", ast.parse(source))
+    ]
 
 
 @pytest.mark.parametrize(
@@ -378,7 +386,7 @@ def test_reward_network_io_belongs_to_scorers(source: str, expected: list[str]) 
 )
 def test_cuda_skips_use_topology_helpers(source: str, expected: list[str]) -> None:
     assert [code for _line, code, _message in findings(TEST, ast.parse(source))] == expected
-    assert not list(findings("verl_omni/utils/example.py", ast.parse(source)))
+    assert not list(findings("verl_omni/utils/misc/example.py", ast.parse(source)))
 
 
 def test_tests_conftest_with_cpu_mark_is_not_flagged_and_nested_import_does_not_shadow() -> None:
@@ -532,7 +540,7 @@ def test_config_dataclass_rules_cover_defaults_literal_and_super(source: str, ex
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["PublicFn"]\ndef PublicFn() -> None:\n    pass\ndef internal_unlisted():\n    pass\n',
             ["VO015"],
         ),
@@ -553,7 +561,7 @@ def test_config_dataclass_rules_cover_defaults_literal_and_super(source: str, ex
             '@register_reward_manager("custom")\nclass CustomRewardManager:\n    pass\n',
             ["VO015"],
         ),
-        ("verl_omni/utils/custom.py", "def _private_helper():\n    pass\n", []),
+        ("verl_omni/utils/misc/custom.py", "def _private_helper():\n    pass\n", []),
     ],
 )
 def test_public_api_docstrings_have_zero_private_noise(path: str, source: str, expected: list[str]) -> None:
@@ -564,39 +572,39 @@ def test_public_api_docstrings_have_zero_private_noise(path: str, source: str, e
     ("path", "source", "expected"),
     [
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["scale"]\ndef scale(x):\n    """Scale input."""\n    return x\n',
             ["VO018"],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["scale"]\ndef scale(x: float) -> float:\n    """Scale input."""\n    return x\n',
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["run"]\n'
             'async def run(x: int, /, y, *, flag: bool = True) -> None:\n    """Run."""\n    return None\n',
             ["VO018"],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["run"]\n'
             'async def run(x: int, /, y: str, *, flag: bool = True) -> None:\n    """Run."""\n    return None\n',
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["wrap"]\ndef wrap(x: int, *args, **kwargs) -> int:\n    """Wrap."""\n    return x\n',
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["wrap"]\ndef wrap(x, *args, **kwargs) -> int:\n    """Wrap."""\n    return x\n',
             ["VO018"],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["build"]\nfrom typing import overload\n'
             "@overload\ndef build(x: int) -> int: ...\n"
             "@overload\ndef build(x: str) -> str: ...\n"
@@ -604,7 +612,7 @@ def test_public_api_docstrings_have_zero_private_noise(path: str, source: str, e
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["build"]\nfrom typing import overload\n'
             '@overload\ndef build(x):\n    """Build."""\n    return x\n',
             ["VO018"],
@@ -677,7 +685,7 @@ def test_public_api_docstrings_have_zero_private_noise(path: str, source: str, e
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["Public"]\nclass Public:\n    """Public."""\n    pass\n'
             "def unlisted(x):\n    return x\ndef _priv(x):\n    return x\n",
             [],
@@ -817,7 +825,7 @@ def test_public_api_type_annotations_cover_exported_contract_and_scorer_apis(
             "try:\n    run()\nexcept* ArtifactContractError:\n    raise\nexcept* Exception:\n    return 0.0\n",
             [],
         ),
-        ("verl_omni/utils/other.py", "try:\n    run()\nexcept Exception:\n    return 0.0\n", []),
+        ("verl_omni/utils/misc/other.py", "try:\n    run()\nexcept Exception:\n    return 0.0\n", []),
     ],
 )
 def test_artifact_contract_error_must_propagate_in_rewards(path: str, source: str, expected: list[str]) -> None:
@@ -897,3 +905,183 @@ def test_artifact_contract_error_must_propagate_in_rewards(path: str, source: st
 )
 def test_tests_do_not_grep_production_source_as_unit_tests(path: str, source: str, expected: list[str]) -> None:
     assert [code for _line, code, _message in findings(path, ast.parse(source))] == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        (ENGINE, f'{REGISTER}class ARTEngine(Base):\n    """Engine."""\n', ["VO020"]),
+        (ENGINE, f'{REGISTER}class PPODiffusersFSDPEngine(Base):\n    """Engine."""\n', []),
+        (ENGINE, 'class Helper(Base):\n    """Helper."""\n', []),
+        ("verl_omni/workers/engine/fsdp/diffusers_impl.py", f'{REGISTER}class ART(B):\n    """E."""\n', ["VO020"]),
+        ("verl_omni/workers/other.py", f'{REGISTER}class NewEngine(Base):\n    """Engine."""\n', ["VO020"]),
+        (
+            ENGINE,
+            '@DiffusionModelBase.register(architecture="sd3", algorithm="dpo")\nclass X:\n    """E."""\n',
+            ["VO020"],
+        ),
+        ("verl_omni/pipelines/dpo_demo/engine.py", f'{REGISTER}class ARTEngine(Base):\n    """E."""\n', ["VO020"]),
+        (
+            "verl_omni/pipelines/dpo_demo/engine.py",
+            "from verl.workers.engine import EngineRegistry as ER\n"
+            '@ER.register(model_type="art")\nclass Y:\n    """E."""\n',
+            ["VO020"],
+        ),
+        (
+            "verl_omni/pipelines/dpo_demo/adapter.py",
+            '@DiffusionModelBase.register(architecture="sd3", algorithm="dpo")\nclass X:\n    """E."""\n',
+            [],
+        ),
+    ],
+)
+def test_engine_registrations_belong_to_an_infrastructure_pr(path: str, source: str, expected: list[str]) -> None:
+    assert [code for _line, code, _message in findings(path, ast.parse(source))] == expected
+
+
+def test_engine_registration_finding_points_at_the_class() -> None:
+    source = f"class Base:\n    pass\n\n\n{REGISTER}class ARTEngine(Base):\n    pass\n"
+    assert [(line, code) for line, code, _message in findings(ENGINE, ast.parse(source)) if code == "VO020"] == [
+        (6, "VO020")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("verl_omni/agent_loop/dpo_agent_loop.py", ["VO021"]),
+        ("verl_omni/agent_loop/experimental/loop.py", ["VO021"]),
+        ("verl_omni/agent_loop/dpo_agent_loop/__init__.py", ["VO021"]),
+        ("verl_omni/agent_loop/utils/legacy.py", ["VO021"]),
+        ("verl_omni/agent_loop/diffusion_agent_loop.py", []),
+        ("verl_omni/agent_loop/omni_duplex_agent_loop.py", []),
+        ("verl_omni/agent_loop/utils.py", []),
+        ("verl_omni/agent_loop/__init__.py", []),
+        ("verl_omni/agent_loop/README.md", []),
+        ("verl_omni/workers/agent_loop/dpo_agent_loop.py", []),
+        ("verl_omni/experimental/opd_agent_loop.py", ["VO021"]),
+        ("verl_omni/experimental/sub/dir/x_agent_loop.py", ["VO021"]),
+        ("verl_omni/experimental/nitrobrew_opd_agent_loop.py", []),
+        ("verl_omni/experimental/other.py", []),
+    ],
+)
+def test_agent_loop_modules_belong_to_an_infrastructure_pr(path: str, expected: list[str]) -> None:
+    assert [code for _line, code, _message in findings(path, ast.parse(""))] == expected
+
+
+def test_experimental_agent_loop_exemption_targets_exist() -> None:
+    root = Path(__file__).resolve().parents[2]
+    assert all((root / path).is_file() for path in EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES)
+
+
+def test_trainer_name_exemptions_name_existing_classes() -> None:
+    root = Path(__file__).resolve().parents[2]
+    for path, names in TRAINER_NAME_EXEMPT_CLASSES.items():
+        classes = {
+            node.name for node in ast.walk(ast.parse((root / path).read_text())) if isinstance(node, ast.ClassDef)
+        }
+        assert names <= classes, path
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("class DPORayTrainer(BaseRayDiffusionTrainer):\n    pass\n", ["VO022"]),
+        ("class DPOTrainer:\n    pass\n", ["VO022"]),
+        ("class OmniSync(base.OmniPPOTrainer):\n    pass\n", ["VO022"]),
+        (
+            "from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync as Sync\n"
+            "class CustomSync(Sync):\n    pass\n",
+            ["VO022"],
+        ),
+        (
+            "import verl_omni.trainer.omni.ray_omni_trainer as rt\n"
+            "class CustomAsync(rt.OmniPPOTrainerSeparateAsync):\n    pass\n",
+            ["VO022"],
+        ),
+        ("class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):\n    pass\n", []),
+        ("class OmniPPOTrainerSync(OmniPPOTrainer, PPOTrainerSync):\n    pass\n", []),
+        ("class PolicyGradientDiffusionTrainerV1(ABC):\n    pass\n", []),
+        ("class PolicyGradientDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1):\n    pass\n", []),
+        ("class CustomSync(PolicyGradientDiffusionTrainerV1Sync):\n    pass\n", ["VO022"]),
+        ("class CustomAlgoTrainerV1(ABC):\n    pass\n", ["VO022"]),
+        ("class DPOLoss(nn.Module):\n    pass\n", []),
+        ("class RayTrainerTaskRunner:\n    pass\n", ["VO022"]),
+        ("class TaskRunner:\n    pass\n", ["VO022"]),
+        ("class DiffusionTaskRunnerV1:\n    pass\n", ["VO022"]),
+        ("class OmniTaskRunnerV1(ABC):\n    pass\n", ["VO022"]),
+        ("class TaskRunnerV2(ABC):\n    pass\n", ["VO022"]),
+        ("class PromptEnhancerTrainerSync(PPOTrainerSync):\n    pass\n", ["VO022"]),
+        ("class CustomAlgoTrainerV1ColocateAsync(ABC):\n    pass\n", ["VO022"]),
+        ("class PromptEnhancer(PPOTrainerSync):\n    pass\n", ["VO022"]),
+    ],
+)
+def test_trainer_classes_belong_to_an_infrastructure_pr(source: str, expected: list[str]) -> None:
+    assert [code for _line, code, _message in findings(TRAINER, ast.parse(source))] == expected
+    assert "VO022" not in [
+        code for _line, code, _message in findings(CORE.replace("/trainer/", "/workers/"), ast.parse(source))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        ("verl_omni/trainer/main_diffusion.py", "class TaskRunner:\n    pass\n", []),
+        ("verl_omni/trainer/main_diffusion_v1.py", "class DiffusionTaskRunnerV1:\n    pass\n", []),
+        ("verl_omni/trainer/main_omni.py", "class OmniTaskRunnerV1:\n    pass\n", []),
+        ("verl_omni/trainer/main_omni.py", "class RayTrainerTaskRunner:\n    pass\n", []),
+        ("verl_omni/trainer/diffusion/example.py", "class RayTrainerTaskRunner:\n    pass\n", ["VO022"]),
+        ("verl_omni/trainer/main_omni.py", "class Custom(RayTrainerTaskRunner):\n    pass\n", ["VO022"]),
+    ],
+)
+def test_trainer_name_exemptions_are_file_qualified(path: str, source: str, expected: list[str]) -> None:
+    assert [code for _line, code, _message in findings(path, ast.parse(source))] == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        (WORKER, "def _dpo_weight(self):\n    return 1\n", [(1, "VO024")]),
+        (WORKER, "class NFT_DiffusionWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, 'def model_type(self):\n    return "diffusion_nft_model"\n', [(2, "VO024")]),
+        (WORKER, "def config(self):\n    return self.distillation_enabled\n", [(2, "VO024")]),
+        (WORKER, "def build():\n    return Engine(distillation_config=None)\n", [(2, "VO024")]),
+        (
+            WORKER,
+            "def pair(self, dpo_weight, nft_weight):\n    return dpo_weight + nft_weight\n",
+            [(1, "VO024"), (1, "VO024"), (2, "VO024"), (2, "VO024")],
+        ),
+        (WORKER, "class DiffusionDPOWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "class NFTWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "class SelfDistillationWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "def weight(self, nft_weight):\n    return nft_weight\n", [(1, "VO024"), (2, "VO024")]),
+        (WORKER, "def batch(self):\n    return self.nftBatch\n", [(2, "VO024")]),
+        (WORKER, "def engine(self):\n    return 'DPODiffusersFSDPEngine'\n", [(2, "VO024")]),
+        (WORKER, "def flags(self):\n    return GRPO_FLAG, self.grpo_weight\n", []),
+        (
+            WORKER,
+            "class Worker:\n    def init_model(self):\n        return is_self_distillation_enabled(cfg)\n",
+            [(3, "VO024")],
+        ),
+        (
+            "verl_omni/workers/omni_engine_workers.py",
+            "def __init__(self, config):\n    self.distillation_config = config\n",
+            [(2, "VO024")],
+        ),
+        (WORKER, "def weight(self):\n    return self.config.actor\n", []),
+        (WORKER, 'def m():\n    """DPO / NFT distillation helper."""\n    return 1\n', []),
+        (WORKER, 'class Worker:\n    """Diffusion ART engine."""\n    pass\n', []),
+        (WORKER, "def m():\n    # dpo, nft and self-distillation\n    return 1\n", []),
+        (WORKER, "DPO_WEIGHT = 1.0\nfrom verl.trainer.distillation import dpo_loss\n", []),
+        (WORKER, "def record(self):\n    return self.opendp, self.window_dpointer\n", []),
+        (WORKER, "class DualGRPOWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "class DualGrpoWorker:\n    pass\n", [(1, "VO024")]),
+        (WORKER, "def flags(self):\n    return DUAL_GRPO_FLAG, self.dual_grpo_weight\n", [(2, "VO024"), (2, "VO024")]),
+        (WORKER, "def weight(self, dual_grpo_weight=1):\n    return dual_grpo_weight\n", [(1, "VO024"), (2, "VO024")]),
+        (WORKER, "def weight(self):\n    return self.dualGrpoWeight\n", [(2, "VO024")]),
+        (WORKER, "class NiftyWorker:\n    def opendp(self):\n        return 1\n", []),
+        ("verl_omni/workers/other_workers.py", "def run_dpo():\n    return 1\n", []),
+        (CORE, "def run_dpo():\n    return 1\n", []),
+    ],
+)
+def test_shared_worker_stays_algorithm_agnostic(path: str, source: str, expected: list[tuple[int, str]]) -> None:
+    assert [(line, code) for line, code, _message in findings(path, ast.parse(source)) if code == "VO024"] == expected

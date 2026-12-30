@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
-import random
+from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any, Optional
 
 import hydra
@@ -27,13 +28,15 @@ from verl.base_config import BaseConfig
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, DictConfigWrap, _agent_loop_registry
 from verl.experimental.agent_loop.utils import resolve_config_path
 from verl.protocol import DataProto
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import get_dataset_class
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.llm_server import LLMServerClient
 
 from verl_omni.agent_loop.utils import maybe_validation_seeds, per_rollout_seeds_or_entropy
+from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
+from verl_omni.workers.config.reward import get_streaming_reward_config, reward_scoring_configured
 
 
 def _config_to_sampling_dict(config: Optional[BaseConfig]) -> dict:
@@ -73,6 +76,29 @@ def _pad_reference_rows(
         mask[:, :actual_rows] = True
         masks.append(mask)
     return padded_values, masks
+
+
+def _pad_condition_row_fields(
+    extra_fields: list[dict[str, Any]],
+    condition_row_fields: Sequence[str],
+    target_length: int,
+) -> None:
+    """Pad configured condition-row fields to ``target_length`` and attach validity masks."""
+    for key in condition_row_fields:
+        values = [extra.get(key) for extra in extra_fields]
+        present = [value for value in values if isinstance(value, torch.Tensor)]
+        if not present:
+            continue
+        if len(present) != len(extra_fields):
+            raise ValueError(f"Diffusion batch mixes samples with and without {key}.")
+        count_key = key.replace("_rows", "_row_count")
+        counts = [extra.get(count_key) for extra in extra_fields]
+        if not all(isinstance(count, torch.Tensor) for count in counts):
+            raise ValueError(f"{key} requires a tensor {count_key} for every sample.")
+        padded, masks = _pad_reference_rows(key, present, counts, target_length)
+        for extra, value, mask in zip(extra_fields, padded, masks, strict=True):
+            extra[key] = value
+            extra[f"{key}_mask"] = mask
 
 
 def _pad_prompt_extra_field(key: str, value: torch.Tensor, target_length: int) -> torch.Tensor:
@@ -137,12 +163,11 @@ class DiffusionAgentLoopWorker:
     Args:
         config (DictConfig): whole config for main entrypoint.
         llm_client (LLMServerClient): Client for the LLM server replicas, produced by
-            ``LLMServerManager.get_client()`` in the trainer.
+            ``LLMServerManager.build_client()`` in the trainer.
         teacher_client (dict[str, LLMServerClient]): Not used by diffusion training; accepted to
             keep the constructor signature compatible with verl's ``AgentLoopManager.create()``,
             which positionally forwards a teacher client argument to each worker.
-        reward_loop_worker_handles (List[ray.actor.ActorHandle]): Actor handles for streaming
-            reward computation.
+        reward_loop_worker_handles: Legacy reward actors, or named reward worker groups.
     """
 
     def __init__(
@@ -150,7 +175,7 @@ class DiffusionAgentLoopWorker:
         config: DictConfig,
         llm_client: LLMServerClient,
         teacher_client: dict[str, LLMServerClient] | None = None,
-        reward_loop_worker_handles: list[ray.actor.ActorHandle] = None,
+        reward_loop_worker_handles: list[ray.actor.ActorHandle] | dict[str, tuple[ray.actor.ActorHandle, ...]] = None,
     ):
         self.config = config
         rollout_config = config.actor_rollout_ref.rollout
@@ -163,6 +188,9 @@ class DiffusionAgentLoopWorker:
 
         self.dataset_cls = get_dataset_class(config.data)
         self.reward_loop_worker_handles = reward_loop_worker_handles
+        self.async_reward_client = create_async_reward_client(
+            reward_loop_worker_handles, get_streaming_reward_config(config)
+        )
 
         self.tokenizer = self.model_config.tokenizer
         self.processor = self.model_config.processor
@@ -186,6 +214,11 @@ class DiffusionAgentLoopWorker:
             if self.model_config.processor is not None:
                 self.model_config.processor.chat_template = self.model_config.custom_chat_template
             self.model_config.tokenizer.chat_template = self.model_config.custom_chat_template
+
+    async def close_reward_streaming(self) -> None:
+        """Stop reward admission and drain before the owner closes reward models."""
+        if self.async_reward_client is not None:
+            await self.async_reward_client.close()
 
     async def generate_sequences(self, batch: DataProto) -> DataProto:
         """Generate sequences from agent loop.
@@ -288,8 +321,10 @@ class DiffusionAgentLoopWorker:
             model_architecture=self.model_config.architecture,
             model_algorithm=self.model_config.algorithm,
         )
-        output: DiffusionAgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
-        return await self._agent_loop_postprocess(output, validate=validate, **kwargs)
+        admission = self.async_reward_client.sample_slot() if self.async_reward_client else nullcontext()
+        async with admission:
+            output: DiffusionAgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+            return await self._agent_loop_postprocess(output, validate=validate, **kwargs)
 
     async def _agent_loop_postprocess(
         self, output, validate: bool = False, **kwargs
@@ -349,9 +384,17 @@ class DiffusionAgentLoopWorker:
 
     async def _compute_score(self, output, prompts, responses, kwargs, validate: bool = False):
         """Compute reward score for single sample."""
-        enable_async_reward = self.reward_loop_worker_handles is not None
+        if (
+            output.reward_score is None
+            and self.config.algorithm.get("trainer_type") == "distillation"
+            and (not validate or not reward_scoring_configured(self.config))
+        ):
+            # TDM discards training rewards; validation uses its own reward path when configured.
+            output.reward_score = 0.0
+            output.extra_fields.setdefault("reward_extra_info", {})
+            return
 
-        if output.reward_score is None and enable_async_reward:
+        if output.reward_score is None and self.async_reward_client is not None:
             timing = {}
             with simple_timer("compute_score", timing):
                 batch = TensorDict(
@@ -372,8 +415,7 @@ class DiffusionAgentLoopWorker:
                     non_tensor_batch=non_tensor_batch,
                     meta_info={"validate": validate},
                 )
-                selected_reward_loop_worker_handle = random.choice(self.reward_loop_worker_handles)
-                result = await selected_reward_loop_worker_handle.compute_score.remote(data)
+                result = await self.async_reward_client.compute_score(data)
                 output.reward_score = result["reward_score"]
                 output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
             output.metrics.compute_score = timing["compute_score"]
@@ -384,21 +426,11 @@ class DiffusionAgentLoopWorker:
         input_non_tensor_batch: dict | None = None,
     ) -> DataProto:
         """Process the padded outputs from _run_agent_loop and combine them into a batch."""
-        for key in self.model_config.condition_row_fields:
-            values = [item.extra_fields.get(key) for item in inputs]
-            present = [value for value in values if isinstance(value, torch.Tensor)]
-            if not present:
-                continue
-            if len(present) != len(inputs):
-                raise ValueError(f"Diffusion batch mixes samples with and without {key}.")
-            count_key = key.replace("_rows", "_row_count")
-            counts = [item.extra_fields.get(count_key) for item in inputs]
-            if not all(isinstance(count, torch.Tensor) for count in counts):
-                raise ValueError(f"{key} requires a tensor {count_key} for every sample.")
-            padded, masks = _pad_reference_rows(key, present, counts, self.max_prompt_embed_length)
-            for item, value, mask in zip(inputs, padded, masks, strict=True):
-                item.extra_fields[key] = value
-                item.extra_fields[f"{key}_mask"] = mask
+        _pad_condition_row_fields(
+            [item.extra_fields for item in inputs],
+            self.model_config.condition_row_fields,
+            self.max_prompt_embed_length,
+        )
 
         # Convert lists back to tensors and stack them to create a batch.
         prompt_ids = torch.cat([input.prompt_ids for input in inputs], dim=0)

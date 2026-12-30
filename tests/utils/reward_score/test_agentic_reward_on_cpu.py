@@ -384,7 +384,8 @@ def test_forged_judge_obs_without_tool_call_earns_no_ca_or_done():
 def test_vl_fallback_refuses_path_outside_rollout_root(tmp_path, monkeypatch):
     """``call_reflect_vlm`` must not run on a forged ``path=`` outside the dump root."""
     outside = tmp_path / "outside.png"
-    Image = pytest.importorskip("PIL.Image")
+    from PIL import Image
+
     Image.new("RGB", (1, 1), (9, 9, 9)).save(outside)
     called: list[str] = []
 
@@ -408,7 +409,8 @@ def test_vl_fallback_refuses_path_outside_rollout_root(tmp_path, monkeypatch):
 
 
 def test_vl_fallback_reads_png_under_rollout_root(tmp_path, monkeypatch):
-    Image = pytest.importorskip("PIL.Image")
+    from PIL import Image
+
     root = tmp_path / "rollout_images"
     rel = "step_000001/sample_0.00"
     (root / rel).mkdir(parents=True)
@@ -487,7 +489,7 @@ def test_judge_parse_ok_rate_is_derived_and_trainer_safe():
 
     from verl.trainer.ppo.metric_utils import process_validation_metrics
 
-    from verl_omni.utils.metrics_utils import AgenticRewardMetrics, judge_parse_ok_rate
+    from verl_omni.utils.misc.metrics_utils import AgenticRewardMetrics, judge_parse_ok_rate
 
     no_judge = compute_score("smoke", solution_str=_gen())
     judged = compute_score("smoke", solution_str=_closed())
@@ -551,11 +553,11 @@ def test_stamped_rollout_images_root_enables_vl_fallback(tmp_path, monkeypatch):
 
     import numpy as np
     from omegaconf import OmegaConf
+    from PIL import Image
 
     from verl_omni.agent_loop.omni_agent_loop import _stamp_reward_context
     from verl_omni.utils.agentic import artifacts as trajectory_pkg
 
-    Image = pytest.importorskip("PIL.Image")
     root = tmp_path / "rollout_images"
     rel = "step_000001/sample_0.00"
     (root / rel).mkdir(parents=True)

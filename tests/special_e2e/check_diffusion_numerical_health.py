@@ -199,6 +199,20 @@ def _check_step_metrics(
     return checked
 
 
+def _check_streaming_ocr(metrics: Mapping[str, Any], step: int) -> None:
+    # Only driver-side batch scoring opens a separate reward phase in V1 sync.
+    _require_finite(metrics, "timing_s/gen", step)
+    if "timing_s/reward" in metrics:
+        raise ValueError(f"Expected streaming OCR at step {step}, found a batch reward phase.")
+    ocr = _require_finite(metrics, "critic/reward/ocr/mean", step)
+    jpeg = _require_finite(metrics, "critic/reward/jpeg/mean", step)
+    expected = 0.5 * ocr + 0.5 * jpeg
+    for key in ("critic/reward/combined/mean", "critic/rewards/mean"):
+        actual = _require_finite(metrics, key, step)
+        if not math.isclose(actual, expected, abs_tol=1e-6):
+            raise ValueError(f"Expected {key}={expected} from OCR and JPEG at step {step}, got {actual}.")
+
+
 def _check_step1_invariants(
     step1_metrics: Mapping[str, Any],
     step1_ratio_tol: float | None,
@@ -254,6 +268,7 @@ def check_diffusion_numerical_health(
     require_positive_grad_norm: bool = False,
     check_all_losses: bool = True,
     require_fp32_latents: bool = False,
+    require_streaming_ocr: bool = False,
 ) -> dict[str, Any]:
     """Validate numerical health across JSONL and/or console training logs."""
     if jsonl_path is None and log_path is None:
@@ -292,6 +307,8 @@ def check_diffusion_numerical_health(
             require_positive_grad_norm=require_positive_grad_norm,
             check_all_losses=check_all_losses,
         )
+        if require_streaming_ocr:
+            _check_streaming_ocr(recorded[step], step)
 
     step1_summary: dict[str, Any] = {}
     if (
@@ -342,6 +359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Max |rollout_corr/kl| at step 1.",
     )
     parser.add_argument("--require-positive-grad-norm", action="store_true", help="Fail if actor/grad_norm <= 0.")
+    parser.add_argument("--require-streaming-ocr", action="store_true", help="Check rollout-side OCR and JPEG rewards.")
     parser.add_argument("--require-fp32-latents", action="store_true", help="Fail if stored latents dtype != float32.")
     parser.add_argument("--summary-json", type=Path, default=None, help="Optional path to write structured summary.")
     args = parser.parse_args(argv)
@@ -356,6 +374,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         step1_rollout_logprob_diff_tol=args.step1_rollout_logprob_diff_tol,
         step1_rollout_kl_tol=args.step1_rollout_kl_tol,
         require_positive_grad_norm=args.require_positive_grad_norm,
+        require_streaming_ocr=args.require_streaming_ocr,
         require_fp32_latents=args.require_fp32_latents,
     )
     if args.summary_json is not None:

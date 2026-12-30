@@ -17,15 +17,25 @@ import asyncio
 
 from verl.protocol import DataProto, pad_dataproto_to_divisor
 
+from verl_omni.pipelines.rollout_media import ArtifactContractError
+
 
 async def dispatch_reward_groups(
-    data: DataProto, worker_groups: dict, batch_sizes: dict[str, int], rpc_owners: dict | None = None
+    data: DataProto,
+    worker_groups: dict,
+    batch_sizes: dict[str, int],
+    rpc_owners: dict | None = None,
+    *,
+    preserve_scoring_error_on_cancel: bool = False,
 ) -> dict[str, list]:
     """Score groups, restore sample order and drain accepted RPCs before returning.
 
     Groups absent from ``batch_sizes`` retain static padded splitting. Other
     groups dispatch at most one microbatch per replica, replenishing on completion.
     Failure or caller cancellation stops new dispatch, but does not cancel an RPC.
+    Media contract errors take precedence over other scoring errors. With
+    ``preserve_scoring_error_on_cancel``, group the selected error with caller
+    cancellation after all accepted RPCs settle.
     """
     outputs = {}
     next_index = {}
@@ -61,7 +71,7 @@ async def dispatch_reward_groups(
                 if owner is None:
                     result = await worker.compute_score_batch.remote(chunk)
                 else:
-                    result = await owner.run_rpc("compute_score_batch", chunk)
+                    result = await owner.run_rpc("compute_score_batch", chunk, replica_index=replica_index)
                 if len(result) != len(chunk):
                     raise ValueError(
                         f"Reward worker group {name!r} returned {len(result)} results for {len(chunk)} samples"
@@ -90,9 +100,23 @@ async def dispatch_reward_groups(
             # Remote work can outlive a cancelled await; keep its ownership until completion.
             stopped = True
             cancellation = exc
-    if cancellation is not None:
-        raise cancellation
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
+    _raise_dispatch_error(results, cancellation, preserve_scoring_error_on_cancel=preserve_scoring_error_on_cancel)
     return {name: values[: len(data)] for name, values in outputs.items()}
+
+
+def _raise_dispatch_error(
+    results: list[BaseException | None],
+    cancellation: asyncio.CancelledError | None,
+    *,
+    preserve_scoring_error_on_cancel: bool,
+) -> None:
+    scoring_error = next((result for result in results if isinstance(result, ArtifactContractError)), None)
+    if scoring_error is None:
+        scoring_error = next((result for result in results if isinstance(result, BaseException)), None)
+    if cancellation is not None:
+        if preserve_scoring_error_on_cancel and scoring_error is not None:
+            raise BaseExceptionGroup("Reward scoring failed during cancellation", [scoring_error, cancellation])
+        if not isinstance(scoring_error, ArtifactContractError):
+            raise cancellation
+    if scoring_error is not None:
+        raise scoring_error

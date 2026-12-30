@@ -21,7 +21,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 from verl import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.rollout_media import ARTIFACT_CONTEXT, ARTIFACT_SPECS, PREVIEW_ARTIFACT, PRIMARY_ARTIFACT
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_METADATA_FIELDS
@@ -141,6 +141,15 @@ def test_worker_projection_preserves_driver_batch_and_shared_tensor_storage(incl
     assert worker_batch["latents"].data_ptr() == driver_batch.batch["latents"].data_ptr()
     _assert_artifact_metadata_projection(worker_batch, driver_batch)
     assert tu.get(worker_batch, "driver_tag") == "keep-me"
+
+
+def test_worker_projection_rejects_a_meta_info_key_that_collides_with_a_batch_field():
+    """``DataProto.to_tensordict`` folds ``meta_info`` into the TensorDict, so a trainer must not write a
+    ``meta_info`` key that the rollout already stamps per sample."""
+    driver_batch = _make_batch()
+    driver_batch.meta_info["sample_id"] = "sample-0"
+    with pytest.raises(AssertionError):
+        _to_diffusion_worker_tensordict(driver_batch)
 
 
 @pytest.mark.parametrize(

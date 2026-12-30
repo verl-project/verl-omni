@@ -59,12 +59,11 @@ dummy_test_path=${VAL_FILES:-${DATA_DIR}/test.parquet}
 
 ENGINE=vllm_omni
 
-# boogu-image is an optional third-party dependency. Exit 5 (SKIP) rather than
-# fail so its absence does not redden the shared smoke suite for everyone.
+# boogu-image ships in the smoke image; its absence is a broken environment, not a skip.
 if ! python3 -c 'import boogu' >/dev/null 2>&1; then
-    echo "SKIP: the boogu-image package is required for the training-side transformer."
-    echo "Install it with: pip install 'boogu-image @ git+https://github.com/boogu-project/Boogu-Image.git'"
-    exit 5
+    echo "FAIL: the boogu-image package is not importable (the smoke image installs it)."
+    echo "Check the boogu-image install step in .github/actions/gpu-smoke-prepare/action.yml."
+    exit 1
 fi
 
 # The Boogu path has no FA3 requirement; native/SDPA works everywhere and
@@ -137,7 +136,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.algo.noise_level=1.0 \
     actor_rollout_ref.rollout.algo.sde_type="sde" \
     actor_rollout_ref.rollout.algo.sde_window_size=2 \
-    actor_rollout_ref.rollout.algo.sde_window_range="[0,4]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[0,3]" \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=4 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \

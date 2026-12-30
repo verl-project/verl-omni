@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 12/11/2026.
+Last updated: 12/29/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -106,7 +106,7 @@ Reference:
 ### 2.1 Megatron training adapters
 
 The current Megatron integration supports **Qwen3-Omni Thinker** through a
-BSHD forward path. This section documents the existing extension points,
+packed THD forward path. This section documents the existing extension points,
 not general support for arbitrary Omni models
 or Talker training. Broader cross-model backend design belongs in a separate RFC.
 
@@ -134,7 +134,7 @@ The forward callable accepts `model`, `input_ids`, `multi_modal_inputs` and
 the keyword arguments `logits_processor`, `logits_processor_args`,
 `vision_model`, `pad_token_id` and `forced_max_seqlen`. The shared engine moves
 the batch to the device, prepares inputs and supplies the logits processor.
-The pipeline callable must preserve verl's BSHD preprocessing, next-token label
+The pipeline callable must preserve verl's THD preprocessing, next-token label
 shift, temperature handling and postprocessing conventions. It returns the
 postprocessed output dictionary when applying the logits processor, or the
 postprocessed model tensor otherwise, preserving autograd. In Qwen3-Omni,
@@ -146,7 +146,7 @@ Reference implementations:
 [config preparation and forward](../../verl_omni/pipelines/qwen3_omni/megatron_inputs.py),
 and [shared engine](../../verl_omni/workers/engine/megatron/omni_impl.py).
 
-For this Qwen3 path, keep `use_remove_padding=false`, `use_fused_kernels=false`,
+For this Qwen3 path, keep `use_remove_padding=true` (packed THD), `use_fused_kernels=false`,
 PP=CP=1, MTP disabled and router replay disabled. Dynamic CP is unsupported;
 the recipe also disables dynamic micro-batching. Other execution modes require
 their own implementation and validation. Select the shared
@@ -160,8 +160,10 @@ When extending this path, cover adapter dispatch, unsupported-config rejection
 and config isolation, plus logits/gradient parity and modality forward/backward
 behavior. The existing
 [config tests](../../tests/trainer/omni/test_audiomcq_megatron_config_on_cpu.py)
-and [BSHD tests](../../tests/pipelines/test_qwen3_omni_megatron_inputs_on_cpu.py)
-are examples. Report dependency revisions and validation topology with results.
+are examples. Megatron adapters have no further CPU test in the suite: Megatron-gated
+tests stay out until a CI tier installs Megatron-Core (see
+[L1 CPU tests](testing_guide.md#l1-cpu-tests)). Report dependency revisions and
+validation topology with results.
 A toy smoke establishes structural execution, not learning quality or full-model
 parallelism; changes to computation, dependencies or parallelism need validation
 at the affected topology before claiming support.
@@ -329,7 +331,7 @@ Reference:
 
 ### VeOmni backend (optional)
 
-Install PyPI VeOmni **0.1.12** and its GPU kernels using the
+Install PyPI VeOmni **0.1.14** and its GPU kernels using the
 [optional engine backends guide](../start/engine_backends.md).
 The [Thinker GSPO recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/README.md#veomni-full-parameter-thinker-training)
 provides a complete launch example. Select the backend with:
@@ -370,26 +372,28 @@ as a model-specific reference:
   tokens sampled into a response cannot consume prompt image features.
 - Weight export expands fused gate/up and down tensors to Hugging Face
   per-expert weights, including EP rank offsets, for vLLM-Omni updates.
-- Setup accepts policy-gradient Thinker training with packed text/image
+- Setup accepts policy-gradient Thinker training with packed multimodal
   inputs and Ulysses size 1. It rejects direct-preference batches, unsupported
   stages and LoRA, including a nonempty `lora_adapter_path` with rank zero.
-  Input preparation rejects audio/video features.
-- Before creating the optimizer, the adapter freezes vision/audio encoders
-  and rejects a loaded graph containing `talker`, `code2wav`, `code_predictor`
-  or `has_talker=True`. VeOmni 0.1.12 constructs only the Thinker even when
-  the checkpoint config enables speech; the guard detects changes to that
-  behavior. These are the same excluded-module names used by the FSDP adapter.
-- The version-sensitive `create_causal_mask` shim drops the obsolete
-  `cache_position` keyword from VeOmni 0.1.12's generated GPU model when the
-  Transformers signature no longer accepts it. The masked signature was
-  re-verified at Transformers 5.19.0; end-to-end behavior was last validated
-  at Transformers 5.14.1. Compatible signatures are unchanged and other
-  unknown arguments still raise.
+  Input preparation packs HF padded audio features into VeOmni's frame-major
+  layout with `audio_feature_lengths`, and retains video features/grids and
+  prompt-only masks.
+- Before creating the optimizer, the adapter freezes vision/audio encoders by
+  default; `model.override_config.freeze_vision_tower` and `freeze_audio_tower`
+  select the towers explicitly (also honored by the native FSDP adapter, which
+  leaves towers trainable by default when omitted). It rejects a loaded graph
+  containing `talker`, `code2wav`, `code_predictor` or `has_talker=True`.
+  VeOmni constructs only the Thinker even when the checkpoint config enables
+  speech; the guard detects changes to that behavior. These are the same
+  excluded-module names used by the FSDP adapter.
+- VeOmni 0.1.14 loads `qwen3_omni_moe/modeling_qwen3_omni_moe.py`. Its
+  standalone model calls `create_causal_mask` directly, so no adapter
+  causal-mask shim is needed.
 
 #### Select native operators
 
 Set VeOmni's operator fields under `actor_rollout_ref.actor.veomni`. The
-Thinker launcher explicitly selects VeOmni 0.1.12's GPU defaults for the
+Thinker launcher selects these implementations for the
 Qwen3 operators, overriding verl's conservative eager defaults:
 
 | VeOmni selector | Recipe default |
@@ -398,7 +402,7 @@ Qwen3 operators, overriding verl's conservative eager defaults:
 | `moe_implementation` | `fused_triton` |
 | `cross_entropy_loss_implementation` | `liger_kernel` |
 | `rms_norm_implementation` | `liger_kernel` |
-| `swiglu_mlp_implementation` | `liger_kernel` |
+| `gated_mlp_implementation` | `liger_kernel` |
 | `rotary_pos_emb_implementation` | `liger_kernel` |
 | `load_balancing_loss_implementation` | `triton` |
 
@@ -418,19 +422,21 @@ deprecated `fused` alias. The field mapping to VeOmni's builder and
 adds no operator-selection mapping.
 
 `actor_rollout_ref.model.use_fused_kernels=true` selects verl's RL output
-protocol: the engine passes `return_log_probs=True`, temperature and
-pre-shifted labels. It does not select MoE, norm or CE operators. VeOmni's
-non-eager CE implementation computes chunked log-probabilities without
-materializing the full logits tensor; `cross_entropy_loss_implementation=eager`
-may still materialize logits.
+protocol. The engine passes pre-shifted labels, temperature and
+`return_log_probs=True`. The composite model computes its LM loss on
+`module.thinker`, so the adapter selects that child for verl's fused
+log-probability and entropy implementation. The backend for this calculation
+comes from `model.fused_kernel_options.impl_backend`. VeOmni's
+`cross_entropy_loss_implementation` configures the model's native CE path.
 
 #### Validate the VeOmni integration
 
 Run both checks from the repository root through normal package initialization
 with the installed VeOmni and pinned verl/vLLM-Omni stack. They need two GPUs
 and use tiny random checkpoints without downloading the 30B model. Both use
-the launcher's default FA2 / fused Triton / Liger operators; the backend check
-uses eager operators on CPU only when generating its checkpoint fixture.
+FA2 and fused Triton MoE. The EP check keeps the pinned engine's defaults for
+other VeOmni selectors and compares verl's torch fused LM output with logits.
+The two-step GSPO smoke exercises the launcher's explicit actor/ref Liger settings.
 
 ```bash
 torchrun --standalone --nproc_per_node=2 \
@@ -578,7 +584,7 @@ model-specific — verify each against your own model's architecture.
 - [ ] Reward source wired (§7) and a smoke run yields nonzero scores.
 - [ ] Adapter-boundary CPU tests under `tests/<module>/test_*_on_cpu.py`
   ([testing guide](testing_guide.md)).
-- [ ] End-to-end smoke wired into the omni smoke group and its path patterns
-  ([GPU smoke tests](gpu_smoke_tests.md)).
+- [ ] If a reviewer asked for an end-to-end smoke, it is wired into the omni
+  smoke group and its path patterns ([GPU smoke tests](gpu_smoke_tests.md)).
 - [ ] `docs/start/models.md` entry added and the example README symlinked
   under `docs/examples/` with an index toctree entry.

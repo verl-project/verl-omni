@@ -51,7 +51,6 @@ from .sources import validate_synthesis_result
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_FLOATING_REVISIONS = {"head", "latest", "main", "master"}
 _PIPELINE_VARIANTS = {"direct_parse", "pair_0_1_turn", "prompt_k_turn"}
 _SOURCE_PREPARATION_STAGES = {"source_adapter", "source_dedup", "source_filter"}
 _MANIFEST_DIGEST_DOMAIN = "visual_reflection_manifest_v1"
@@ -843,7 +842,7 @@ def _validate_partition_provenance(value: Mapping[str, Any]) -> SplitProvenance:
 
 def _validate_revision(value: Any, *, field: str) -> str:
     revision = require_nonempty_text(value, field=field)
-    if revision.casefold() in _FLOATING_REVISIONS or not _COMMIT_SHA_RE.fullmatch(revision):
+    if revision.casefold() in {"head", "latest", "main", "master"} or not _COMMIT_SHA_RE.fullmatch(revision):
         raise VisualReflectionDataError(
             RejectionReason.INVALID_PROVENANCE,
             f"{field} must be an immutable 40-character lowercase commit SHA, not {revision!r}",

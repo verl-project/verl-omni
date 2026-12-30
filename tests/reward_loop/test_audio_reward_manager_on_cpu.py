@@ -22,7 +22,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 from verl import DataProto
-from verl.utils.reward_score import default_compute_score
+from verl.experimental.reward_loop.reward_score import default_compute_score
 
 from verl_omni.reward_loop.reward_manager import audio as audio_manager
 
@@ -298,7 +298,6 @@ def test_reward_dictionary_requires_score():
 
 
 def test_run_single_routes_squim_scorer(monkeypatch):
-    pytest.importorskip("torchaudio")
     import verl_omni.utils.reward_score.scorers.squim as squim_scorer
 
     class _StubModel:

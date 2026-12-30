@@ -62,8 +62,7 @@ def test_avqa_launcher_selects_runner_and_propagates_training_status(
     tmp_path, model, runner, expected_runner, graph_mode, device_count, exit_code
 ):
     bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("Bash is required to exercise the launcher")
+    assert bash is not None, "Bash is required to exercise the launcher"
     for env_script in (tmp_path / "cann/set_env.sh", tmp_path / "nnal/atb/set_env.sh"):
         env_script.parent.mkdir(parents=True)
         env_script.touch()
@@ -120,7 +119,7 @@ def test_gspo_npu_e2e_smoke_mirrors_gpu_recipe():
         "reward.reward_manager.source=register",
         "++actor_rollout_ref.rollout.engine_kwargs.vllm_omni.compilation_config.cudagraph_mode=PIECEWISE",
         "+actor_rollout_ref.model.override_config.attn_implementation=sdpa",
-        "actor_rollout_ref.model.use_remove_padding=false",
+        "actor_rollout_ref.model.use_remove_padding=true",
         "--head-dim 128",
     )
     assert all(setting in smoke for setting in required_settings)
@@ -158,3 +157,73 @@ def test_npu_smoke_registers_qwen3_omni_cases():
 
     assert "tests/pipelines/test_qwen3_omni_ascend_experts.py" in core
     assert "tests/special_e2e/run_gspo_qwen3_omni_thinker_lora_v1_npu_smoke.sh" in e2e
+
+
+def test_tiny_qwen3_omni_checkpoint_rejects_corrupt_processor_json(tmp_path):
+    """Compatibility validation parses processor/chat-template JSON and rejects corruption."""
+    import json
+
+    from tests.special_e2e.build_qwen3_omni_tiny_random import _checkpoint_is_compatible
+
+    target = tmp_path / "ckpt"
+    target.mkdir()
+    pc_path = target / "processor_config.json"
+    pc_path.write_text(json.dumps({"image_processor_type": "Qwen2VLImageProcessor"}), encoding="utf-8")
+    (target / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_omni_moe",
+                "thinker_config": {
+                    "text_config": {
+                        "model_type": "qwen3_omni_moe_text",
+                        "num_hidden_layers": 2,
+                        "hidden_size": 128,
+                        "num_attention_heads": 4,
+                        "num_key_value_heads": 2,
+                        "head_dim": 128,
+                        "vocab_size": 64,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    for name in ("model.safetensors", "tokenizer.json", "tokenizer_config.json", "chat_template.json"):
+        (target / name).write_text("{}", encoding="utf-8")
+
+    assert _checkpoint_is_compatible(target, head_dim=128, num_hidden_layers=2, vocab_size_multiple=1) is True
+
+    pc_path.write_text('{"image_processor_type": "Qwen2VLImageProcessor"}\nextra', encoding="utf-8")
+    assert _checkpoint_is_compatible(target, head_dim=128, num_hidden_layers=2, vocab_size_multiple=1) is False
+
+    pc_path.write_text("{}", encoding="utf-8")
+    assert _checkpoint_is_compatible(target, head_dim=128, num_hidden_layers=2, vocab_size_multiple=1) is False
+
+    pc_path.write_text(json.dumps({"image_processor_type": "Qwen2VLImageProcessor"}), encoding="utf-8")
+    (target / "chat_template.json").write_text("{broken", encoding="utf-8")
+    assert _checkpoint_is_compatible(target, head_dim=128, num_hidden_layers=2, vocab_size_multiple=1) is False
+
+
+def test_ensure_tiny_qwen3_omni_checkpoint_rejects_mismatched_cold_race_without_clobbering(tmp_path, monkeypatch):
+    """Non-forced cold-cache race with an incompatible peer raises ValueError without overwriting."""
+    import json
+
+    from tests.special_e2e import build_qwen3_omni_tiny_random as builder
+    from tests.special_e2e.checkpoint_publish import publish_checkpoint_atomically
+
+    target = tmp_path / "raced-ckpt"
+    peer_marker = {"model_type": "qwen3_omni_moe", "thinker_config": {"text_config": {"head_dim": 32}}}
+
+    def _raced_publish(output_dir, populate, **kwargs):
+        # Populate an incompatible peer directory before the atomic rename runs.
+        target.mkdir()
+        (target / "config.json").write_text(json.dumps(peer_marker), encoding="utf-8")
+        return publish_checkpoint_atomically(output_dir, populate, **kwargs)
+
+    monkeypatch.setattr(builder, "publish_checkpoint_atomically", _raced_publish)
+
+    with pytest.raises(ValueError, match="incomplete or incompatible"):
+        builder.ensure_tiny_qwen3_omni_checkpoint(str(target), head_dim=128, skip_if_exists=True)
+
+    assert json.loads((target / "config.json").read_text(encoding="utf-8")) == peer_marker
+    assert not (target / "model.safetensors").exists()

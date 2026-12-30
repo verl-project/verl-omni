@@ -56,7 +56,18 @@ class DiffusionLossConfig(BaseConfig):
     dgpo_clip_range: float = 0.01
     awm_clip_range: float = 1e-4
     awm_kl_coef: float = 0.1
-    # OmniNFT-only modality weights and reference regularization coefficients.
+    art_guidance_gain: float = 1.0
+    art_mask_threshold: float = 1e-5
+    art_reference_noise_level: float = 0.8
+    # PDMD critic steps per student update, each with fresh noise.
+    pdmd_critic_steps: int = 5
+    # Learning rate of the separate fake-score adapter.
+    pdmd_fake_score_lr: float = 1e-5
+    # Stabilizer for projecting onto the student-critic residual.
+    pdmd_projection_eps: float = 1e-8
+    # Per-modality loss cap before weighting.
+    pdmd_loss_clamp: float = 5.0
+    # OmniNFT and PDMD modality weights.
     video_weight: float = 1.0
     audio_weight: float = 1.0
     video_ref_kl_coef: float = 0.0
@@ -73,8 +84,11 @@ class DiffusionLossConfig(BaseConfig):
             "dgpo",
             "crd",
             "awm",
+            "diffusion_art",
             "dpo",
             "dmd2",
+            "tdm",
+            "pdmd",
             "dance_grpo",
             "dual_grpo",
             "distill_kl",
@@ -103,6 +117,32 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"awm_clip_range must be non-negative, got {self.awm_clip_range}.")
         if self.awm_kl_coef < 0:
             raise ValueError(f"awm_kl_coef must be non-negative, got {self.awm_kl_coef}.")
+        if self.loss_mode == "pdmd":
+            self._validate_pdmd()
+        self._validate_art()
+
+    def _validate_pdmd(self) -> None:
+        if type(self.pdmd_critic_steps) is not int or self.pdmd_critic_steps < 1:
+            raise ValueError("pdmd_critic_steps must be a positive integer.")
+        for key in (
+            "pdmd_fake_score_lr",
+            "pdmd_projection_eps",
+            "pdmd_loss_clamp",
+            "adaptive_weight_min",
+            "video_weight",
+            "audio_weight",
+        ):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} must be finite and positive.")
+
+    def _validate_art(self) -> None:
+        if self.art_guidance_gain <= 0:
+            raise ValueError(f"art_guidance_gain must be positive, got {self.art_guidance_gain}.")
+        if self.art_mask_threshold <= 0:
+            raise ValueError(f"art_mask_threshold must be positive, got {self.art_mask_threshold}.")
+        if self.art_reference_noise_level <= 0:
+            raise ValueError(f"art_reference_noise_level must be positive, got {self.art_reference_noise_level}.")
 
 
 @dataclass
@@ -152,7 +192,7 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
         if self.strategy != "veomni":
             raise ValueError(f"VeOmni diffusion engine requires strategy='veomni', got {self.strategy!r}")
         if self.ulysses_parallel_size != 1:
-            raise NotImplementedError("VeOmni Qwen-Image diffusion backend does not support Ulysses SP yet.")
+            raise NotImplementedError("VeOmni diffusion backend does not support Ulysses SP yet.")
 
 
 @dataclass
@@ -162,8 +202,10 @@ class VeOmniDiffusionOptimizerConfig(OptimizerConfig):
     lr_start: float = 0.0
     lr_decay_ratio: float = 1.0
     lr_scheduler_type: str = "constant"
+    # Preserve the diffusion engine's AdamW defaults when no recipe overrides them.
+    betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
-    fused: bool = False
+    fused: bool = True
 
     def __post_init__(self):
         super().__post_init__()
@@ -252,8 +294,10 @@ class FSDPDiffusionActorConfig(DiffusionActorConfig):
     strategy: str = "fsdp"
     grad_clip: float = 1.0
     fsdp_config: FSDPEngineConfig = field(default_factory=FSDPEngineConfig)
-    # Stage training inputs from CPU one timestep at a time.
+    # Stage training inputs from CPU instead of transferring the full trajectory.
     enable_timestep_staging: bool = False
+    # Maximum number of timesteps transferred together when staging is enabled.
+    timestep_staging_chunk_size: int = 1
     # Defer FSDP reduce-scatter until the last (micro-batch, timestep) backward.
     # Off by default: unsharded grads sit on GPU until that last backward.
     use_no_sync_for_gradient_accumulation: bool = False

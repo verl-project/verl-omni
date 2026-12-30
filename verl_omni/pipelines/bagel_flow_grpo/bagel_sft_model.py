@@ -1161,7 +1161,6 @@ def _segment_attention_mask(
     return attention.unsqueeze(1)
 
 
-_FIXED_POSITION_KEYS = {"latent_pos_embed.pos_embed", "vit_pos_embed.pos_embed"}
 _MARKER_TOKENS = {
     "text_start_id": "<|im_start|>",
     "text_end_id": "<|im_end|>",
@@ -1340,10 +1339,11 @@ def _validate_fixed_position_tensor(source_name: str, tensor: Tensor, hidden_siz
 def _load_model_checkpoint(model: BagelForSFT, state_dict: dict[str, Tensor]) -> tuple[set[str], set[str]]:
     target_state = model.state_dict()
     mapped: dict[str, Tensor] = {}
+    fixed_position_keys = {"latent_pos_embed.pos_embed", "vit_pos_embed.pos_embed"}
     ignored: set[str] = set()
     for source_name, tensor in state_dict.items():
         target_name = _model_checkpoint_target_name(source_name)
-        if target_name in _FIXED_POSITION_KEYS:
+        if target_name in fixed_position_keys:
             _validate_fixed_position_tensor(source_name, tensor, model.config.hidden_size)
             ignored.add(source_name)
             continue
@@ -1358,13 +1358,13 @@ def _load_model_checkpoint(model: BagelForSFT, state_dict: dict[str, Tensor]) ->
         except ValueError as exc:
             raise ValueError(f"checkpoint shape mismatch for {source_name} -> {target_name}: {exc}") from exc
 
-    required = set(target_state) - _FIXED_POSITION_KEYS
+    required = set(target_state) - fixed_position_keys
     missing = sorted(required - set(mapped))
     if missing:
         raise ValueError(f"BAGEL SFT checkpoint is missing {len(missing)} required tensors: {missing[:8]}")
     incompatible = model.load_state_dict(mapped, strict=False)
     unexpected = sorted(incompatible.unexpected_keys)
-    required_missing = sorted(name for name in incompatible.missing_keys if name not in _FIXED_POSITION_KEYS)
+    required_missing = sorted(name for name in incompatible.missing_keys if name not in fixed_position_keys)
     if unexpected or required_missing:
         raise ValueError(f"BAGEL SFT model load mismatch: missing={required_missing[:8]}, unexpected={unexpected[:8]}")
     return set(mapped), ignored

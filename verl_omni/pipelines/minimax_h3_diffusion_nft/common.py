@@ -41,14 +41,12 @@ _REF_BLOCK_ID_TO_KIND = {value: key for key, value in _REF_BLOCK_KIND_TO_ID.item
 
 _ROPE_FRAME_RESCALE = 5.0 / 3.0
 _ROPE_FRAMES_PER_LATENT = (1, 4, 4, 4, 4)
-_ROPE_SPATIAL_SCALE = 32
 _REF_IMAGE_SHAPE_LOCK = threading.RLock()
 
 __all__ = [
     "VIDEO_ROW_WIDTH",
     "AUDIO_ROW_WIDTH",
     "LATENT_META_WIDTH",
-    "REF_BLOCK_META_WIDTH",
     "MAX_REF_BLOCKS",
     "VIDEO_TAG",
     "TEXT_TAG",
@@ -74,8 +72,6 @@ __all__ = [
     "messages_to_text",
     "MiniMaxH3RolloutWeightSyncMixin",
     "validate_lora_target_modules",
-    "_LORA_STACKED_PARAMS_MAPPING",
-    "_LORA_VLLM_TARGET_MODULES",
 ]
 
 
@@ -113,7 +109,6 @@ _H3_FORWARD_PARAMETERS = (
     "attention_kwargs",
     "return_dict",
 )
-_H3_BLOCK_FORWARD_PARAMETERS = ("self", "hidden_states", "temb", "adaln_indices", "rotary_emb", "attention_mask")
 
 
 def pad_h3_layout_for_ulysses(model_inputs: dict[str, Any], sp_size: int | None) -> dict[str, Any]:
@@ -215,9 +210,10 @@ def _install_h3_attention_mask_forward(module: torch.nn.Module) -> None:
 
     if not isinstance(module, MiniMaxH3Transformer3DModel):
         raise TypeError(f"MiniMax H3 SP padding requires MiniMaxH3Transformer3DModel, got {type(module).__name__}.")
+    block_forward_parameters = ("self", "hidden_states", "temb", "adaln_indices", "rotary_emb", "attention_mask")
     forward_params = tuple(inspect.signature(MiniMaxH3Transformer3DModel.forward).parameters)
     block_params = tuple(inspect.signature(MiniMaxH3TransformerBlock.forward).parameters)
-    if forward_params != _H3_FORWARD_PARAMETERS or block_params != _H3_BLOCK_FORWARD_PARAMETERS:
+    if forward_params != _H3_FORWARD_PARAMETERS or block_params != block_forward_parameters:
         raise RuntimeError(
             "MiniMax H3 SP padding was validated against the Diffusers 0.40 and 0.41 transformer forward; "
             f"found forward={forward_params} and block={block_params}. Revalidate the masked forward."
@@ -260,9 +256,11 @@ def ref2va_reference_image_short_edge(value: int | str | None = None) -> Iterato
     import vllm_omni.model_executor.models.minimax_h3.encoder_processing as _h3_encoder_processing
     from vllm_omni.model_executor.models.minimax_h3 import preprocessing as _h3_preprocessing
 
-    def _scaled_shape(image: Any, *, max_area: int | None = None) -> tuple[int, int]:
-        # Mirrors vLLM-Omni's resolve_minimax_h3_reference_image_shape signature: the Ref2VA
-        # encoder passes max_area on every call (None unless the request is timeline-guided).
+    def _scaled_shape(
+        image: Any, *, max_area: int | None = None, reference_resize_mode: str | None = None
+    ) -> tuple[int, int]:
+        # Mirrors vLLM-Omni's resolve_minimax_h3_reference_image_shape signature: the Ref2VA encoder
+        # passes max_area (None unless timeline-guided) and reference_resize_mode (from extra_args).
         width, height = image.size
         ratio = width / height
         if not 0.4 <= ratio <= 2.5:
@@ -273,7 +271,11 @@ def ref2va_reference_image_short_edge(value: int | str | None = None) -> Iterato
             raise _h3_preprocessing.OmniClientError(
                 f"reference image dimensions must be in [256, 5760] pixels, got {width}x{height}"
             )
+        if reference_resize_mode not in (None, "max", "diffusers"):
+            raise _h3_preprocessing.OmniClientError("MiniMax H3 reference_resize_mode must be 'max' or 'diffusers'")
         scale = short_edge / min(width, height)
+        if reference_resize_mode == "max":
+            scale = min(1.0, scale)
         if max_area is not None:
             # Keep vLLM-Omni's cap: a guided reference must not exceed the output canvas area.
             scale = min(scale, math.sqrt(max_area / (width * height)))
@@ -444,7 +446,7 @@ def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tens
     """Build one aspect-normalized spatial rotary axis."""
     ratio = dim / sqrt_area
     left = (1.0 - ratio) / 2.0
-    grid = np.linspace(left, left + ratio, dim // patch, endpoint=False) * _ROPE_SPATIAL_SCALE
+    grid = np.linspace(left, left + ratio, dim // patch, endpoint=False) * 32
     return torch.from_numpy(grid).to(torch.float64)
 
 
@@ -901,7 +903,7 @@ class MiniMaxH3RolloutWeightSyncMixin(MiniMaxH3WeightSyncBase):
         return mapped, new_config
 
     def _ensure_prompt_text(self, request: Any) -> None:
-        """Expose pre-tokenized IDs and satisfy the upstream non-empty-text check."""
+        """Expose pre-tokenized IDs and put them in the prompt text, which upstream's prompt cache uses as its key."""
         self._h3_prompt_ids = None
         prompts = getattr(request, "prompts", None)
         if not prompts or not isinstance(prompts[0], dict):
@@ -924,4 +926,4 @@ class MiniMaxH3RolloutWeightSyncMixin(MiniMaxH3WeightSyncBase):
         self._h3_prompt_ids = torch.as_tensor([int(token) for token in token_ids], dtype=torch.long)
         if self._h3_prompt_ids.numel() == 0:
             raise ValueError("MiniMax H3 requires non-empty prompt_ids.")
-        custom_prompt["prompt"] = "[pretokenized]"
+        custom_prompt["prompt"] = f"[pretokenized:{self._h3_prompt_ids.tolist()}]"

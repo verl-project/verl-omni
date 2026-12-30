@@ -33,16 +33,17 @@ thing, the guide wins and the file links to it.
 | [pipelines](rules/pipelines.md)   | `verl_omni/pipelines/**`                                      | dispatch is by registry key and registration is an import side effect; training adapters are never instantiated |
 | [reward](rules/reward.md)         | `verl_omni/utils/reward_score/**`, `verl_omni/reward_loop/**` | scorers are selected by config, not by the `data_source` dispatcher; managers call by keyword |
 | [config](rules/config.md)         | `verl_omni/trainer/config/**`, `verl_omni/workers/config/**`  | inherit verl's `BaseConfig`, declare `_mutable_fields`, regenerate the YAMLs |
-| [testing](rules/testing.md)       | `tests/**`, `test_*.py`                                       | placement is the only commit gate — the `_on_cpu` suffix that decides what CI runs is not enforced |
+| [testing](rules/testing.md)       | `tests/**`, `test_*.py`                                       | `validate-structure` placement gate, `VO007` `_on_cpu` suffix, and CPU test signal/runtime invariants |
 
 ## `skills/`
 
 | Skill                                                | Use for                                                        |
 | ---------------------------------------------------- | -------------------------------------------------------------- |
+| [code-quality](skills/code-quality/SKILL.md)         | mandatory comment cleanup before every PR commit; carries the `Comment-Cleanup: done` trailer |
 | [commit-and-pr](skills/commit-and-pr/SKILL.md)       | commit trailers, `[{modules}] {type}:` titles, duplicate-work checks, AI-assistance disclosure |
 | [add-pipeline](skills/add-pipeline/SKILL.md)         | routing a model / algorithm integration to the right guide under `docs/contributing/` |
 | [add-reward-score](skills/add-reward-score/SKILL.md) | a new reward scorer plus the config overrides that select it    |
-| [run-cpu-tests](skills/run-cpu-tests/SKILL.md)       | what the CPU job does that `testing_guide.md`'s local commands don't |
+| [run-cpu-tests](skills/run-cpu-tests/SKILL.md)       | CPU CI deltas over `testing_guide.md`, in-process Hydra/mock idioms, and `--durations` checks |
 | [self-review](skills/code-review/SKILL.md)           | report-only review: purpose, code quality, goal completeness, and validation/accountability; severity separate from category |
 | [profile](skills/profile/SKILL.md)                  | select a profiler and capture the relevant processes/workload |
 | [perf-tuning](skills/perf-tuning/SKILL.md)          | measured, regression-safe workflow for speeding up a Python/PyTorch hot path |

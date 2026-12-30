@@ -281,7 +281,6 @@ def test_online_diffusion_adapters_pair_with_vllm_rollout_registrations() -> Non
 
 
 def test_runtime_registries_satisfy_stateless_and_io_spec_contracts() -> None:
-    pytest.importorskip("verl")
     import verl_omni.pipelines  # noqa: F401
     from verl_omni.pipelines.model_base import (
         DiffusionModelARBase,
@@ -323,8 +322,6 @@ def test_unseen_pipeline_fields_and_artifacts_traverse_real_tq_paths_without_cor
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A new pipeline declaring unseen dense, ragged, and artifact fields needs no shared trainer edits."""
-    pytest.importorskip("verl")
-    pytest.importorskip("transfer_queue")
     import torch
     from tensordict import NonTensorStack, TensorDict
     from transfer_queue import KVBatchMeta
@@ -388,7 +385,12 @@ def test_unseen_pipeline_fields_and_artifacts_traverse_real_tq_paths_without_cor
             tags=[{"gen_batch_seq": 0, "prompt_index": 1}, {"gen_batch_seq": 0, "prompt_index": 0}],
             partition_id="train",
         )
-        trainer = SimpleNamespace(worker_side_trajectory=True, tokenizer=SimpleNamespace(pad_token_id=0))
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator=key[1])),
+            worker_side_trajectory=True,
+            trajectory_cache_max_bytes=0,
+            tokenizer=SimpleNamespace(pad_token_id=0),
+        )
 
         projected = trainer_base.PolicyGradientDiffusionTrainerV1._read_training_batch(trainer, meta)
         assert "custom_extra_latents" not in projected.batch.keys()

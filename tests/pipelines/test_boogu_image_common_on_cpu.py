@@ -14,9 +14,13 @@
 
 """CPU unit tests for the Boogu-Image convention-bridge helpers."""
 
+import sys
+from types import ModuleType
+
 import numpy as np
 import torch
 
+from verl_omni.pipelines.boogu_image_flow_grpo import common as boogu_common
 from verl_omni.pipelines.boogu_image_flow_grpo.common import (
     boogu_timestep_from_scheduler,
     configure_boogu_sde_timesteps,
@@ -65,3 +69,71 @@ def test_timestep_mapping_inverts_sigma():
     boogu_t = boogu_timestep_from_scheduler(timesteps, n)
     expected = torch.tensor([0.0, 0.25, 0.5, 0.75, 1.0])
     assert torch.allclose(boogu_t, expected, atol=1e-6)
+
+
+def _install_fake_pkg_chain(monkeypatch, module_path: str, leaf_attrs: dict) -> None:
+    parts = module_path.split(".")
+    parent = None
+    for idx in range(len(parts)):
+        name = ".".join(parts[: idx + 1])
+        mod = ModuleType(name)
+        if idx == len(parts) - 1:
+            for attr, value in leaf_attrs.items():
+                setattr(mod, attr, value)
+        if parent is not None:
+            setattr(parent, parts[idx], mod)
+        monkeypatch.setitem(sys.modules, name, mod)
+        parent = mod
+
+
+def test_boogu_freqs_caches_are_hit_and_bounded(monkeypatch):
+    calls = {"cis": 0, "real": 0}
+
+    class _FakeCisRope:
+        @staticmethod
+        def get_freqs_cis(axes_dim_rope, axes_lens, theta=10000):
+            calls["cis"] += 1
+            return (tuple(axes_dim_rope), tuple(axes_lens), theta, calls["cis"])
+
+    class _FakeRealRope:
+        @staticmethod
+        def get_freqs_real(axes_dim_rope, axes_lens, theta=10000):
+            calls["real"] += 1
+            return (tuple(axes_dim_rope), tuple(axes_lens), theta, calls["real"])
+
+    _install_fake_pkg_chain(
+        monkeypatch,
+        "boogu.models.transformers.rope",
+        {"BooguImageRotaryPosEmbed": _FakeCisRope},
+    )
+    _install_fake_pkg_chain(
+        monkeypatch,
+        "vllm_omni.diffusion.models.boogu_image.boogu_image_transformer",
+        {"BooguImageDoubleStreamRotaryPosEmbed": _FakeRealRope},
+    )
+    boogu_common._cached_boogu_freqs_cis.cache_clear()
+    boogu_common._cached_boogu_freqs_real.cache_clear()
+    try:
+        first_cis = boogu_common.get_boogu_freqs_cis([16, 56, 56], [1, 128, 128], theta=10000)
+        second_cis = boogu_common.get_boogu_freqs_cis([16, 56, 56], [1, 128, 128], theta=10000)
+        assert first_cis is second_cis
+        assert calls["cis"] == 1
+
+        first_real = boogu_common.get_boogu_freqs_real([16, 56, 56], [1, 128, 128], theta=10000)
+        second_real = boogu_common.get_boogu_freqs_real([16, 56, 56], [1, 128, 128], theta=10000)
+        assert first_real is second_real
+        assert calls["real"] == 1
+
+        for idx in range(70):
+            boogu_common.get_boogu_freqs_cis([16], [128], theta=idx)
+            boogu_common.get_boogu_freqs_real([16], [128], theta=idx)
+
+        cis_info = boogu_common._cached_boogu_freqs_cis.cache_info()
+        real_info = boogu_common._cached_boogu_freqs_real.cache_info()
+        assert cis_info.maxsize == 64
+        assert real_info.maxsize == 64
+        assert cis_info.currsize == 64
+        assert real_info.currsize == 64
+    finally:
+        boogu_common._cached_boogu_freqs_cis.cache_clear()
+        boogu_common._cached_boogu_freqs_real.cache_clear()

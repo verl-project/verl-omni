@@ -19,7 +19,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.engine.fsdp import diffusers_impl
 
@@ -41,6 +42,12 @@ def engine_case(request, monkeypatch):
             engine.module.weight.copy_(torch.tensor([[0.1, 0.2], [0.3, 0.4]], dtype=torch.float64))
         engine.optimizer = torch.optim.SGD(engine.module.parameters(), lr=0.01)
         engine.optimizer_config = SimpleNamespace(clip_grad=1000.0)
+        engine.model_config = None
+        engine.aux_optimizers = {}
+        engine.aux_lr_schedulers = {}
+        engine.expected_aux_optimizers = ()
+        engine._pending_aux_optimizer_state = None
+        engine.raise_on_non_finite_optimizer_step = False
         engine.get_data_parallel_group = lambda: None
         observed = SimpleNamespace(refs=[], live_before_step=[], calls=[], backward_calls=0)
 
@@ -82,6 +89,9 @@ def engine_case(request, monkeypatch):
 
     monkeypatch.setattr(diffusers_impl, "get_device_id", lambda: "cpu")
     monkeypatch.setattr(diffusers_impl, "prepare_micro_batches", prepare_micro_batches)
+    monkeypatch.setattr(
+        diffusers_impl.DiffusionModelBase, "get_class", lambda model_config: diffusers_impl.DiffusionModelBase
+    )
     return make_engine, timesteps_key
 
 
@@ -186,3 +196,33 @@ def test_inference_without_loss_preserves_outputs(engine_case):
     assert output["metrics"] == {}
     assert observed.backward_calls == 0
     assert engine.module.weight.grad is None
+
+
+def test_batch_postprocess_preserves_deferred_scalar_values_and_aggregation():
+    engine = object.__new__(diffusers_impl.PPODiffusersFSDPEngine)
+    output = engine.postprocess_batch_func(
+        output_lst=[
+            {
+                "loss": [torch.tensor(1.25), torch.tensor(-2.0)],
+                "metrics": [
+                    {"actor/ratio_mean": torch.tensor(0.75), "kl_coef": 0.1},
+                    {"actor/ratio_mean": torch.tensor(1.5), "kl_coef": 0.1},
+                ],
+            },
+            {
+                "loss": [torch.tensor(4.0)],
+                "metrics": [{"actor/ratio_mean": torch.tensor(1.125), "kl_coef": 0.1}],
+            },
+        ],
+        indices=None,
+        data=TensorDict(),
+    )
+
+    assert output["loss"] == [[1.25, -2.0], [4.0]]
+    metrics = output["metrics"]
+    ratio_mean = metrics["actor/ratio_mean"]
+    assert isinstance(ratio_mean, Metric)
+    assert ratio_mean.aggregation is AggregationType.MEAN
+    assert ratio_mean.values == [0.75, 1.5, 1.125]
+    assert metrics["kl_coef"] == [0.1, 0.1, 0.1]
+    assert Metric.aggregate_dp([ratio_mean, ratio_mean]) == pytest.approx(1.125)

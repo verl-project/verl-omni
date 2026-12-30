@@ -55,6 +55,8 @@ __all__ = ["Wan22DanceGRPOPipelineWithLogProb"]
 
 install_rollout_postprocessor(pipeline_wan2_2, "get_wan22_post_process_func")
 
+TokenIds = torch.Tensor | list[int] | list[list[int]]
+
 
 def _coalesce_not_none(value, default):
     return default if value is None else value
@@ -71,8 +73,8 @@ def _unwrap_single_request(req: OmniDiffusionRequest | DiffusionRequestBatch) ->
 
 def _validate_wan_rollout_inputs(
     *,
-    prompt_ids: torch.Tensor | list[int] | None,
-    negative_prompt_ids: torch.Tensor | list[int] | None,
+    prompt_ids: TokenIds | None,
+    negative_prompt_ids: TokenIds | None,
     height: int,
     width: int,
     prompt_embeds: torch.Tensor | None,
@@ -296,10 +298,16 @@ class Wan22DanceGRPOPipelineWithLogProb(Wan22Pipeline):
         )
         return latents, all_latents_tensor, all_log_probs_tensor, all_timesteps_tensor
 
+    def _prepare_prompt_ids(self, ids: TokenIds | None) -> TokenIds | None:
+        cache = getattr(self, "_prompt_embed_cache", None)
+        if isinstance(ids, list) and (cache is None or not cache.enabled):
+            return torch.tensor(ids, device=self.device, dtype=torch.long)
+        return ids
+
     def encode_prompt(
         self,
-        prompt_ids: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
+        prompt_ids: TokenIds | None,
+        attention_mask: TokenIds | None = None,
         num_videos_per_prompt: int = 1,
         prompt_embeds: torch.Tensor | None = None,
         max_sequence_length: int = 512,
@@ -324,9 +332,16 @@ class Wan22DanceGRPOPipelineWithLogProb(Wan22Pipeline):
             prompt_embeds_mask = torch.ones(prompt_embeds.shape[:2], device=prompt_embeds.device, dtype=torch.long)
             return prompt_embeds, prompt_embeds_mask
 
+        if prompt_ids is None:
+            raise ValueError("`prompt_ids` must be provided when `prompt_embeds` is None.")
+
         device = self.device
         dtype = self.text_encoder.dtype
 
+        if isinstance(prompt_ids, list):
+            prompt_ids = torch.tensor(prompt_ids, device=device, dtype=torch.long)
+        if isinstance(attention_mask, list):
+            attention_mask = torch.tensor(attention_mask, device=device)
         if prompt_ids.ndim == 1:
             prompt_ids = prompt_ids.unsqueeze(0)
         batch_size = prompt_ids.shape[0]
@@ -356,10 +371,10 @@ class Wan22DanceGRPOPipelineWithLogProb(Wan22Pipeline):
     def forward(
         self,
         req: OmniDiffusionRequest | DiffusionRequestBatch,
-        prompt_ids: torch.Tensor | list[int] | None = None,
-        prompt_mask: torch.Tensor | None = None,
-        negative_prompt_ids: torch.Tensor | list[int] | None = None,
-        negative_prompt_mask: torch.Tensor | None = None,
+        prompt_ids: TokenIds | None = None,
+        prompt_mask: TokenIds | None = None,
+        negative_prompt_ids: TokenIds | None = None,
+        negative_prompt_mask: TokenIds | None = None,
         image: Any = None,
         height: int = 480,
         width: int = 832,
@@ -512,13 +527,21 @@ class Wan22DanceGRPOPipelineWithLogProb(Wan22Pipeline):
         else:
             latents_generator = generator
 
-        if isinstance(prompt_ids, list):
-            prompt_ids = torch.tensor(prompt_ids, device=device, dtype=torch.long)
-        if isinstance(negative_prompt_ids, list):
-            negative_prompt_ids = torch.tensor(negative_prompt_ids, device=device, dtype=torch.long)
-        if negative_prompt_ids is not None and negative_prompt_ids.numel() == 0:
-            negative_prompt_ids = torch.zeros_like(prompt_ids, device=device, dtype=torch.long)
-            negative_prompt_mask = torch.zeros_like(negative_prompt_ids, device=device, dtype=torch.bool)
+        prompt_ids = self._prepare_prompt_ids(prompt_ids)
+        negative_prompt_ids = self._prepare_prompt_ids(negative_prompt_ids)
+
+        empty_list = isinstance(negative_prompt_ids, list) and all(row == [] for row in negative_prompt_ids)
+        empty_tensor = isinstance(negative_prompt_ids, torch.Tensor) and negative_prompt_ids.numel() == 0
+        if empty_list and isinstance(prompt_ids, list):
+            if prompt_ids and isinstance(prompt_ids[0], list):
+                negative_prompt_ids = [[0] * len(row) for row in prompt_ids]
+                negative_prompt_mask = [[False] * len(row) for row in prompt_ids]
+            else:
+                negative_prompt_ids = [0] * len(prompt_ids)
+                negative_prompt_mask = [False] * len(prompt_ids)
+        elif empty_list or empty_tensor:
+            negative_prompt_ids = torch.zeros_like(torch.as_tensor(prompt_ids, device=device), dtype=torch.long)
+            negative_prompt_mask = torch.zeros_like(negative_prompt_ids, dtype=torch.bool)
 
         num_videos_per_prompt = sampling_params.num_outputs_per_prompt or 1
         max_sequence_length = sampling_params.max_sequence_length or 512

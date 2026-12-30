@@ -59,9 +59,12 @@ async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch,
     if transport == "ordinary":
         worker = object.__new__(DiffusionAgentLoopWorker)
         worker.model_config = SimpleNamespace(condition_row_fields=[])
+        worker.max_prompt_embed_length = 8
         data = worker._postprocess(internals)
     else:
         worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+        worker.model_config = SimpleNamespace(condition_row_fields=[])
+        worker.max_prompt_embed_length = 8
         stored = {}
 
         async def put(*, keys, fields, tags, partition_id):
@@ -92,6 +95,39 @@ async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch,
     assert sample_rate == 24000 and audio.shape == (16,)
     assert _to_tchw(extra["media_artifacts"]["video_preview"]).shape == (3, 3, 2, 2)
     assert data.batch["responses"].dtype == torch.float16  # preview selection never rewrites training responses
+
+
+@pytest.mark.asyncio
+async def test_tq_rows_carry_the_dataset_reward_inputs_to_prompt_key_scorers(monkeypatch):
+    """Reward functions with ``prompt_key`` read ``reward_inputs.text`` of the dataset row, also on the V1 trainer."""
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
+    stored = {}
+
+    async def put(*, keys, fields, tags, partition_id):
+        stored.update(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
+
+    monkeypatch.setattr(tq_utils.tq, "async_kv_batch_put", put)
+    reward_inputs = {"text": {"video": "a dog runs", "audio": "barking"}}
+    await worker._write_trajectories_to_tq(
+        list(enumerate([_internal(), _internal()])),
+        uid="sample",
+        trajectory={"step": 1},
+        validate=False,
+        index=0,
+        gen_batch_seq=0,
+        reward_model={"ground_truth": "a dog runs and barks"},
+        reward_inputs=reward_inputs,
+    )
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_get", lambda **kwargs: stored["fields"])
+    data = tq_utils.diffusion_tq_batch_to_dataproto(
+        KVBatchMeta(keys=stored["keys"], tags=stored["tags"], partition_id=stored["partition_id"])
+    )
+
+    for row in (data[0], data[1]):
+        assert row.non_tensor_batch["reward_inputs"]["text"] == reward_inputs["text"]
+        assert row.non_tensor_batch["reward_model"]["ground_truth"] == "a dog runs and barks"
 
 
 def test_named_scorers_reject_missing_stream_instead_of_legacy_fallback():

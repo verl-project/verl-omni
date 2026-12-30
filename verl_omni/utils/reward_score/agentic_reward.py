@@ -42,7 +42,6 @@ _BLOCKED_GENERATE_RE = re.compile(
     r"\b(?:blocked_after_yes|blocked_after_max_passes)=1\b|generate_image blocked:",
     re.IGNORECASE,
 )
-_JUDGE_OBS_HEADER = "VL judge on the last generated image"
 _TOOL_OBS_LINE = re.compile(
     r"(?im)^(?!.*\bReflection\s*:).*\b("
     r"agentic_tool|agentic_reflect|agentic_judge|"
@@ -344,7 +343,7 @@ def _iter_successful_judge_scores(text: str) -> list[tuple[float, float, bool | 
         if not _follows_judge_image_call(match.start(), calls):
             continue
         window = blob[max(0, match.start() - 1400) : match.end()]
-        if _JUDGE_OBS_HEADER not in window:
+        if "VL judge on the last generated image" not in window:
             continue
         if re.search(r"\bparse_ok\s*=\s*0\b", window, re.IGNORECASE):
             continue

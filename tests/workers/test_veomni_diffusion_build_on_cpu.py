@@ -20,16 +20,13 @@ from contextlib import nullcontext
 
 import pytest
 import torch
+from veomni import lora as veomni_lora
+from veomni.arguments import MixedPrecisionConfig, OpsImplementationConfig
+from veomni.distributed.offloading import custom_save_on_cpu
 
-# The engine imports veomni, which the CPU CI does not install.
-pytest.importorskip("veomni")
 import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl
 from tests.workers.veomni_lora_helpers import make_veomni_engine
 from verl_omni.workers.config import VeOmniDiffusionEngineConfig, VeOmniDiffusionOptimizerConfig
-
-veomni_lora = pytest.importorskip("veomni.lora")
-from veomni.arguments import MixedPrecisionConfig, OpsImplementationConfig  # noqa: E402
-from veomni.distributed.offloading import custom_save_on_cpu  # noqa: E402
 
 
 class _Block(torch.nn.Module):
@@ -97,6 +94,8 @@ def _build(
     )
     (tmp_path / "transformer").mkdir(exist_ok=True)
     for name, value in {
+        "architecture": "StableDiffusion3Pipeline",
+        "algorithm": "flow_grpo",
         "local_path": str(tmp_path),
         "transformer_subfolder": "transformer",
         "config_path": config_path,
@@ -146,18 +145,12 @@ def test_device_mesh_is_built_with_the_installed_veomni_api(single_rank_process_
 
 
 def test_world_size_env_must_match_the_process_group(single_rank_process_group, monkeypatch):
-    parallel_state = single_rank_process_group
     monkeypatch.setenv("WORLD_SIZE", "2")
     engine = make_veomni_engine()
     engine.engine_config = VeOmniDiffusionEngineConfig()
 
-    if hasattr(parallel_state, "init_parallel_state_from_config"):
-        # AcceleratorConfig derives dp_size from $WORLD_SIZE.
-        with pytest.raises(ValueError, match="WORLD_SIZE=2"):
-            engine._init_device_mesh()
-    else:
+    with pytest.raises(ValueError, match="WORLD_SIZE=2"):
         engine._init_device_mesh()
-        assert engine.get_data_parallel_size() == 1
 
 
 def _check_colocated_engines_keep_their_own_topology(rank, directory, rendezvous):
@@ -226,7 +219,6 @@ def _check_colocated_engines_keep_their_own_topology(rank, directory, rendezvous
         torch.distributed.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires the CPU Gloo backend")
 def test_colocated_engines_keep_their_own_topology(tmp_path):
     """A reference engine built first must not hand its FSDP layout to the actor."""
     (tmp_path / "transformer").mkdir()
@@ -252,6 +244,27 @@ def test_model_is_built_from_the_transformer_subfolder(monkeypatch, tmp_path, mi
     }
 
 
+@pytest.mark.parametrize("requested", ["flash_attention_2_hub", "flash_attention_3_hub"])
+def test_foundation_model_receives_hub_attention_and_legacy_mlp_alias(monkeypatch, tmp_path, requested):
+    monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", False)
+    _, recorder = _build(
+        monkeypatch,
+        tmp_path,
+        engine_overrides={"attn_implementation": requested, "swiglu_mlp_implementation": "liger_kernel"},
+    )
+    ops = recorder.foundation_kwargs["ops_implementation"]
+    assert ops.attn_implementation == f"veomni_{requested}"
+    assert ops.gated_mlp_implementation == "liger_kernel"
+
+
+@pytest.mark.parametrize("requested", ["sdpa", "flash_attention_2", "flash_attention_3", "flex_attention"])
+def test_names_outside_the_diffusion_attention_allowlist_are_rejected(requested):
+    engine = make_veomni_engine()
+    engine.engine_config = VeOmniDiffusionEngineConfig(attn_implementation=requested)
+    with pytest.raises(ValueError, match="not supported by the VeOmni diffusion engine"):
+        engine._build_ops_config()
+
+
 def test_non_local_config_path_is_copied_to_local_disk(monkeypatch, tmp_path):
     import veomni.utils.fs as veomni_fs
 
@@ -271,6 +284,46 @@ def test_non_meta_init_device_fails_before_the_model_is_built(monkeypatch, tmp_p
     with pytest.raises(ValueError, match="init_device: meta"):
         _build(monkeypatch, tmp_path, engine_overrides={"init_device": "cuda"}, recorder=recorder)
     assert recorder.calls == []
+
+
+@pytest.mark.parametrize("lora_rank", [0, 4])
+def test_trainable_params_hook_precedes_sharding_only_for_full_finetuning(monkeypatch, tmp_path, lora_rank):
+    recorder = _Recorder(_ToyTransformer())
+
+    def freeze_projection(module, config):
+        assert module is recorder.model
+        assert config.lora_rank == 0
+        assert recorder.calls == ["build_foundation_model"]
+        module.proj_out.requires_grad_(False)
+
+    monkeypatch.setattr(veomni_impl.DiffusionModelBase, "configure_trainable_params", freeze_projection)
+    engine, _ = _build(monkeypatch, tmp_path, lora_rank=lora_rank, target_modules=["to_q"], recorder=recorder)
+    optimized = {id(param) for group in engine.optimizer.param_groups for param in group["params"]}
+    assert id(recorder.model.proj_out.weight) not in optimized
+    assert optimized == {id(param) for param in engine.module.parameters() if param.requires_grad}
+
+
+def test_train_mode_applies_adapter_after_train_and_clears_failed_gradients(monkeypatch):
+    module = _ToyTransformer().eval()
+    engine = make_veomni_engine(module)
+    engine.optimizer = torch.optim.SGD(module.parameters(), lr=0.1)
+    monkeypatch.setattr(engine._adapter, "configure_train_mode", lambda model: model.proj_out.eval())
+    weight = module.proj_out.weight
+
+    with engine.train_mode(disable_auto_offload=True, zero_grad_on_exit=False):
+        assert module.training and not module.proj_out.training
+        weight.grad = torch.ones_like(weight)
+    torch.testing.assert_close(weight.grad, torch.ones_like(weight))
+
+    with pytest.raises(RuntimeError, match="failed step"):
+        with engine.train_mode(disable_auto_offload=True, zero_grad_on_exit=False):
+            raise RuntimeError("failed step")
+    assert weight.grad is None
+    assert engine.mode is None
+
+    with engine.train_mode(disable_auto_offload=True):
+        weight.grad = torch.ones_like(weight)
+    assert weight.grad is None
 
 
 def test_full_finetune_parallelizes_the_plain_model_with_engine_settings(monkeypatch, tmp_path):

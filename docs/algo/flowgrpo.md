@@ -1,6 +1,6 @@
 # Flow-GRPO
 
-Last updated: 11/10/2026.
+Last updated: 12/18/2026.
 
 Flow-GRPO ([paper](https://arxiv.org/abs/2505.05470), [code](https://github.com/yifan123/flow_grpo)) is the first method to integrate online policy gradient reinforcement learning into **flow matching** generative models (e.g., Stable Diffusion 3, FLUX). It enables direct reward optimization for tasks such as compositional text-to-image generation, visual text rendering, and human preference alignment, without modifying the standard inference pipeline.
 
@@ -284,7 +284,7 @@ bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr.sh
 
 ### Sequence parallelism (Ulysses SP)
 
-Ulysses SP is supported for diffusion model training and requires `diffusers` >= 0.41.0.
+Ulysses SP is supported for diffusion model training and requires `diffusers` >= 0.43.0.
 It shards the sequence dimension across GPUs within a SP group,
 reducing per-GPU memory for long-sequence and high-resolution training.
 

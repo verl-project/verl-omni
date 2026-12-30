@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 
@@ -28,21 +29,29 @@ _REQUIRED_FILES = (
 )
 
 
+def _checkpoint_is_complete(output_dir: Path, metadata: dict[str, object]) -> bool:
+    marker = output_dir / _METADATA_FILE
+    if (
+        not output_dir.is_dir()
+        or any(path.is_symlink() for path in output_dir.rglob("*"))
+        or not marker.is_file()
+        or not all((output_dir / name).is_file() for name in _REQUIRED_FILES)
+    ):
+        return False
+    try:
+        return json.loads(marker.read_text(encoding="utf-8")) == metadata
+    except (OSError, ValueError):
+        return False
+
+
 def ensure_tiny_qwen25_vl_reward_checkpoint(output_dir: str | Path, *, seed: int = 42) -> Path:
     """Create or reuse this builder's complete checkpoint without overwriting assets."""
     output_dir = Path(output_dir).expanduser()
-    metadata = {"builder": "qwen25_vl_reward_npu", "format_version": 1, "seed": seed}
+    metadata: dict[str, object] = {"builder": "qwen25_vl_reward_npu", "format_version": 1, "seed": seed}
     if output_dir.is_symlink():
         raise ValueError(f"Tiny reward checkpoint must not be a symbolic link: {output_dir}")
     if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
-        marker = output_dir / _METADATA_FILE
-        if (
-            not output_dir.is_dir()
-            or any(path.is_symlink() for path in output_dir.rglob("*"))
-            or not marker.is_file()
-            or json.loads(marker.read_text()) != metadata
-            or not all((output_dir / name).is_file() for name in _REQUIRED_FILES)
-        ):
+        if not _checkpoint_is_complete(output_dir, metadata):
             raise ValueError(f"Use an empty output directory or this builder's complete checkpoint: {output_dir}")
         return output_dir
 
@@ -111,8 +120,26 @@ def ensure_tiny_qwen25_vl_reward_checkpoint(output_dir: str | Path, *, seed: int
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
         model = Qwen2_5_VLForConditionalGeneration(config).to(dtype=torch.bfloat16)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(output_dir)
-    processor.save_pretrained(output_dir)
-    (output_dir / _METADATA_FILE).write_text(json.dumps(metadata, indent=2) + "\n")
+
+    from tests.special_e2e.checkpoint_publish import publish_checkpoint_atomically
+
+    def _populate(staging_dir: Path) -> None:
+        model.save_pretrained(staging_dir)
+        processor.save_pretrained(staging_dir)
+        (staging_dir / _METADATA_FILE).write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+    try:
+        publish_checkpoint_atomically(
+            output_dir,
+            _populate,
+            is_complete=lambda path: _checkpoint_is_complete(path, metadata),
+            force=False,
+            allow_in_place_update=False,
+        )
+    except OSError as exc:
+        if isinstance(exc, NotADirectoryError) or exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EISDIR):
+            raise ValueError(
+                f"Use an empty output directory or this builder's complete checkpoint: {output_dir}"
+            ) from exc
+        raise
     return output_dir

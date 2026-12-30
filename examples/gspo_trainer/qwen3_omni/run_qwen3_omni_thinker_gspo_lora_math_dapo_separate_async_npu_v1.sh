@@ -135,7 +135,7 @@ python3 -m verl_omni.trainer.main_omni \
     reward.reward_manager.source=register \
     reward.reward_manager.name=dapo \
     trainer.v1.trainer_mode=omni_separate_async \
-    trainer.v1.separate_async.num_warmup_batches=1 \
+    trainer.v1.separate_async.watermark_batches=1 \
     trainer.v1.separate_async.parameter_sync_step="${PARAM_SYNC_STEP}" \
     trainer.balance_batch=true \
     trainer.critic_warmup=0 \

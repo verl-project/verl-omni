@@ -12,16 +12,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Select GPU smoke groups from changed files and assign CUDA devices."""
+"""Select GPU smoke groups from changed files and assign CUDA devices.
+
+A changed file outside the push filter of ``gpu_smoke.yml`` selects nothing; a diff made only of
+such files yields an empty plan with runner size ``none``.
+"""
 
 from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
+import importlib.util
 import json
 import sys
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from types import ModuleType
 from typing import Iterable
 
 MAX_GPUS = 8
@@ -62,6 +69,11 @@ GROUP_PATTERNS = {
         "tests/workers/**",
         "tests/gpu_smoke/run_gpu_smoke_core.sh",
         "tests/models/test_qwen3_omni_vllm_fused_moe_experts_gpu.py",
+        # Boogu-Image is a GPU-image stack: these adapter tests run only in this lane.
+        "tests/model_merger/test_boogu_image_merger.py",
+        "tests/model_merger/test_boogu_image_lora_fusion.py",
+        "tests/utils/test_boogu_image_flops_counter.py",
+        "tests/workers/test_fsdp_lora_collection_gpu.py",
         "verl_omni/models/transformers/qwen3_omni.py",
         "verl_omni/agent_loop/**",
         "verl_omni/reward_loop/**",
@@ -69,7 +81,6 @@ GROUP_PATTERNS = {
     ),
     "ci-e2e-omni": (
         ".github/qwen_tts_pin.txt",
-        "examples/grpo_trainer/qwen3_tts/**",
         "tests/gpu_smoke/run_gpu_smoke_omni_e2e.sh",
         "tests/pipelines/test_qwen3_tts*",
         "tests/special_e2e/*omni*",
@@ -83,11 +94,10 @@ GROUP_PATTERNS = {
         "verl_omni/workers/omni_engine_workers.py",
         "verl_omni/pipelines/qwen3_omni/**",
         "verl_omni/models/transformers/qwen3_omni.py",
+        "verl_omni/models/vllm_omni/**",
         "verl_omni/pipelines/minicpm/**",
         "verl_omni/pipelines/model_base.py",
         "tests/pipelines/test_qwen3_omni_veomni*",
-        "tests/workers/test_omni_veomni_engine_on_cpu.py",
-        "examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh",
         "verl_omni/trainer/config/omni/**",
         "verl_omni/trainer/omni/**",
     ),
@@ -116,9 +126,6 @@ GROUP_PATTERNS = {
         "verl_omni/workers/engine/lora_adapter_mixin.py",
         "verl_omni/workers/engine/veomni/diffusion_impl.py",
         "verl_omni/workers/engine/veomni/lora_utils.py",
-        "verl_omni/workers/engine/veomni/patch.py",
-        "examples/flowgrpo_trainer/bagel/**",
-        "examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh",
     ),
 }
 
@@ -135,7 +142,8 @@ FULL_SUITE_PATTERNS = (
     "verl_omni/trainer/config/profiler/**",
     "verl_omni/trainer/main_*.py",
     # Worker surfaces every trainer family exercises end to end.
-    "verl_omni/workers/checkpoint_engine.py",
+    "verl_omni/checkpoint_engine/omni.py",
+    "verl_omni/workers/engine/fsdp/utils/fsdp_utils.py",
     "verl_omni/workers/engine_workers.py",
     "verl_omni/workers/rollout/**",
     "verl_omni/workers/utils/**",
@@ -154,6 +162,24 @@ def all_group_names() -> list[str]:
     return list(GROUP_ORDER)
 
 
+@functools.cache
+def _load_plan_module() -> ModuleType:
+    """Path-load the PR CI plan module, which owns the push-filter loader and the ordered-negation glob compiler."""
+    path = Path(__file__).resolve().parents[1] / "special_sanity" / "select_pr_ci_plan.py"
+    spec = importlib.util.spec_from_file_location("select_pr_ci_plan_for_gpu_smoke", path)
+    assert spec is not None and spec.loader is not None, path
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _gpu_push_paths() -> tuple[str, ...]:
+    """Return the ``on.push.paths`` table of the GPU smoke workflow: the paths that select GPU smoke groups."""
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "gpu_smoke.yml"
+    return _load_plan_module().load_workflow_push_filters(workflow)[1]
+
+
 def select_group_names(changed_files: Iterable[str]) -> list[str]:
     selected: set[str] = set()
     normalized_files = [normalize_path(path) for path in changed_files if path.strip()]
@@ -161,7 +187,13 @@ def select_group_names(changed_files: Iterable[str]) -> list[str]:
     if not normalized_files:
         return all_group_names()
 
-    for path in normalized_files:
+    plan = _load_plan_module()
+    gpu_paths = _gpu_push_paths()
+    gpu_files = [path for path in normalized_files if plan.matches_paths([path], gpu_paths)]
+    if not gpu_files:
+        return []
+
+    for path in gpu_files:
         if matches_any(path, FULL_SUITE_PATTERNS):
             return all_group_names()
 
@@ -178,6 +210,8 @@ def select_group_names(changed_files: Iterable[str]) -> list[str]:
 
 
 def runner_size_for(total_gpus: int) -> str:
+    if total_gpus <= 0:
+        return "none"
     if total_gpus <= 2:
         return "L20x2"
     if total_gpus <= 4:

@@ -15,6 +15,7 @@
 
 import importlib.util
 import json
+from itertools import accumulate
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -32,61 +33,8 @@ def _load_smoke_helper(filename: str):
     return module
 
 
-def test_smoke_speaker_dimension_matches_model_config(tmp_path):
-    builder = _load_smoke_helper("create_dummy_qwen3_tts_grpo_data")
-    model_config_path = tmp_path / "config.json"
-    model_config_path.write_text(
-        json.dumps(
-            {
-                "talker_config": {"hidden_size": 128},
-                "speaker_encoder_config": {"enc_dim": 128},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    assert builder._speaker_dimension(model_config_path) == 128
-
-    model_config_path.write_text(
-        json.dumps(
-            {
-                "talker_config": {"hidden_size": 128},
-                "speaker_encoder_config": {"enc_dim": 1024},
-            }
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="speaker encoder output must match"):
-        builder._speaker_dimension(model_config_path)
-
-
-def test_smoke_tiny_model_mrope_section_matches_head_dimension():
-    builder = _load_smoke_helper("build_qwen3_tts_tiny_random")
-
-    section = builder._scaled_mrope_section([24, 20, 20], head_dim=64)
-
-    assert section == [12, 10, 10]
-    assert sum(section) == 64 // 2
-
-
-def test_qwen_tts_registers_and_runs_without_a_transformers_compatibility_layer(monkeypatch):
-    transformers = pytest.importorskip("transformers")
-    if importlib.util.find_spec("qwen_tts") is None:
-        pytest.skip("qwen-tts is an optional dependency")
-
+def _tiny_tts_config():
     from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSConfig
-    from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
-    from transformers import AutoConfig, AutoModelForTextToWaveform
-
-    assert int(transformers.__version__.split(".", maxsplit=1)[0]) >= 5
-    AutoConfig.register("qwen3_tts", Qwen3TTSConfig, exist_ok=True)
-    AutoModelForTextToWaveform.register(
-        Qwen3TTSConfig,
-        Qwen3TTSForConditionalGeneration,
-        exist_ok=True,
-    )
-    assert AutoConfig.for_model("qwen3_tts").__class__ is Qwen3TTSConfig
-    assert AutoModelForTextToWaveform._model_mapping[Qwen3TTSConfig] is Qwen3TTSForConditionalGeneration
 
     predictor = {
         "vocab_size": 32,
@@ -138,6 +86,63 @@ def test_qwen_tts_registers_and_runs_without_a_transformers_compatibility_layer(
         tts_eos_token_id=62,
     )
     config.speaker_encoder_config.dtype = torch.float32
+    return config
+
+
+def test_smoke_speaker_dimension_matches_model_config(tmp_path):
+    builder = _load_smoke_helper("create_dummy_qwen3_tts_grpo_data")
+    model_config_path = tmp_path / "config.json"
+    model_config_path.write_text(
+        json.dumps(
+            {
+                "talker_config": {"hidden_size": 128},
+                "speaker_encoder_config": {"enc_dim": 128},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert builder._speaker_dimension(model_config_path) == 128
+
+    model_config_path.write_text(
+        json.dumps(
+            {
+                "talker_config": {"hidden_size": 128},
+                "speaker_encoder_config": {"enc_dim": 1024},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="speaker encoder output must match"):
+        builder._speaker_dimension(model_config_path)
+
+
+def test_smoke_tiny_model_mrope_section_matches_head_dimension():
+    builder = _load_smoke_helper("build_qwen3_tts_tiny_random")
+
+    section = builder._scaled_mrope_section([24, 20, 20], head_dim=64)
+
+    assert section == [12, 10, 10]
+    assert sum(section) == 64 // 2
+
+
+def test_qwen_tts_registers_and_runs_without_a_transformers_compatibility_layer(monkeypatch):
+    import transformers
+    from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSConfig
+    from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
+    from transformers import AutoConfig, AutoModelForTextToWaveform
+
+    assert int(transformers.__version__.split(".", maxsplit=1)[0]) >= 5
+    AutoConfig.register("qwen3_tts", Qwen3TTSConfig, exist_ok=True)
+    AutoModelForTextToWaveform.register(
+        Qwen3TTSConfig,
+        Qwen3TTSForConditionalGeneration,
+        exist_ok=True,
+    )
+    assert AutoConfig.for_model("qwen3_tts").__class__ is Qwen3TTSConfig
+    assert AutoModelForTextToWaveform._model_mapping[Qwen3TTSConfig] is Qwen3TTSForConditionalGeneration
+
+    config = _tiny_tts_config()
     model = Qwen3TTSForConditionalGeneration(config)
     output = model.talker(
         inputs_embeds=torch.randn(2, 5, 8),
@@ -178,7 +183,7 @@ def test_qwen_tts_registers_and_runs_without_a_transformers_compatibility_layer(
         configured = Qwen3TTSTalkerAdapter.configure_model(
             model,
             SimpleNamespace(
-                use_remove_padding=False,
+                use_remove_padding=True,
                 override_config={"tts_spk_embed_path": str(speaker_path), "tts_language": "Auto"},
             ),
         )
@@ -188,3 +193,48 @@ def test_qwen_tts_registers_and_runs_without_a_transformers_compatibility_layer(
         assert any(not parameter.requires_grad for parameter in configured.parameters())
         assert configured.get_input_embeddings() is configured.talker.model.codec_embedding
         configured.config.save_pretrained(temp_path / "checkpoint_config")
+
+
+@pytest.mark.parametrize("num_samples", [1, 3])
+def test_packed_actor_logits_match_per_sample_forwards(tmp_path, num_samples):
+    from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
+
+    from verl_omni.pipelines.qwen3_tts.talker_training_adapter import Qwen3TTSTalkerAdapter
+
+    torch.manual_seed(0)
+    model = Qwen3TTSForConditionalGeneration(_tiny_tts_config()).eval()
+    speaker_path = tmp_path / "speaker.json"
+    speaker_path.write_text(json.dumps([0.1] * 8), encoding="utf-8")
+    module = Qwen3TTSTalkerAdapter.configure_model(
+        model,
+        SimpleNamespace(
+            use_remove_padding=True,
+            override_config={"tts_spk_embed_path": str(speaker_path), "tts_language": "Auto"},
+        ),
+    )
+    generator = torch.Generator().manual_seed(1)
+    texts = [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6, 7]), torch.tensor([8, 9, 10, 11, 12])]
+    codes = [torch.randint(1, 31, (frames, 16), generator=generator) for frames in (3, 5, 4)]
+    samples = list(zip(texts, codes, strict=True))[:num_samples]
+
+    def actor_logits(batch):
+        responses = [code[:, 0].tolist() for _, code in batch]
+        # One prompt token per sample followed by its codec-0 response, then one static pad row.
+        packed = [token for response in responses for token in (0, *response)] + [0]
+        return module(
+            input_ids=torch.tensor([packed]),
+            tts_text_ids=[text for text, _ in batch],
+            tts_audio_codes=[code for _, code in batch],
+            tts_sample_offsets=torch.tensor(list(accumulate((1 + len(r) for r in responses), initial=0))),
+            tts_prompt_lens=torch.ones(len(batch), dtype=torch.long),
+            tts_response_lens=torch.tensor([len(r) for r in responses]),
+        ).logits
+
+    packed = actor_logits(samples)
+    offsets = list(accumulate((1 + code.shape[0] for _, code in samples), initial=0))
+    for index, sample in enumerate(samples):
+        single = actor_logits([sample])
+        response_len = sample[1].shape[0]
+        torch.testing.assert_close(packed[0, offsets[index] : offsets[index] + response_len], single[0, :response_len])
+    assert packed.shape == (1, offsets[-1] + 1, 64)
+    assert packed[0, offsets[-1]].count_nonzero() == 0

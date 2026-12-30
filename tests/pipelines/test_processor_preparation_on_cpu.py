@@ -47,7 +47,7 @@ class TestProcessorPreparationHook:
         def import_external(_external_lib):
             DiffusionModelBase._registry[("_ExternalOverridePipeline", "flow_grpo")] = _ExternalModel
 
-        with patch("verl.utils.import_utils.import_external_libs", side_effect=import_external) as import_mock:
+        with patch("verl.utils.misc.import_utils.import_external_libs", side_effect=import_external) as import_mock:
             model_cls = DiffusionModelBase.get_class_by_name(
                 "_ExternalOverridePipeline",
                 "flow_grpo",
@@ -170,7 +170,7 @@ class TestProcessorPreparationHook:
             patch.object(runner, "add_reward_model_resource_pool"),
             patch.object(runner, "add_ref_policy_worker"),
             patch.object(runner, "init_resource_pool_mgr", side_effect=_StopAfterProcessor),
-            patch("verl_omni.utils.fs.resolve_model_local_dir", return_value=str(model_dir)),
+            patch("verl_omni.utils.misc.fs.resolve_model_local_dir", return_value=str(model_dir)),
             patch("verl.utils.hf_tokenizer", return_value="tokenizer"),
             patch("verl.utils.hf_processor", side_effect=_fake_hf_processor),
             pytest.raises(_StopAfterProcessor),

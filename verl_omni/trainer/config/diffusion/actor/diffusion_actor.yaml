@@ -56,7 +56,7 @@ diffusion_loss:
   # DiffusionNFT prediction-space reference MSE coefficient
   ref_kl_coef: 0.0
 
-  # DiffusionNFT minimum adaptive denominator for x0 reconstruction losses
+  # Floor for the DiffusionNFT reconstruction denominator and the PDMD student–teacher normalizer
   adaptive_weight_min: 1e-5
 
   # DPO inverse temperature for pairwise flow-matching preference loss
@@ -86,10 +86,31 @@ diffusion_loss:
   # AWM coefficient of the velocity-space KL toward the EMA (old) adapter
   awm_kl_coef: 0.1
 
-  # OmniNFT video loss weight
+  # DiffusionART multiplier on the unit-RMS guidance direction G(c)
+  art_guidance_gain: 1.0
+
+  # DiffusionART drift threshold delta above which outward updates are masked
+  art_mask_threshold: 1e-5
+
+  # DiffusionART reference-SDE noise level nu of the trust-region drift score
+  art_reference_noise_level: 0.8
+
+  # PDMD fresh-noise critic updates per student update
+  pdmd_critic_steps: 5
+
+  # PDMD fake-score adapter learning rate
+  pdmd_fake_score_lr: 1.0e-5
+
+  # PDMD residual projection denominator stabilizer
+  pdmd_projection_eps: 1.0e-8
+
+  # PDMD per-modality loss cap before weighting
+  pdmd_loss_clamp: 5.0
+
+  # OmniNFT and PDMD video loss weight
   video_weight: 1.0
 
-  # OmniNFT audio loss weight
+  # OmniNFT and PDMD audio loss weight
   audio_weight: 1.0
 
   # OmniNFT video prediction-space reference MSE coefficient
@@ -141,7 +162,7 @@ kl_loss_coef: 0.001
 # Whether to add a teacher-anchored distillation loss (online policy distillation)
 use_distill_loss: false
 
-# Distillation loss mode: distill_kl or distill_fm_mse
+# Distillation loss mode: distill_kl (distill_fm_mse works only as diffusion_loss.loss_mode)
 distill_loss_mode: distill_kl
 
 # Distillation loss coefficient

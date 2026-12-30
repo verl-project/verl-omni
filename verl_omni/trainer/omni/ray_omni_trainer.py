@@ -35,15 +35,14 @@ from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, should_save_ckpt_esi
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import marked_timer
-from verl.utils.fs import local_mkdir_safe
-from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
-from verl.utils.tracking import Tracking
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.logger.tracking import Tracking
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.fs import find_latest_ckpt_path, local_mkdir_safe, should_save_ckpt_esi
+from verl.utils.misc.py_functional import rename_dict
+from verl.utils.profiler import marked_timer
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_data_metrics_diffusion,
@@ -55,10 +54,10 @@ from verl_omni.trainer.omni.omni_algos import (
     get_omni_loss_fn,
 )
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
-from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.dataset.offline_mllm_dpo_dataset import get_batch_modality
-from verl_omni.utils.metrics_utils import GroupedMetricMean
-from verl_omni.utils.net_utils import worker_group_port_ranges
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.misc.config import resolve_lora_config
+from verl_omni.utils.misc.metrics_utils import GroupedMetricMean
 from verl_omni.workers.config import OmniModelConfig
 
 sys_logger = logging.getLogger(__name__)
@@ -407,6 +406,11 @@ class OmniDirectPreferenceRayTrainer:
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
+            if self.global_steps > 0 and self.global_steps % len(self.train_dataloader) == 0:
+                if "_iterator_finished" not in dataloader_state_dict:
+                    raise KeyError("Missing _iterator_finished in DataLoader state")
+                # The final batch can be checkpointed before TorchData observes StopIteration.
+                dataloader_state_dict["_iterator_finished"] = True
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
@@ -621,15 +625,21 @@ class OmniDirectPreferenceRayTrainer:
         self.checkpoint_manager.update_weights(self.global_steps)
 
         current_epoch = self.global_steps // len(self.train_dataloader)
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             tracking.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 self._shutdown_dataloaders()
                 return
 
+        if self.global_steps < self.total_training_steps:
+            self._train_loop(tracking, current_epoch)
+        self._shutdown_dataloaders()
+
+    def _train_loop(self, tracking: Tracking, current_epoch: int) -> None:
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
         self.global_steps += 1
         last_val_metrics = None
@@ -645,6 +655,10 @@ class OmniDirectPreferenceRayTrainer:
         meta_info = self._omni_dpo_meta_info()
 
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
+            sampler = self.train_dataloader.sampler
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+
             for batch_dict in self.train_dataloader:
                 if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
@@ -745,9 +759,7 @@ class OmniDirectPreferenceRayTrainer:
                         self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=True)
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
-                    self._shutdown_dataloaders()
                     return
 
                 if hasattr(self.train_dataset, "on_batch_end"):
                     self.train_dataset.on_batch_end(batch=batch)
-        self._shutdown_dataloaders()

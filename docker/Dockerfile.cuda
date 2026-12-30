@@ -5,7 +5,7 @@
 #
 # Override the verl pin (vllm/kernels versions come from the pyproject extras):
 #   docker build -f docker/Dockerfile.cuda -t verl-omni:gpu \
-#     --build-arg VERL_GIT_REF=2b4ed6826a39205838d0ca004bdd942334dbe4b6 .
+#     --build-arg VERL_GIT_REF=eb5e6920883b9936ad2eaacc03b95feb47e3ab5d .
 #
 # Build with dev extras (pytest, pre-commit, …):
 #   docker build -f docker/Dockerfile.cuda --target dev -t verl-omni:gpu-dev .
@@ -13,9 +13,8 @@
 # Run:
 #   docker run --gpus all --shm-size=16g -it verl-omni:gpu
 #
-# The base is pinned to CUDA 13.0.2 to match the cu130-pinned Python stack.
-# Bumping CUDA means changing the base image, the --torch-backend below, and
-# the pyproject pins together.
+# The base is pinned to CUDA 13.0.2 to match the PyPI torch wheels (CUDA 13.0 builds).
+# Bumping CUDA means changing the base image and the pyproject pins together.
 
 ARG UBUNTU_VERSION=22.04
 # Default: read from .github/verl_pin.txt at build time (override with VERL_GIT_REF).
@@ -26,7 +25,7 @@ FROM nvidia/cuda:13.0.2-cudnn-devel-ubuntu${UBUNTU_VERSION} AS base
 ARG DEBIAN_FRONTEND=noninteractive
 ARG VERL_GIT_REF
 
-# Python >= 3.10 (3.12 recommended), CUDA 13.0
+# Python >= 3.11 (3.12 recommended), CUDA 13.0
 ENV PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=0 \
@@ -55,9 +54,8 @@ COPY .github/verl_pin.txt ./.github/
 COPY verl_omni ./verl_omni
 
 # Step 1 — gpu extra (kernels, liger-kernel, cupy-cuda13x); vllm, vllm-omni and verl arrive via core deps.
-# cu130 is pinned for build determinism against the CUDA 13.0.2 base; `auto` would
-# depend on the build host's driver (install.md uses `auto` outside Docker).
-RUN uv pip install --torch-backend=cu130 ".[gpu]"
+# No --torch-backend: the cu130 index lacks the torchvision/torchaudio versions vLLM pins.
+RUN uv pip install ".[gpu]"
 
 # Step 2 — verl core dependency (from .github/verl_pin.txt, overridable via VERL_GIT_REF)
 RUN VERL_REF="${VERL_GIT_REF:-$(tr -d '[:space:]' < .github/verl_pin.txt)}" \
@@ -81,8 +79,9 @@ RUN uv pip install -e ".[dev]"
 FROM base AS ocr
 RUN uv pip install -e ".[ocr]"
 
-# Optional: VeOmni engine backend ("Optional engine backends")
+# Optional: VeOmni engine backend ("Optional engine backends"); fa2 supplies the flash-attn
+# its Thinker recipe defaults to (flash_attention_2).
 FROM base AS veomni
 RUN printf 'verl @ git+https://github.com/verl-project/verl.git@%s\n' "${VERL_GIT_REF:-$(cat .github/verl_pin.txt)}" \
-    | uv pip install --override - -e ".[veomni]" \
+    | uv pip install --override - -e ".[veomni,fa2]" \
     && uv pip install torchcodec librosa soundfile av audioread

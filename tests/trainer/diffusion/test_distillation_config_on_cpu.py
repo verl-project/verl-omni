@@ -133,7 +133,7 @@ class TestDistillationConfigComposition:
             return compose(config_name="diffusion_trainer", overrides=overrides)
 
     def test_default_composition_is_disabled(self):
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         cfg = self._compose([])
         config = omega_conf_to_dataclass(cfg.distillation)
@@ -141,7 +141,7 @@ class TestDistillationConfigComposition:
         assert config.enabled is False
 
     def test_cli_enable_with_teacher_path(self):
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         cfg = self._compose(
             [
@@ -156,7 +156,7 @@ class TestDistillationConfigComposition:
         assert config.nnodes == 0
 
     def test_cli_multi_teacher_entries(self):
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         cfg = self._compose(
             [

@@ -28,6 +28,7 @@ are the default; the v0 diffusion path (`main_diffusion.py`) is deprecated.
 | ------------------------------ | ------------------------------------------------------------------------ | -------------------------------- |
 | Loss / advantage estimator     | `register_diffusion_loss` / `register_diffusion_adv_est` in `trainer/diffusion/diffusion_algos.py`; `register_omni_loss` in `trainer/omni/omni_algos.py` | name, e.g. `flow_grpo` / `dpo` |
 | Model or rollout adapter       | `DiffusionModelBase.register` / `VllmOmniPipelineBase.register` / `OmniModelBase.register` in `pipelines/model_base.py` | (architecture, algorithm) / (architecture, stage) |
+| Training-engine behavior       | the existing engine's hooks — `DiffusionModelBase` for the diffusers FSDP engines, `OmniModelBase` for omni | a new engine class only for a new actor-batch / forward-pass contract (which policies the engine forwards and which it steps) or a new model topology; a new loss under an existing contract reuses the engine |
 | Agent-loop behavior            | the agent loop stays model-agnostic — prefer fixing or extending the existing worker(s) in `agent_loop/` over registering a new one | — |
 | Rollout engine                 | **vllm-omni only** — ask the maintainer before supporting another engine  | —                                |
 
@@ -35,15 +36,16 @@ are the default; the v0 diffusion path (`main_diffusion.py`) is deprecated.
 
 - **The shared core stays model- and algorithm-agnostic.** No model names, no
   model-specific branches or config in `trainer/`, `workers/`, or `agent_loop/`;
-  that specificity belongs in the model's pipeline package or behind a hook. Do not
-  touch `workers/engine_workers.py` unless the change is a concern common to all
-  algorithms.
+  that specificity belongs in the model's pipeline package or behind a hook. Edit
+  `workers/engine_workers.py` or `workers/omni_engine_workers.py` only for a concern common
+  to all algorithms, as a generic opt-in interface — default path unchanged, the capability
+  declared by the engine — landed in a PR of its own before the algorithm that uses it; a
+  generic fix belongs upstream in verl.
 - **Extend by registering, not by forking.** A new algorithm registers a loss /
   advantage estimator plus its pipeline adapter; it does not copy or subclass a
   trainer to specialize it for one model. Trainer classes in-tree exist for the modes
   the core supports — the v1 "mode hooks" in `trainer/diffusion/v1/trainer_base.py`
-  are the internal sync / separate-async mechanism, not a public extension API. A
-  change to shared code must say which models **and** algorithms exercise it.
+  are the internal sync / separate-async mechanism, not a public extension API.
 - **A genuine cross-cutting need is met by refactoring, not specializing — and the
   hook system stays minimal.** Reach first for an existing registry or adapter;
   only if none fits, add a narrow hook (hooks live in `verl_omni/pipelines/`)

@@ -19,12 +19,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+from safetensors import safe_open
 
 from ..architectures import NATIVE_TRANSFORMERS
 from ..base_model_merger import ExportPlan
 from ..diffusers_contract import (
     canonical_config_value,
     keeps_fp32,
+    strip_veomni_metadata,
     transformer_class,
     weight_files_with_index,
 )
@@ -93,16 +95,30 @@ def native_name(name: str) -> str:
 
 def source_schema(
     source_config_path: Path, native_root: Path
-) -> tuple[dict[str, tuple[int, ...]], tuple[str, ...], dict, dict[str, Path], dict[str, tuple[int, ...]]]:
+) -> tuple[
+    dict[str, tuple[int, ...]],
+    tuple[str, ...],
+    dict,
+    dict[str, Path],
+    dict[str, tuple[int, ...]],
+    bool,
+]:
     """Validate equivalent Diffusers/native H3 configs and derive both tensor schemas."""
     cls = transformer_class("MiniMaxH3Pipeline")
-    source_config = read_json(source_config_path)
+    native_class = NATIVE_TRANSFORMERS["MiniMaxH3Pipeline"]
+    raw_source_config = read_json(source_config_path)
     native_config = read_json(native_root / "config.json")
-    if (
-        source_config.get("_class_name") != cls.__name__
-        or native_config.get("_class_name") != NATIVE_TRANSFORMERS["MiniMaxH3Pipeline"]
-    ):
-        raise ValueError("MiniMax H3 requires a Diffusers actor config and native MiniMaxH3DiTModel base")
+    if native_config.get("_class_name") != native_class:
+        raise ValueError("MiniMax H3 requires a native MiniMaxH3DiTModel base")
+    native_source = raw_source_config.get("_class_name") == native_class or (
+        "_class_name" not in raw_source_config and raw_source_config.get("model_type") == native_class
+    )
+    if native_source:
+        return _native_source_schema(raw_source_config, native_config, native_root)
+
+    source_config = strip_veomni_metadata(raw_source_config, cls)
+    if source_config.get("_class_name") != cls.__name__:
+        raise ValueError("MiniMax H3 requires a Diffusers actor config or native MiniMaxH3DiTModel source")
     fields = set(inspect.signature(cls.__init__).parameters) - {"self"}
     if any(key not in fields and not key.startswith("_") for key in source_config):
         raise ValueError("Unrecognized MiniMax H3 actor config fields")
@@ -128,7 +144,74 @@ def source_schema(
 
     native_mapping = weight_files(native_root, "model.safetensors")
     native_shapes = weight_shapes(native_mapping)
-    return source_shapes, keep_fp32, source_config, native_mapping, native_shapes
+    return source_shapes, keep_fp32, source_config, native_mapping, native_shapes, False
+
+
+def _native_source_schema(
+    raw_source_config: dict, native_config: dict, native_root: Path
+) -> tuple[dict[str, tuple[int, ...]], tuple[str, ...], dict, Mapping[str, Path], dict[str, tuple[int, ...]], bool]:
+    hidden_size = raw_source_config.get("hidden_size")
+    if not isinstance(hidden_size, int):
+        raise ValueError("MiniMax H3 native source config is missing hidden_size")
+    for field in ("num_attention_heads", "attention_head_dim", "ffn_hidden_size", "rope_inv_freq_len"):
+        if not isinstance(raw_source_config.get(field), int):
+            raise ValueError(f"MiniMax H3 native source config is missing {field}")
+    for name in (*_SHARED_CONFIG_FIELDS, *_CONFIG_RENAMES.values()):
+        if name not in native_config:
+            if name in ("norm_eps", "qk_norm_eps", "final_norm_eps") and raw_source_config.get(name) is not None:
+                raise ValueError(f"MiniMax H3 native/base config is missing {name}")
+            continue
+        if canonical_config_value(native_config.get(name)) != canonical_config_value(raw_source_config.get(name)):
+            raise ValueError(f"MiniMax H3 native/base config mismatch: {name}")
+    if native_config.get("adaln_out_features") != 18 * hidden_size:
+        raise ValueError("MiniMax H3 native adaln_out_features mismatch")
+    if native_config.get("final_adaln_out_features") != 2 * hidden_size:
+        raise ValueError("MiniMax H3 native final_adaln_out_features mismatch")
+    native_mapping = weight_files(native_root, "model.safetensors")
+    native_shapes = weight_shapes(native_mapping)
+    if "rope.inv_freq" not in native_shapes:
+        raise ValueError("MiniMax H3 native base is missing rope.inv_freq")
+    if native_shapes["rope.inv_freq"] != (raw_source_config["rope_inv_freq_len"],):
+        raise ValueError("MiniMax H3 native base rope.inv_freq shape does not match the actor config")
+    rope_len = raw_source_config["rope_inv_freq_len"]
+    rope_theta = float(raw_source_config.get("rope_theta", 10000.0))
+    expected_rope = 1.0 / (rope_theta ** (torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
+    if not torch.equal(expected_rope, read_weight(native_mapping, "rope.inv_freq")):
+        raise ValueError("MiniMax H3 base rope.inv_freq conflicts with the actor config")
+    source_shapes = {key: shape for key, shape in native_shapes.items() if key != "rope.inv_freq"}
+    iteration_config = {
+        "num_attention_heads": raw_source_config.get("num_attention_heads"),
+        "attention_head_dim": raw_source_config.get("attention_head_dim"),
+        "ffn_dim": raw_source_config.get("ffn_hidden_size"),
+        "rope_freq_dim": raw_source_config.get("rope_inv_freq_len"),
+        "rope_theta": raw_source_config.get("rope_theta", 10000.0),
+    }
+    return source_shapes, (), iteration_config, native_mapping, native_shapes, True
+
+
+def _fp32_weight_keys(mapping: Mapping[str, Path]) -> set[str]:
+    keys = set()
+    for path in set(mapping.values()):
+        with safe_open(path, framework="pt", device="cpu") as archive:
+            for key in archive.keys():
+                if archive.get_slice(key).get_dtype() == "F32":
+                    keys.add(key)
+    return keys
+
+
+def _h3_source_fp32_keys(
+    source_shapes: Mapping[str, tuple[int, ...]],
+    keep_fp32: tuple[str, ...],
+    native_mapping: Mapping[str, Path],
+    native_source: bool,
+) -> set[str]:
+    if native_source:
+        return _fp32_weight_keys(native_mapping)
+    return {
+        target
+        for target, (_, names) in conversion_plan(source_shapes).items()
+        if any(keeps_fp32(name, keep_fp32) for name in names)
+    }
 
 
 def conversion_plan(source_shapes: Mapping[str, tuple[int, ...]]) -> dict[str, tuple[str, tuple[str, ...]]]:
@@ -163,9 +246,30 @@ def iter_native_weights(
     source_config: Mapping,
     native_mapping: Mapping[str, Path],
     tensor_for: Callable[[str], torch.Tensor],
+    native_source: bool = False,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Convert complete Diffusers H3 tensors to the native fused checkpoint layout."""
+    """Yield native MiniMax H3 tensors from a Diffusers or VeOmni-native actor checkpoint."""
+    if native_source:
+        if set(source_shapes) != set(native_shapes) - {"rope.inv_freq"}:
+            raise ValueError("MiniMax H3 native source schema does not match the native base")
+        for target in sorted(native_shapes):
+            if target == "rope.inv_freq":
+                value = read_weight(native_mapping, target)
+            else:
+                value = tensor_for(target)
+            value = value.contiguous()
+            if tuple(value.shape) != native_shapes[target]:
+                raise ValueError(f"MiniMax H3 native tensor shape mismatch: {target}")
+            yield target, value
+        return
+
     plan = conversion_plan(source_shapes)
+    if set(plan) | {"rope.inv_freq"} != set(native_shapes):
+        raise ValueError(
+            "MiniMax H3 conversion does not cover the native schema: "
+            f"missing={sorted(set(native_shapes) - set(plan) - {'rope.inv_freq'})[:8]}, "
+            f"unexpected={sorted(set(plan) - set(native_shapes))[:8]}"
+        )
     heads = int(source_config["num_attention_heads"])
     head_dim = int(source_config["attention_head_dim"])
     ff_half = int(source_config["ffn_dim"])
@@ -173,7 +277,8 @@ def iter_native_weights(
     rope_theta = float(source_config.get("rope_theta", 10000.0))
     for target in sorted(native_shapes):
         if target == "rope.inv_freq":
-            value = rope_theta ** (-(torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
+            # Same expression as Diffusers: theta ** -x rounds differently in float32.
+            value = 1.0 / (rope_theta ** (torch.arange(0, 2 * rope_len, 2, dtype=torch.float32) / (2 * rope_len)))
             if not torch.equal(value, read_weight(native_mapping, target)):
                 raise ValueError("MiniMax H3 base rope.inv_freq conflicts with the actor config")
         else:
@@ -207,25 +312,29 @@ def plan_native_export(
 ) -> ExportPlan:
     """Plan one native MiniMax H3 publication without opening rank files."""
     check_native_pipeline(base)
-    source_shapes, keep_fp32, source_config, native_mapping, native_shapes = source_schema(
+    source_shapes, keep_fp32, source_config, native_mapping, native_shapes, native_source = source_schema(
         source_config_path, model_root
     )
-    plan = conversion_plan(source_shapes)
-    if set(plan) | {"rope.inv_freq"} != set(native_shapes):
-        raise ValueError(
-            "MiniMax H3 conversion does not cover the native schema: "
-            f"missing={sorted(set(native_shapes) - set(plan) - {'rope.inv_freq'})[:8]}, "
-            f"unexpected={sorted(set(plan) - set(native_shapes))[:8]}"
-        )
-    fp32_keys = frozenset(
-        target for target, (_, names) in plan.items() if any(keeps_fp32(name, keep_fp32) for name in names)
-    )
+    if native_source:
+        if set(source_shapes) != set(native_shapes) - {"rope.inv_freq"}:
+            raise ValueError("MiniMax H3 native source schema does not match the native base")
+    else:
+        plan = conversion_plan(source_shapes)
+        if set(plan) | {"rope.inv_freq"} != set(native_shapes):
+            raise ValueError(
+                "MiniMax H3 conversion does not cover the native schema: "
+                f"missing={sorted(set(native_shapes) - set(plan) - {'rope.inv_freq'})[:8]}, "
+                f"unexpected={sorted(set(plan) - set(native_shapes))[:8]}"
+            )
+    fp32_keys = frozenset(_h3_source_fp32_keys(source_shapes, keep_fp32, native_mapping, native_source))
 
     def weights():
         with merger.schema_tensors(source_shapes, lora_metadata) as (tensor_for, lora_plan):
             if lora_plan is not None and not lora_plan.sources:
                 raise ValueError("LoRA-only checkpoints cannot be fused into a native MiniMax H3 pipeline")
-            yield from iter_native_weights(native_shapes, source_shapes, source_config, native_mapping, tensor_for)
+            yield from iter_native_weights(
+                native_shapes, source_shapes, source_config, native_mapping, tensor_for, native_source
+            )
 
     return ExportPlan(
         artifact_type="minimax_h3_pipeline",

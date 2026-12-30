@@ -1,6 +1,6 @@
 # Experimental FSDP2 reward model design
 
-Last updated: 11/13/2026.
+Last updated: 12/21/2026.
 
 This design document is for developers maintaining reward execution, placement and lifecycle management.
 FSDP2 reward-model support is experimental; its current scope and lifecycle guarantees are described below.
@@ -9,12 +9,14 @@ For scorer configuration and the inference/scoring contract, see [Named Reward M
 
 ## Supported deployment
 
-The initial adapter supports pretrained PickScore with float32 inference, one node and one dedicated two-GPU
-reward pool. It requires synchronous V1 diffusion training, one scoring facade and required reward terms.
-Streaming, shared-GPU phase scheduling, additional adapters and trainable reward parameters are separate integrations.
+The adapters support frozen PickScore and CLIPScore with float32 inference, one node and one dedicated GPU
+reward pool. It requires synchronous V1 diffusion training, one scoring facade per replica and required reward terms.
+Streaming, shared-GPU phase scheduling and trainable reward parameters are separate integrations.
 
 `placement.replica_groups: [[0, 1]]` selects one logical replica with two ordered ranks in the parent reward pool.
-Both indices must identify distinct GPU bundles. Flat `placement.devices` continues to select complete model replicas.
+For two replicas, set `n_gpus_per_node: 4` and `replica_groups: [[3, 1], [0, 2]]`. Each pair runs an independent
+process group. All indices must be distinct across groups. The dispatcher restores sample order across replicas.
+Flat `placement.devices` continues to select complete model replicas.
 An omitted or null `fsdp` uses default deadlines for replica groups and leaves flat placement unchanged.
 
 ```yaml
@@ -52,6 +54,12 @@ reward:
       required: true
 ```
 
+For CLIPScore, use the CLIP checkpoint as `model_path` and set `executor.model` to
+`verl_omni.utils.reward_score.scorers.clipscore:CLIPScoreScorer`. Use
+`pkg://verl_omni.utils.reward_score.scorers.clipscore` and `compute_score_clipscore_batched` for the required term.
+The processor defaults to the checkpoint directory. The existing scorer batches requests and applies
+`scale_factor * max(cosine, 0)`, with a default scale of 2.5.
+
 The checkpoint must remain immutable across load/unload cycles. Both deadlines must be finite and positive.
 The diffusion entrypoint rejects unsupported placement, executor and trainer settings before selecting the V1 or
 legacy trainer and before allocating actors.
@@ -61,29 +69,33 @@ legacy trainer and before allocating actors.
 ```mermaid
 flowchart LR
     dispatcher[Named reward dispatcher] --> owner[Deployment owner]
-    owner --> facade[CPU scoring facade]
-    facade --> rank0[FSDP2 rank 0]
-    facade --> rank1[FSDP2 rank 1]
+    owner --> a[CPU scoring facade 0]
+    owner --> b[CPU scoring facade 1]
+    a --> a0[Replica 0, rank 0]
+    a --> a1[Replica 0, rank 1]
+    b --> b0[Replica 1, rank 0]
+    b --> b1[Replica 1, rank 1]
 ```
 
-The facade presents one logical scoring worker to the existing dispatcher. It serializes complete batches across
-the rank pair, so both ranks enter the same collective sequence. Each rank executes the same preprocessed inputs;
-only rank zero publishes raw features. Existing reward functions retain score calculation and weighting.
+Each replica has its own CPU scoring facade and two FSDP2 ranks. The dispatcher splits the batch across
+replicas and restores the original sample order. Each facade serializes requests for its rank pair so both
+ranks run the same collectives on the same inputs. Only rank zero in each pair returns raw features.
+The reward functions compute and weight the scores.
 
 The rank adapter uses the existing FSDP2 loading utilities and DTensor parameters. CLIP feature methods run inside
 one managed forward boundary; root parameters are explicitly reshared after inference. Wake reloads the immutable
 checkpoint. Sleep waits for accepted scoring to finish, then releases weights on both ranks.
 
-The deployment owner retains rank handles and records the facade before its readiness RPC. This lets construction
-rollback terminate actors even when the facade constructor or readiness check fails.
+The deployment owner tracks all ranks and registers each facade before checking its readiness.
+If any replica fails to start, the owner shuts down all facades and ranks created so far.
 
 ## Failure and shutdown contract
 
-A rank error, timeout, partial submission or facade failure invalidates the whole replica. Cleanup attempts the
-facade and both ranks even if one termination fails. A definite actor-death response is required for success;
+A rank error, timeout, partial submission or facade failure invalidates the whole deployment. Cleanup attempts every
+facade and rank even if one termination fails. A definite actor-death response is required for success;
 temporary unavailability and timeout remain cleanup failures. Primary and cleanup errors are preserved together.
 Rank termination probes use Ray's built-in readiness RPC, which remains valid after process-group teardown.
-The failed replica is not retried or reused.
+The owner never retries a failed request or reuses any replica from the failed deployment.
 
 Concurrent close callers wait for the same owned termination to settle and observe its retained error. Cancelling
 a caller does not release accepted work early. Waiting for the termination lock runs outside the event loop.

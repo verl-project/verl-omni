@@ -1,6 +1,6 @@
 # FlowDPPO Trainer
 
-Last updated: 10/12/2026
+Last updated: 12/18/2026
 
 This example shows how to post-train `Qwen-Image` with Flow-DPPO on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
@@ -25,9 +25,10 @@ Obtain the raw OCR dataset from the original Flow-GRPO repository:
 Place the raw dataset under `$WORKSPACE/data/ocr` (where `WORKSPACE` defaults to `$HOME`), then preprocess it into parquet files:
 
 ```bash
+export WORKSPACE=${WORKSPACE:-$HOME}
 python3 examples/flowgrpo_trainer/data_process/qwenimage_ocr.py \
-  --input_dir $WORKSPACE/data/ocr \
-  --output_dir $WORKSPACE/data/ocr/qwen_image
+  --input_dir "$WORKSPACE/data/ocr" \
+  --output_dir "$WORKSPACE/data/ocr/qwen_image"
 ```
 
 This produces:
@@ -43,7 +44,8 @@ This produces:
 
 ## Run training
 
-Launch the example from the repository root:
+Launch the example from the repository root. The legacy v0 script is
+**deprecated** (a `DeprecationWarning` is emitted at launch):
 
 ```bash
 bash examples/flowdppo_trainer/qwen_image/run_qwen_image_ocr_lora.sh
@@ -55,7 +57,7 @@ For the V1 `sync` trainer, use the matching recipe:
 bash examples/flowdppo_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
 ```
 
-The V1 recipe keeps the V0 Flow-DPPO loss, SDE, LoRA, reward, and batch settings. It uses `main_diffusion_v1`, `model.algorithm=flow_grpo`, and `trainer.v1.trainer_mode=sync`. Set `NUM_GPUS_ACTOR_ROLLOUT_REWARD`, `ROLLOUT_TP`, and `REWARD_TP` for a different GPU layout; for example, `8`, `2`, and `4` respectively.
+The V1 recipe keeps the V0 Flow-DPPO loss, SDE, LoRA, OCR reward model, and batch settings. It uses `main_diffusion_v1`, `model.algorithm=flow_grpo`, and `trainer.v1.trainer_mode=sync`, and wires the reward through the named-model path instead of `reward.custom_reward_function.*`: `reward.reward_model.enable=False`, `reward.reward_manager.name=MultiVisualRewardManager`, `+reward.models.ocr.*` for the engine deployment and `+reward.reward_functions.ocr.*` for the score term. Set `NUM_GPUS_ACTOR_ROLLOUT_REWARD`, `ROLLOUT_TP`, and `REWARD_TP` for a different GPU layout; for example, `8`, `2`, and `4` respectively.
 
 The script accepts normal Hydra overrides after the command:
 
