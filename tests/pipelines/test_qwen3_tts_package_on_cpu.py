@@ -243,6 +243,7 @@ def test_packed_actor_logits_match_per_sample_forwards(tmp_path, num_samples):
 def test_offline_qwen3_tts_builder_produces_loadable_16_codebook_checkpoint(tmp_path, monkeypatch):
     """Offline builder must satisfy qwen_tts, verl_omni, and vllm_omni contracts with zero Hub traffic."""
     import huggingface_hub
+    import transformers.utils.hub as transformers_hub
     from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
     from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Model
     from transformers import AutoFeatureExtractor, AutoTokenizer
@@ -267,8 +268,15 @@ def test_offline_qwen3_tts_builder_produces_loadable_16_codebook_checkpoint(tmp_
     def _forbid_hub(*args, **kwargs):
         raise AssertionError("Offline Qwen3-TTS builder must not contact Hugging Face Hub.")
 
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", _forbid_hub)
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _forbid_hub)
+    for target, attr in (
+        (huggingface_hub, "snapshot_download"),
+        (huggingface_hub, "hf_hub_download"),
+        (huggingface_hub.HfApi, "snapshot_download"),
+        (huggingface_hub.HfApi, "hf_hub_download"),
+        (transformers_hub, "snapshot_download"),
+        (transformers_hub, "hf_hub_download"),
+    ):
+        monkeypatch.setattr(target, attr, _forbid_hub)
 
     builder = _load_smoke_helper("build_qwen3_tts_tiny_random")
     data_helper = _load_smoke_helper("create_dummy_qwen3_tts_grpo_data")

@@ -95,6 +95,12 @@ git_clone_fresh() {
         echo "Refusing to clean unsafe clone destination: ${dest}" >&2
         return 2
     }
+    if [[ -e "${dest}" || -L "${dest}" ]] && {
+        [[ -L "${dest}" || ! -d "${dest}" ]] || [[ -n "$(ls -A -- "${dest}")" ]]
+    }; then
+        echo "Refusing to replace existing clone destination: ${dest}" >&2
+        return 2
+    fi
     bash "${RETRY_HELPER}" bash -c 'rm -rf -- "$1" && shift && git clone "$@"' _ "${dest}" "$@"
 }
 

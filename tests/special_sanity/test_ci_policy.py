@@ -1482,3 +1482,19 @@ def test_remaining_workflows_and_npu_sync_retry_transient_network_failures(tmp_p
         assert unsafe_res.returncode == 2
         assert "Refusing to clean unsafe clone destination" in unsafe_res.stderr
         assert outside.is_dir()
+
+    worktree_dir = src_root / "verl"
+    worktree_dir.mkdir()
+    (worktree_dir / ".git").write_text("gitdir: /tmp/worktree\n", encoding="utf-8")
+    existing_file = src_root / "existing_file"
+    existing_file.write_text("keep\n", encoding="utf-8")
+    for existing_dest in (worktree_dir, existing_file):
+        existing_harness = (
+            f'set -euo pipefail\nSRC_ROOT="{src_root}"\nRETRY_HELPER="{helper_copy}"\n{clone_fn}\n'
+            f'git_clone_fresh "{existing_dest}" https://example.invalid/verl.git "{existing_dest}"\n'
+        )
+        existing_res = subprocess.run(["bash", "-c", existing_harness], env=base_env, capture_output=True, text=True)
+        assert existing_res.returncode == 2
+        assert "Refusing to replace existing clone destination" in existing_res.stderr
+    assert (worktree_dir / ".git").read_text(encoding="utf-8") == "gitdir: /tmp/worktree\n"
+    assert existing_file.read_text(encoding="utf-8") == "keep\n"
