@@ -248,6 +248,8 @@ def _validate_offline_distillation(config, enabled: bool, method: str) -> None:
         raise ValueError(
             f"{method.upper()} uses the frozen base checkpoint as its teacher; set distillation.enabled=false."
         )
+    if config.trainer.get("rollout_data_dir"):
+        raise ValueError("Offline distillation has no rollouts to dump; set trainer.rollout_data_dir=null.")
     if bool(config.trainer.get("val_only", False)):
         raise ValueError(
             "Offline actor-only distillation has no online rollout server; "

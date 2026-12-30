@@ -113,6 +113,20 @@ class TestOfflineDistillationConfigAndValidation:
         with pytest.raises(ValueError):
             DiffusionDMDConfig(**kwargs)
 
+    @pytest.mark.parametrize(
+        "weights,match",
+        [
+            ({"video_weight": -1.0}, "video_weight"),
+            ({"audio_weight": float("nan")}, "audio_weight"),
+            ({"video_weight": float("inf")}, "video_weight"),
+            ({"audio_weight": True}, "audio_weight"),
+            ({"video_weight": 0.0, "audio_weight": 0.0}, "positive"),
+        ],
+    )
+    def test_dmd2_rejects_invalid_modality_weights(self, weights, match):
+        with pytest.raises(ValueError, match=match):
+            DiffusionLossConfig(loss_mode="dmd2", **weights)
+
     def test_offline_distillation_validates_without_online_rollout_window(self):
         cfg = compose_cfg(OFFLINE_DMD2)
         validate_config(cfg)
@@ -140,6 +154,7 @@ class TestOfflineDistillationConfigAndValidation:
         [
             (["distillation.enabled=true", "distillation.teacher_models.teacher_model.model_path=/t"], "enabled=false"),
             (["trainer.val_only=true"], "val_only|no online rollout server"),
+            (["trainer.rollout_data_dir=/tmp/rollouts"], "trainer.rollout_data_dir"),
             (["actor_rollout_ref.actor.ppo_epochs=2"], "ppo_epochs=1"),
             (["data.train_batch_size=8"], "train_batch_size"),
             (["actor_rollout_ref.model.algorithm=flow_grpo"], "model.algorithm"),
@@ -179,6 +194,8 @@ class TestOfflineDistillationTrainerLifecycle:
                 "actor_rollout_ref.actor.optim.lr=5e-5",
                 "dmd.student_lr=1e-5",
                 "dmd.max_grad_norm=0.5",
+                "reward.reward_model.enable=true",
+                "reward.reward_model.enable_resource_pool=true",
             ]
         )
         trainer = PolicyGradientDiffusionTrainerV1Sync(cfg)
@@ -193,7 +210,8 @@ class TestOfflineDistillationTrainerLifecycle:
 
         trainer._init_resource_pool_mgr()
         assert set(trainer.role_worker_mapping.keys()) == {Role.Actor}
-        assert trainer.mapping[Role.Actor] == "global_pool"
+        assert trainer.mapping == {Role.Actor: "global_pool"}
+        assert trainer.resource_pool_manager.resource_pool_spec == {"global_pool": [2]}
 
     def test_student_lr_null_preserves_actor_optim_lr(self):
         from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
@@ -299,9 +317,16 @@ class TestOfflineDistillationTrainerLifecycle:
         resumed = PolicyGradientDiffusionTrainerV1Sync(cfg)
         resumed.init_tokenizer()
         resumed._init_dataloader()
-        resumed.train_dataloader.load_state_dict(torch.load(data_ckpt, weights_only=False))
+        resumed.actor_rollout_wg = Mock()
+        resumed._load_checkpoint()
+        assert resumed.global_steps == 1
+        resumed._restore_dataloader_state()
         second = resumed._next_offline_batch()
         assert second.batch["prompt_id"].tolist() == [4, 5, 6, 7]
+
+        data_ckpt.unlink()
+        with pytest.raises(FileNotFoundError, match="global_step_1/data.pt"):
+            resumed._restore_dataloader_state()
 
 
 class TestDualModalityDMDLoss:
@@ -362,6 +387,22 @@ class TestDualModalityDMDLoss:
             self._batch(2, "student"),
         )
         torch.testing.assert_close(loss, 1.5 * single_v + 0.5 * single_a)
+
+    def test_zero_audio_weight_excludes_audio_from_student_loss(self):
+        video = torch.ones(1, 2, requires_grad=True)
+        audio = torch.ones(1, 2, requires_grad=True)
+        result = DMDLoss()(
+            config=self._actor(audio_weight=0.0),
+            model_output={
+                "generated_x0": (video, audio),
+                "teacher_x0": (torch.zeros_like(video), torch.zeros_like(audio)),
+                "fake_x0": (video.detach(), audio.detach()),
+            },
+            data=self._batch(1),
+        )
+        result.loss.backward()
+        assert video.grad.abs().sum() > 0
+        torch.testing.assert_close(audio.grad, torch.zeros_like(audio))
 
     def test_dual_modality_fake_score_respects_weights_and_masks(self):
         pred_v = torch.ones(2, 2, requires_grad=True)

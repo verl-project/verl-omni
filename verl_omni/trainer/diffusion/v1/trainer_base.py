@@ -580,6 +580,11 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             if os.path.exists(dataloader_path):
                 self.train_dataloader.load_state_dict(torch.load(dataloader_path, weights_only=False))
                 self._offline_train_iter = None
+            elif self._is_offline_distillation:
+                raise FileNotFoundError(
+                    f"Cannot resume offline distillation without {dataloader_path}. "
+                    "Restore the dataloader state or set trainer.resume_mode=disable to start over."
+                )
 
     def fit(self, streaming_dataloader=None) -> None:
         """Run the v1 training loop, mirroring upstream ``PPOTrainer.fit``."""
@@ -688,12 +693,11 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                     ):
                         self.curr_step_profile = True
 
-                rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-                rollout_data_save_freq = self.config.trainer.get("rollout_data_save_freq", 1)
-                if rollout_data_dir and rollout_data_save_freq > 0 and self.global_steps % rollout_data_save_freq == 0:
-                    self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
-
                 if batch.keys:
+                    rollout_data_dir = self.config.trainer.get("rollout_data_dir")
+                    save_freq = self.config.trainer.get("rollout_data_save_freq", 1)
+                    if rollout_data_dir and save_freq > 0 and self.global_steps % save_freq == 0:
+                        self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
                     tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
                 self._clear_composite_ar_rows_for_step(batch)
                 sidecar = getattr(self, "_step_sidecar", None)
@@ -1419,7 +1423,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     def _init_resource_pool_mgr(self):
         self.role_worker_mapping = {}
         self.mapping = {}
-        if getattr(self, "_is_offline_distillation", False):
+        offline = getattr(self, "_is_offline_distillation", False)
+        if offline:
             role = Role.Actor
         else:
             role = Role.ActorRolloutRef if self.use_reference_policy and not self.ref_in_actor else Role.ActorRollout
@@ -1429,18 +1434,15 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         global_pool_id = "global_pool"
         resource_pool_spec = {global_pool_id: [self.config.trainer.n_gpus_per_node] * self.config.trainer.nnodes}
 
-        if reward_role_required(self.config) and reward_pool_is_separate(self.config):
-            reward_gpus = self.config.reward.reward_model.n_gpus_per_node
-            reward_nnodes = self.config.reward.reward_model.nnodes
-            reward_pool = [reward_gpus] * reward_nnodes
-            resource_pool_spec["reward_pool"] = reward_pool
-            self.mapping[Role.RewardModel] = "reward_pool"
-        else:
-            if reward_role_required(self.config):
-                self.config.reward.reward_model.nnodes = self.config.trainer.nnodes
-                self.config.reward.reward_model.n_gpus_per_node = self.config.trainer.n_gpus_per_node
-            if reward_role_required(self.config):
-                self.mapping[Role.RewardModel] = "global_pool"
+        if not offline and reward_role_required(self.config):
+            reward_model = self.config.reward.reward_model
+            if reward_pool_is_separate(self.config):
+                resource_pool_spec["reward_pool"] = [reward_model.n_gpus_per_node] * reward_model.nnodes
+                self.mapping[Role.RewardModel] = "reward_pool"
+            else:
+                reward_model.nnodes = self.config.trainer.nnodes
+                reward_model.n_gpus_per_node = self.config.trainer.n_gpus_per_node
+                self.mapping[Role.RewardModel] = global_pool_id
 
         if self.use_teacher_policy and self.distillation_config.nnodes > 0:
             if self.distillation_config.n_gpus_per_node <= 0:

@@ -360,7 +360,7 @@ class TestDiffusionModelConfigPolicyAdapters:
                 overrides=[
                     f"path={model_dir}",
                     f"tokenizer_path={model_dir}",
-                    "+load_tokenizer=false",
+                    "load_tokenizer=false",
                     "attn_backend=native",
                     'policy_state_adapters=["default","old"]',
                 ],
@@ -390,7 +390,7 @@ class TestDiffusionModelConfigPolicyAdapters:
                 overrides=[
                     f"path={model_dir}",
                     f"tokenizer_path={model_dir}",
-                    "+load_tokenizer=false",
+                    "load_tokenizer=false",
                     "attn_backend=native",
                     "algorithm=dual_grpo",
                     "lora_rank=8",
@@ -424,7 +424,7 @@ class TestDiffusionModelConfigPolicyAdapters:
                 overrides=[
                     f"path={model_dir}",
                     f"tokenizer_path={model_dir}",
-                    "+load_tokenizer=false",
+                    "load_tokenizer=false",
                     "attn_backend=native",
                     "algorithm=diffusion_nft",
                     "lora_rank=8",

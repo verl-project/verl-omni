@@ -119,7 +119,17 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"awm_kl_coef must be non-negative, got {self.awm_kl_coef}.")
         if self.loss_mode == "pdmd":
             self._validate_pdmd()
+        elif self.loss_mode == "dmd2":
+            self._validate_dmd2()
         self._validate_art()
+
+    def _validate_dmd2(self) -> None:
+        for key in ("video_weight", "audio_weight"):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{key} must be finite and non-negative.")
+        if self.video_weight == self.audio_weight == 0:
+            raise ValueError("DMD2 requires at least one positive video_weight or audio_weight.")
 
     def _validate_pdmd(self) -> None:
         if type(self.pdmd_critic_steps) is not int or self.pdmd_critic_steps < 1:
