@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/24/2026
+Last updated: 12/30/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -180,6 +180,7 @@ contributing/editing-agent-instructions.md
 contributing/ci_cd.md
 contributing/pr_lint_checks.md
 contributing/testing_guide.md
+contributing/testing_a_new_model.md
 contributing/integrating_prompt_embedding_cache.md
 contributing/integrating_an_omni_model.md
 contributing/integrating_a_diffusion_model.md
