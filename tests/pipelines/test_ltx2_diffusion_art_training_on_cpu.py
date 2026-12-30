@@ -367,4 +367,5 @@ def test_nft_engine_runs_the_joint_forward_and_the_per_modality_loss(monkeypatch
     assert engine.module.weights["current"].grad.abs().item() > 0
     assert engine.module.weights["old"].grad is None
     engine.disable_adapter.assert_not_called()
-    engine._set_adapter.assert_called_once_with("default")
+    engine._set_adapter.assert_not_called()
+    assert engine.module.active == "current"

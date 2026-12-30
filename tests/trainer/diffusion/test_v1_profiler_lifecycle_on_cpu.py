@@ -24,7 +24,7 @@ from verl_omni.trainer.diffusion.v1 import trainer_base, trainer_colocate_async,
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
-from verl_omni.utils.nsight import GpuMetricsProfiler
+from verl_omni.trainer.utils.nsight import GpuMetricsProfiler
 
 
 def make_trainer(
@@ -72,7 +72,7 @@ def make_trainer(
             profiler_start=lambda: events.append(("controller", "start", trainer.global_steps)),
             profiler_stop=lambda: events.append(("controller", "stop", trainer.global_steps)),
         )
-        monkeypatch.setattr("verl_omni.utils.nsight.get_platform", lambda: platform)
+        monkeypatch.setattr("verl_omni.trainer.utils.nsight.get_platform", lambda: platform)
         if controller:
             profiler.global_tool_config.nsys.controller_nsight_options = {"capture-range": "cudaProfilerApi"}
         if gpu_metrics:

@@ -74,11 +74,11 @@ from verl_omni.pipelines.utils import (
     prepare_model_inputs,
     prepare_noisy_latents,
 )
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
-from verl_omni.utils.fsdp_utils import apply_fsdp2
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
+from verl_omni.workers.engine.fsdp.diffusion_compile import _maybe_compile_repeated_blocks
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
@@ -1897,7 +1897,7 @@ class CompositeARFSDPEngineWithLMHead(FSDPEngineWithLMHead):
 
         verl's ``FSDPEngine._build_fsdp_module`` calls upstream
         ``verl.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2`` without ``ignored_names``. For FSDP2
-        we temporarily point that call at ``verl_omni.utils.fsdp_utils.apply_fsdp2``
+        we temporarily point that call at ``verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2``
         with names from ``DiffusionModelARBase.get_fsdp_ignored_module_names``.
         FSDP1 keeps the parent path unchanged.
         """
@@ -1911,7 +1911,7 @@ class CompositeARFSDPEngineWithLMHead(FSDPEngineWithLMHead):
 
         import verl.workers.engine.fsdp.transformer_impl as transformer_impl
 
-        from verl_omni.utils.fsdp_utils import apply_fsdp2 as omni_apply_fsdp2
+        from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2 as omni_apply_fsdp2
 
         def apply_fsdp2_with_ignored(model, fsdp_kwargs, config):
             return omni_apply_fsdp2(model, fsdp_kwargs, config, ignored_names=ignored_names)

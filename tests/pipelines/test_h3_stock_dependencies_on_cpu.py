@@ -198,7 +198,7 @@ def test_layered_collection_keeps_native_prefix(monkeypatch):
     import verl.utils.distributed.device as device_utils
     from torch.distributed.fsdp import FullyShardedDataParallel
 
-    import verl_omni.utils.fsdp_utils as fsdp_utils
+    import verl_omni.workers.engine.fsdp.utils.fsdp_utils as fsdp_utils
 
     engine = engine_for(tiny_model())
     model = engine.module
