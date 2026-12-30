@@ -165,7 +165,7 @@ def _check_skip_conflicts(config: DictConfig) -> None:
                 "omni_skip.old_log_prob conflicts with trainer.reuse_proximal_anchor: the rows anchored by the "
                 "training forward never reach the stage. Disable one."
             )
-        from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
+        from verl_omni.trainer.config.algorithm import skip_old_log_prob
 
         if skip_old_log_prob(config):
             raise ValueError(

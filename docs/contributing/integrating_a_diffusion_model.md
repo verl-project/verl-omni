@@ -282,7 +282,7 @@ code — the answers determine every helper you need:
 
 Anything model-specific belongs inside the model's own package;
 anything reusable belongs in
-[`pipelines/utils.py`](../../verl_omni/pipelines/utils.py)
+[`workers/utils/diffusion.py`](../../verl_omni/workers/utils/diffusion.py)
 (training dispatch),
 [`pipelines/request_batch.py`](../../verl_omni/pipelines/request_batch.py)
 (request-level batching collate/split), or
@@ -630,7 +630,7 @@ declaration is replaced by named artifacts, with `representation` and `layout`
 added to `MediaSpec`:
 
 ```python
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 @VllmOmniPipelineBase.register("MyModelPipeline", algorithm="flow_grpo")
 class MyModelPipelineWithLogProb(MyModelPipeline):
@@ -656,7 +656,7 @@ class MyModelPipelineWithLogProb(MyModelPipeline):
 - Subclasses inherit the declaration when they use the same output contract.
 
 Every registered diffusion adapter declares named artifacts; see
-[`rollout_media.py`](../../verl_omni/pipelines/rollout_media.py) and
+[`rollout_media.py`](../../verl_omni/protocol/rollout_media.py) and
 `test_every_registered_vllm_rollout_adapter_declares_or_inherits_io_spec` in
 `test_pipeline_registry_contracts_on_cpu.py`.
 
@@ -840,7 +840,7 @@ to set them in your script.
 If you are copy-pasting more than a few lines from another model's
 adapter, prefer one of:
 
-- Extending [`pipelines/utils.py`](../../verl_omni/pipelines/utils.py)
+- Extending [`workers/utils/diffusion.py`](../../verl_omni/workers/utils/diffusion.py)
   with a generic helper.
 - Adding a method to `DiffusionModelBase` or `VllmOmniPipelineBase` so
   future models do not re-discover the contract.

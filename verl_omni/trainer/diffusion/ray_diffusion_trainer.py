@@ -52,7 +52,7 @@ from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     previews_from_batch,
     resolve_batch_media_kind,
     resolve_is_video,
@@ -60,6 +60,7 @@ from verl_omni.pipelines.rollout_media import (
     validate_visual_media_batch_rank,
 )
 from verl_omni.trainer.config import DiffusionAlgoConfig
+from verl_omni.trainer.config.algorithm import skip_old_log_prob
 from verl_omni.trainer.diffusion.diffusion_algos import (
     ESTIMATOR_FIELDS_REGISTRY,
     compute_flow_grpo_outcome_advantage,
@@ -74,11 +75,9 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_timing_metrics_diffusion,
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
-    NoOpCheckpointManager,
     _to_diffusion_worker_tensordict,
     extract_reward,
     old_policy_decay,
-    skip_old_log_prob,
     track_nonfinite_grad_streak,
 )
 from verl_omni.trainer.diffusion.rollout_correction import (
@@ -88,6 +87,7 @@ from verl_omni.trainer.diffusion.rollout_correction import (
     rollout_correction_enabled,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
+from verl_omni.trainer.utils.checkpoint import NoOpCheckpointManager
 from verl_omni.trainer.utils.nsight import ControllerNsightProfiler
 from verl_omni.trainer.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.distributed.determinism import determinism_generator

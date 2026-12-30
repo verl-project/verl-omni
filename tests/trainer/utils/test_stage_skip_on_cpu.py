@@ -279,9 +279,9 @@ def test_advantage_supported_for_v1_policy_gradient(tmp_path, reset_skip_manager
 
 
 def test_old_log_prob_inert_when_loss_reads_no_log_probs(tmp_path, reset_skip_manager, monkeypatch):
-    from verl_omni.trainer.diffusion import diffusion_trainer_utils
+    from verl_omni.trainer.config import algorithm
 
-    monkeypatch.setattr(diffusion_trainer_utils, "skip_old_log_prob", lambda config: True)
+    monkeypatch.setattr(algorithm, "skip_old_log_prob", lambda config: True)
     config = make_config(tmp_path)
     enable_stage(config, "old_log_prob", steps=[1])
     with pytest.raises(ValueError, match="inert"):

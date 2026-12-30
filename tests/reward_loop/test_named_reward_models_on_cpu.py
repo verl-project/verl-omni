@@ -28,7 +28,7 @@ from omegaconf import OmegaConf
 from verl.protocol import DataProto
 from verl.trainer.ppo.metric_utils import process_validation_metrics
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.reward_loop import reward_model as reward_model_module
 from verl_omni.reward_loop import reward_model_executor as executor_module
 from verl_omni.reward_loop.reward_loop import (

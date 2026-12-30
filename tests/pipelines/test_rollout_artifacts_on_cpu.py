@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from verl_omni.pipelines.diffusion_rollout_output import with_media_artifacts, wrap_rollout_postprocessor
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     MediaArtifact,
     MediaSpec,
     artifact_fields,

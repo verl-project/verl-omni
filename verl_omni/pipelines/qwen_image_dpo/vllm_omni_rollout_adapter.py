@@ -33,8 +33,8 @@ from verl_omni.pipelines.diffusion_rollout_output import (
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.qwen_image_flow_grpo.common import QwenImageLoRAMixin, apply_true_cfg, build_img_shapes
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 __all__ = ["QwenImageDPOPipeline"]
 

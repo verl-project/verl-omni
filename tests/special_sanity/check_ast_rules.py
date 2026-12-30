@@ -26,10 +26,8 @@ SHARED_PIPELINE_MODULES = {
     "model_base",
     "non_diffusers_model_base",
     "request_batch",
-    "rollout_media",
     "rollout_request",
     "schedulers",
-    "utils",
 }
 SHARED_AGENT_LOOP_MODULES = {
     "__init__",
@@ -85,6 +83,7 @@ TOP_LEVEL_PACKAGES = frozenset(
         "model_merger",
         "models",
         "pipelines",
+        "protocol",
         "reward_loop",
         "tools",
         "trainer",
@@ -104,7 +103,7 @@ SHARED_CONTRACT_FILES = {
     "verl_omni/pipelines/model_base.py",
     "verl_omni/pipelines/non_diffusers_model_base.py",
     "verl_omni/pipelines/rollout_request.py",
-    "verl_omni/pipelines/rollout_media.py",
+    "verl_omni/protocol/rollout_media.py",
     "verl_omni/pipelines/request_batch.py",
     "verl_omni/pipelines/diffusion_rollout_output.py",
 }

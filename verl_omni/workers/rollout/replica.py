@@ -18,7 +18,7 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.rollout.replica import RolloutReplicaRegistry
 
-from verl_omni.pipelines.rollout_media import MediaArtifact
+from verl_omni.protocol.rollout_media import MediaArtifact
 from verl_omni.workers.config import DiffusionRolloutConfig
 from verl_omni.workers.rollout.base import get_rollout_world_size
 from verl_omni.workers.rollout.diffusion_llm_server import PausableRequestLoadBalancer

@@ -28,7 +28,7 @@ from verl_omni.agent_loop.composite_agent_loop_tq import (
     composite_ar_row_keys,
     composite_session_id,
 )
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 
 
 def _worker_cls():

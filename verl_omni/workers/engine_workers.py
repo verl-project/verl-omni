@@ -59,7 +59,6 @@ from verl.workers.utils.losses import ppo_loss
 
 # Register nitrobrew / nitrobrew_reverse_kl aggregate into verl's loss registry.
 import verl_omni.trainer.distillation.losses as _omni_distill_losses  # noqa: E402, F401
-from verl_omni.pipelines.utils import build_scheduler
 from verl_omni.utils.mfu import (
     DiffusionFlopsCounter,
     allgather_diffusion_flops_meta,
@@ -77,6 +76,7 @@ from verl_omni.workers.diffusion_tq import DiffusionTrajectoryMaterializer, Traj
 from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size
 from verl_omni.workers.rollout.vllm.zmq_utils import make_update_zmq_handle, make_update_zmq_id
+from verl_omni.workers.utils.diffusion import build_scheduler
 from verl_omni.workers.utils.losses import diffusion_loss, omni_loss
 from verl_omni.workers.utils.padding import normalize_position_ids
 

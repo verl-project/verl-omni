@@ -20,9 +20,41 @@ from typing import Optional
 from verl.base_config import BaseConfig
 from verl.trainer.config.algorithm import AlgoConfig, RolloutCorrectionConfig
 
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import OLD_POLICY_DECAY_SCHEDULES
+__all__ = [
+    "OLD_POLICY_DECAY_SCHEDULES",
+    "DeterminismConfig",
+    "DiffusionAlgoConfig",
+    "OmniAlgoConfig",
+    "RolloutCorrectionConfig",
+    "skip_old_log_prob",
+]
 
-__all__ = ["DeterminismConfig", "DiffusionAlgoConfig", "OmniAlgoConfig", "RolloutCorrectionConfig"]
+
+OLD_POLICY_DECAY_SCHEDULES = {
+    "copy": (0, 0.0, 0.0, 0.0),
+    "linear_to_0_3": (0, 0.0, 0.001, 0.3),
+    "linear_to_0_5": (0, 0.0, 0.001, 0.5),
+    "linear_from_0_25_to_0_5": (0, 0.25, 0.001, 0.5),
+    "delayed_linear_to_0_999": (75, 0.0, 0.0075, 0.999),
+}
+
+
+def skip_old_log_prob(config) -> bool:
+    """Whether the policy-gradient update reads none of the recomputed old log-probs, so the stage can be skipped."""
+    from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY, get_diffusion_loss_fn
+    from verl_omni.trainer.diffusion.rollout_correction import rollout_correction_enabled
+
+    if config.algorithm.get("trainer_type", "policy_gradient") not in {
+        "policy_gradient",
+        "composite_policy_gradient",
+    }:
+        return False
+    loss_fn = get_diffusion_loss_fn(config.actor_rollout_ref.actor.diffusion_loss.get("loss_mode", "flow_grpo"))
+    fields = {*loss_fn.required_data_keys, *ESTIMATOR_FIELDS_REGISTRY.get(config.algorithm.get("adv_estimator"), ())}
+    reads_log_probs = "log_probs" in loss_fn.required_model_output_keys or bool(
+        {"old_log_probs", "old_prev_sample_mean"} & fields
+    )
+    return not reads_log_probs and not rollout_correction_enabled(config.algorithm.get("rollout_correction", None))
 
 
 @dataclass

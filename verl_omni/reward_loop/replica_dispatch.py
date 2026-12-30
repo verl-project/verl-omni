@@ -17,7 +17,7 @@ import asyncio
 
 from verl.protocol import DataProto, pad_dataproto_to_divisor
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 
 
 async def dispatch_reward_groups(
