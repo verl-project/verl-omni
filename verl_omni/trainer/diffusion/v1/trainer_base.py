@@ -52,6 +52,7 @@ from verl.utils.logger.metric import reduce_metrics
 from verl.utils.logger.tracking import Tracking, ValidationGenerationsLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.fs import find_latest_ckpt_path
+from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
@@ -65,7 +66,7 @@ from verl_omni.pipelines.rollout_media import (
     validate_previews,
     validate_visual_media_batch_rank,
 )
-from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
+from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY, get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_data_metrics_diffusion,
     compute_old_policy_metrics,
@@ -109,7 +110,7 @@ from verl_omni.trainer.perf_profiler_trigger import (
     build_perf_profiler_controller,
 )
 from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
-from verl_omni.utils.config import resolve_lora_config, validate_composite_v1_config
+from verl_omni.utils.config import resolve_lora_config, validate_composite_v1_config, validate_seed_groups
 from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
@@ -183,9 +184,13 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     """
 
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
+    # Whether every branch of a seed group is sampled from one policy version.
+    supports_seed_groups: bool = False
     _is_composite: bool = False
 
     def __init__(self, config: DictConfig) -> None:
+        import_external_libs(config.actor_rollout_ref.model.get("external_lib"))
+        validate_seed_groups(config, supported=self.supports_seed_groups)
         self.config = config
         self._is_distillation = config.algorithm.get("trainer_type", "policy_gradient") == "distillation"
         if self._is_distillation:
@@ -719,8 +724,9 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         if not self.worker_side_trajectory:
             return diffusion_tq_batch_to_dataproto(batch_meta, pad_token_id=pad_token_id)
 
+        fields = ESTIMATOR_FIELDS_REGISTRY.get(self.config.algorithm.adv_estimator, ())
         batch = diffusion_tq_batch_to_dataproto(
-            batch_meta, pad_token_id=pad_token_id, select_fields=list(DIFFUSION_TQ_DRIVER_FIELDS)
+            batch_meta, pad_token_id=pad_token_id, select_fields=sorted({*DIFFUSION_TQ_DRIVER_FIELDS, *fields})
         )
         available = set(batch.batch.keys())
         if "uid" in batch.non_tensor_batch:
@@ -1613,8 +1619,12 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         is_pad = data.non_tensor_batch.pop("_balance_is_pad", None)
         advantage_data = data
         if is_pad is not None:
-            batch_keys = [key for key in ("sample_level_rewards", "reward_baselines") if key in data.batch]
-            advantage_data = data.select(batch_keys=batch_keys, non_tensor_batch_keys=["uid"])
+            fields = ESTIMATOR_FIELDS_REGISTRY.get(self.config.algorithm.adv_estimator, ())
+            keys = ("sample_level_rewards", "reward_baselines", "uid", *fields)
+            advantage_data = data.select(
+                batch_keys=[key for key in keys if key in data.batch],
+                non_tensor_batch_keys=[key for key in keys if key in data.non_tensor_batch],
+            )
             advantage_data = advantage_data.select_idxs(~is_pad)
         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
         advantage_data = compute_advantage(
@@ -1884,6 +1894,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             global_std=self.config.algorithm.global_std,
             config=self.config.algorithm,
+            has_trajectory=False,
         )
         response_length = ar_batch.batch["old_log_probs"].shape[1]
         if is_pad is None:

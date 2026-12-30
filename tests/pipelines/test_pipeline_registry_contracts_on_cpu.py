@@ -389,7 +389,10 @@ def test_unseen_pipeline_fields_and_artifacts_traverse_real_tq_paths_without_cor
             partition_id="train",
         )
         trainer = SimpleNamespace(
-            worker_side_trajectory=True, trajectory_cache_max_bytes=0, tokenizer=SimpleNamespace(pad_token_id=0)
+            config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator=key[1])),
+            worker_side_trajectory=True,
+            trajectory_cache_max_bytes=0,
+            tokenizer=SimpleNamespace(pad_token_id=0),
         )
 
         projected = trainer_base.PolicyGradientDiffusionTrainerV1._read_training_batch(trainer, meta)

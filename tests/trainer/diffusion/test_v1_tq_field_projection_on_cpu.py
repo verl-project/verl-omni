@@ -193,6 +193,7 @@ def test_tq_read_and_write_preserve_canonical_order_over_random_uid(monkeypatch)
         assert put_calls == [expected_keys]
 
     trainer = SimpleNamespace(
+        config=OmegaConf.create({"algorithm": {"adv_estimator": "flow_grpo"}}),
         tokenizer=SimpleNamespace(pad_token_id=0),
         worker_side_trajectory=True,
         trajectory_cache_max_bytes=0,

@@ -506,6 +506,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.mode`: Must be `async` (`sync` was removed).
 - `actor_rollout_ref.rollout.n`: Samples per prompt (FlowGRPO group size; usually `> 1`).
 - `actor_rollout_ref.rollout.seed`: Base seed for deterministic training rollout RNG. Per-step base is `seed + global_step - 1`; `null` disables seeding.
+- `actor_rollout_ref.rollout.seed_group_size`: Samples of a prompt that share one `initial_seed` (default `null`: ungrouped). Must be at least 2 and divide `rollout.n`. Needs V1 `sync`, `trainer.v1.sampler.drop_incomplete_groups=true`, and `uses_seed_groups = True` on the loss and the rollout pipeline.
 - `actor_rollout_ref.rollout.rollout_attn_backend`: vLLM-Omni diffusion attention backend. One of `FLASH_ATTN`, `FLASH_ATTN_HUB`, `FLASH_ATTN_3_HUB`, `TORCH_SDPA`. Must match `model.attn_backend` (default `FLASH_ATTN_3_HUB` ↔ `_flash_3_varlen_hub`).
 - `actor_rollout_ref.rollout.step_execution`: When `true`, run the registered pipeline in step-execution (continuous / stepwise batching) mode. See {doc}`../start/rollout_batching`.
 - `actor_rollout_ref.rollout.max_num_seqs`: Max concurrent sequences in the engine; also the request-level batching capacity knob.
