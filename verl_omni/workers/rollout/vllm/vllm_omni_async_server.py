@@ -45,8 +45,8 @@ from vllm_omni.entrypoints.openai.api_server import omni_init_app_state
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
-from verl_omni.utils.misc.config import is_diffusion_step_execution_enabled
 from verl_omni.utils.distributed.net_utils import get_non_ephemeral_free_port
+from verl_omni.utils.misc.config import is_diffusion_step_execution_enabled
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig, OmniModelConfig
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size, get_rollout_world_size
 from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEOUT_S

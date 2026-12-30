@@ -27,8 +27,8 @@ from typing import Any
 import ray
 from omegaconf import DictConfig, OmegaConf
 
-from verl_omni.trainer.utils.training_watchdog import nonnegative_int
 from verl_omni.trainer.utils.nsight import ControllerNsightProfiler, is_controller_capture_enabled
+from verl_omni.trainer.utils.training_watchdog import nonnegative_int
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
