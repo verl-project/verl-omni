@@ -17,7 +17,7 @@ This guide says which tests a model integration owes on each device — CPU, GPU
 
 ## Decide What the Change Is
 
-Pick the row that matches the pull request; the columns are the sections below. A pull request that covers several changes — an architecture and a loss, say — combines the requirements of every matching row. The GPU columns describe a pull request that targets GPU; one that targets NPU owes the NPU column only.
+Pick the row that matches the pull request; the columns are the sections below. A pull request that covers several changes — an architecture and a loss, say — combines the requirements of every matching row. The GPU columns describe a pull request that targets GPU; one that targets NPU still owes the CPU columns and the NPU requirements under [NPU](#npu), and none of the GPU columns.
 
 | The change | CPU unit tests | Parity (CPU) | Parity (GPU) | Accelerator smoke | Trainer e2e |
 | --- | --- | --- | --- | --- | --- |
@@ -57,7 +57,7 @@ Parity is the check that the training path and the rollout path agree on the sam
 
 A trainer e2e is the only way to exercise an infra cell, and the suite keeps exactly one per cell on the cheapest model. The axes are trainer mode (v1 sync, separate-async, colocate-async; omni sync, separate-async, colocate-async; offline), actor backend and engine class (diffusers-FSDP with the PPO, DPO or NFT engine, VeOmni, FSDP2, FSDP1), sequence parallel above 1, rollout tensor parallel above 1, full-parameter training, teacher pool, managed reward model, and remote-code checkpoints with frozen towers. A new loss or a new architecture never opens a cell, so neither adds a trainer e2e.
 
-When a change does open one, the entry is a `tests/special_e2e/run_<algo>_<model>.sh` script, a `run_test` line in the matching `tests/gpu_smoke/run_gpu_smoke_<group>.sh`, and selector patterns in `tests/gpu_smoke/select_gpu_smoke_groups.py` with their assertions in `test_gpu_smoke_selector_on_cpu.py` — for the smoke script and for the production paths it exercises (a new adapter under `verl_omni/pipelines/`, not only the script), so that a later change to the adapter selects the lane that runs it. A change that targets NPU wires its entry into `tests/npu_smoke/run_npu_smoke_e2e.sh` instead; that lane is chosen by label, so there is no selector pattern to add. No registry enforces the one-per-cell rule yet; the selector test pins each entry's lane.
+When a change does open one, the entry is a `tests/special_e2e/run_<algo>_<model>.sh` script, a `run_test` line in the matching `tests/gpu_smoke/run_gpu_smoke_<group>.sh`, and selector patterns in `tests/gpu_smoke/select_gpu_smoke_groups.py` with their assertions in `test_gpu_smoke_selector_on_cpu.py` — for the smoke script and for the production paths it exercises (a new adapter under `verl_omni/pipelines/`, not only the script), so that a later change to the adapter selects the lane that runs it. `test_gpu_smoke_selector_on_cpu.py` is a protected check: its assertions ride a checks-only pull request, or a new `tests/special_sanity/test_*.py` file (which the policy exempts) carries them. A change that targets NPU wires its entry into `tests/npu_smoke/run_npu_smoke_e2e.sh` instead; that lane is chosen by label, so there is no selector pattern to add. No registry enforces the one-per-cell rule yet; the selector test pins each entry's lane.
 
 ## NPU
 
@@ -74,8 +74,8 @@ A pull request targets NPU when it ports a recipe to Ascend or adds a module tha
 | Tiny-random builder with `skip_if_exists` (when checkpoints are needed) | owed | used by parity and smoke | used by smoke |
 | Merger registry row (mergeable checkpoints) | owed | — | — |
 | Parity: processor and upstream contracts | owed | — | — |
-| Parity: per architecture class and per key | — | owed; no lane runs it yet | — |
-| Trainer e2e | — | one per new infra cell | — |
+| Parity: per architecture class and per key | — | owed; no lane runs it yet | owed on NPU; no lane runs it yet |
+| Trainer e2e | — | one per new infra cell | one per NPU-targeting infra cell, wired into `run_npu_smoke_e2e.sh` |
 | Accelerator smoke (by request, target device only) | — | on request | on request, NPU-targeting pull requests only |
 | No skip guards anywhere | owed | owed | owed |
 
