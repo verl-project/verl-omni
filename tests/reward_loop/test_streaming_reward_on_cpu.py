@@ -155,17 +155,16 @@ def test_legacy_streaming_ignores_named_switch(separate, enabled):
     ("launcher", "backend", "message"),
     [
         ("v1", "unknown", "native or engine"),
-        ("v0", "native", "V1 synchronous"),
         ("omni", "native", "Omni entrypoint"),
     ],
 )
 def test_launchers_reject_before_ray(monkeypatch, launcher, backend, message):
-    from verl_omni.trainer import main_diffusion, main_diffusion_v1, main_omni
+    from verl_omni.trainer import main_diffusion_v1, main_omni
 
     config = _config(enabled=True)
     config.reward.models.quality.backend = backend
     monkeypatch.setattr(main_diffusion_v1.ray, "is_initialized", lambda: pytest.fail("Ray must not start"))
-    launch = {"v0": main_diffusion.run_diffusion, "v1": main_diffusion_v1.run_diffusion_v1, "omni": main_omni.run_omni}
+    launch = {"v1": main_diffusion_v1.run_diffusion_v1, "omni": main_omni.run_omni}
     with pytest.raises(ValueError, match=message):
         launch[launcher](config)
 

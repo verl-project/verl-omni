@@ -31,14 +31,12 @@ from verl.utils.profiler import DistProfiler
 from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
-from verl_omni.trainer import main_diffusion
 from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import reuse_proximal_anchor
 from verl_omni.trainer.diffusion.rollout_correction import compute_rollout_corr_metrics_from_batch
 from verl_omni.trainer.diffusion.v1 import trainer_base
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
-from verl_omni.utils.misc.config import validate_config
 from verl_omni.workers.engine.fsdp import diffusers_impl
 from verl_omni.workers.engine_workers import TrainingWorker
 from verl_omni.workers.utils.losses import diffusion_loss
@@ -282,14 +280,6 @@ def test_estimator_fields(monkeypatch, field):
         config.actor_rollout_ref.actor.diffusion_loss.loss_mode = loss_mode
         with pytest.raises(ValueError, match="requires an algorithm.adv_estimator that reads neither"):
             reuse_proximal_anchor(config)
-
-
-def test_legacy_trainer_refuses_reuse_before_ray(monkeypatch):
-    config = _config(REUSE)
-    validate_config(config)
-    monkeypatch.setattr(main_diffusion.ray, "is_initialized", lambda: pytest.fail("Ray was reached"))
-    with pytest.raises(ValueError, match="requires the V1 trainer"):
-        main_diffusion.run_diffusion(config)
 
 
 def test_dropout_in_the_training_forward_is_refused_before_the_update(patched_engine):

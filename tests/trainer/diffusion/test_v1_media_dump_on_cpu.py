@@ -19,12 +19,10 @@ from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
-from verl import DataProto
 
 import verl_omni.trainer.diffusion.ray_diffusion_trainer as ray_diffusion_trainer
 import verl_omni.trainer.diffusion.v1.tq_utils as tq_utils
@@ -151,103 +149,8 @@ def test_v1_background_export_owns_cpu_media_snapshot(tmp_path):
     assert torch.all(dumped_audios[0] == 0.25)
 
 
-@pytest.mark.parametrize("transport", ["top", "tool"])
-@pytest.mark.parametrize("kinds", [["image", "video"], [None, "video"], [None, None]])
-def test_v0_rollout_validates_all_declared_kinds(transport, kinds):
-    captured = {}
-    non_tensors = {"reward_model": [{}, {}]}
-    if transport == "top":
-        non_tensors["media_kind"] = kinds
-    else:
-        non_tensors["tool_extra_fields"] = [{"media_kind": kind} for kind in kinds]
-    data = DataProto.from_dict(
-        tensors={
-            "prompts": torch.ones(2, 1, dtype=torch.long),
-            "responses": torch.zeros(2, 4, 3, 8, 8, dtype=torch.uint8),
-            "sample_level_scores": torch.zeros(2, 1),
-        },
-        non_tensors=non_tensors,
-    )
-    trainer = SimpleNamespace(
-        config=OmegaConf.create({"trainer": {}}),
-        tokenizer=SimpleNamespace(batch_decode=lambda *args, **kwargs: ["first", "second"]),
-        _dump_generations=lambda **kwargs: captured.update(kwargs),
-    )
-    if kinds == ["image", "video"]:
-        with pytest.raises(ValueError, match="Conflicting media kinds"):
-            ray_diffusion_trainer.BaseRayDiffusionTrainer._log_rollout_data(trainer, data, {}, {}, "/tmp/unused")
-        assert captured == {}
-    else:
-        ray_diffusion_trainer.BaseRayDiffusionTrainer._log_rollout_data(trainer, data, {}, {}, "/tmp/unused")
-        assert captured["media_kind"] == kinds[-1]
-
-
-def test_v0_rollout_dump_prefers_current_batch_audio_over_tool_envelope():
-    captured = {}
-    audio = torch.stack((torch.full((1, 4), 2.0), torch.full((1, 4), 1.0)))
-    data = DataProto.from_dict(
-        tensors={
-            "prompts": torch.ones(2, 1, dtype=torch.long),
-            "responses": torch.zeros(2, 4, 3, 8, 8, dtype=torch.uint8),
-            "sample_level_scores": torch.zeros(2, 1),
-            "audio": audio,
-        },
-        non_tensors={
-            "reward_model": [{}, {}],
-            "audio_sample_rate": np.array([48_000, 48_000], dtype=object),
-            "media_kind": np.array(["video", "video"], dtype=object),
-            "tool_extra_fields": [{"media_kind": "video"}, {"media_kind": "video"}],
-        },
-    )
-    trainer = SimpleNamespace(
-        config=OmegaConf.create({"trainer": {}}),
-        tokenizer=SimpleNamespace(batch_decode=lambda *args, **kwargs: ["first", "second"]),
-        _dump_generations=lambda **kwargs: captured.update(kwargs),
-    )
-
-    ray_diffusion_trainer.BaseRayDiffusionTrainer._log_rollout_data(trainer, data, {}, {}, "/tmp/unused")
-
-    torch.testing.assert_close(captured["audios"][0], audio[0])
-    torch.testing.assert_close(captured["audios"][1], audio[1])
-    assert captured["audio_sample_rates"] == [48_000, 48_000]
-
-
-@pytest.mark.parametrize(
-    ("key", "tool_value"),
-    [
-        ("audio", torch.zeros(1, 4)),
-        ("audio_sample_rate", 16_000),
-    ],
-)
-def test_v0_rollout_dump_rejects_conflicting_tool_media(key, tool_value):
-    audio = torch.stack((torch.full((1, 4), 2.0), torch.full((1, 4), 1.0)))
-    data = DataProto.from_dict(
-        tensors={
-            "prompts": torch.ones(2, 1, dtype=torch.long),
-            "responses": torch.zeros(2, 4, 3, 8, 8, dtype=torch.uint8),
-            "sample_level_scores": torch.zeros(2, 1),
-            "audio": audio,
-        },
-        non_tensors={
-            "reward_model": [{}, {}],
-            "audio_sample_rate": np.array([48_000, 48_000], dtype=object),
-            "media_kind": np.array(["video", "video"], dtype=object),
-            "tool_extra_fields": [{key: tool_value}, {key: tool_value}],
-        },
-    )
-    trainer = SimpleNamespace(
-        config=OmegaConf.create({"trainer": {}}),
-        tokenizer=SimpleNamespace(batch_decode=lambda *args, **kwargs: ["first", "second"]),
-        _dump_generations=lambda **kwargs: None,
-    )
-
-    with pytest.raises(ValueError, match=rf"Conflicting rollout media field {key!r}"):
-        ray_diffusion_trainer.BaseRayDiffusionTrainer._log_rollout_data(trainer, data, {}, {}, "/tmp/unused")
-
-
-@pytest.mark.parametrize("trainer_cls", [ray_diffusion_trainer.BaseRayDiffusionTrainer, _ConcreteTrainer])
 @pytest.mark.parametrize("failure", ["media", "table"])
-def test_validation_logger_failures_are_best_effort(monkeypatch, tmp_path, caplog, trainer_cls, failure):
+def test_validation_logger_failures_are_best_effort(monkeypatch, tmp_path, caplog, failure):
     import wandb
 
     import verl_omni.utils.logger.tracking as tracking
@@ -273,7 +176,7 @@ def test_validation_logger_failures_are_best_effort(monkeypatch, tmp_path, caplo
         log=fail if failure == "table" else lambda *args: table_calls.append(args)
     )
 
-    trainer_cls._maybe_log_val_generations(
+    _ConcreteTrainer._maybe_log_val_generations(
         trainer, ["prompt"], torch.zeros(1, 4, 3, 8, 8, dtype=torch.uint8), [1.0], media_kinds=["video"]
     )
     assert "step 7" in caplog.text and "simulated logger failure" in caplog.text
@@ -282,24 +185,22 @@ def test_validation_logger_failures_are_best_effort(monkeypatch, tmp_path, caplo
         assert len(table_calls) == 1
 
 
-@pytest.mark.parametrize("trainer_cls", [ray_diffusion_trainer.BaseRayDiffusionTrainer, _ConcreteTrainer])
-def test_empty_validation_outputs_skip_logging_validation(trainer_cls):
+def test_empty_validation_outputs_skip_logging_validation():
     trainer = SimpleNamespace(
         global_steps=1,
         config=OmegaConf.create({"trainer": {"logger": ["wandb"], "log_val_generations": 1}}),
     )
 
-    trainer_cls._maybe_log_val_generations(trainer, [], torch.empty(0), [])
+    _ConcreteTrainer._maybe_log_val_generations(trainer, [], torch.empty(0), [])
 
 
-@pytest.mark.parametrize("trainer_cls", [ray_diffusion_trainer.BaseRayDiffusionTrainer, _ConcreteTrainer])
-def test_invalid_modality_is_not_hidden_by_logging(trainer_cls):
+def test_invalid_modality_is_not_hidden_by_logging():
     trainer = SimpleNamespace(
         global_steps=1,
         config=OmegaConf.create({"trainer": {"logger": ["wandb"], "log_val_generations": 1}}),
     )
     with pytest.raises(ValueError, match="Unsupported media kind"):
-        trainer_cls._maybe_log_val_generations(
+        _ConcreteTrainer._maybe_log_val_generations(
             trainer, ["prompt"], torch.zeros(1, 3, 8, 8, dtype=torch.uint8), [1.0], media_kinds=["depth"]
         )
 

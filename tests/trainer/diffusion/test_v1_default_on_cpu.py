@@ -11,9 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""V1-by-default trainer selection and v0 deprecation warnings."""
+"""V1-by-default trainer selection."""
 
-import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,7 +31,6 @@ from verl_omni.trainer.diffusion.diffusion_algos import (
     register_diffusion_adv_est,
     register_diffusion_loss,
 )
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
 from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
     DiffusionStreamingDataloaderAsync,
@@ -41,7 +39,7 @@ from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
 )
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
-from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
+from verl_omni.trainer.main_diffusion import uses_v1_trainer
 from verl_omni.utils.misc.config import validate_config, validate_seed_groups
 
 
@@ -58,7 +56,7 @@ def test_diffusion_config_defaults_to_v1():
     assert config.trainer.v1.trainer_mode == "sync"
 
 
-@pytest.mark.parametrize("mode", ["sync", "legacy", "colocate_async", "separate_async"])
+@pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
 def test_seed_group_mode(monkeypatch, mode):
     rollout = "actor_rollout_ref.rollout"
     config = compose_diffusion_config(
@@ -81,13 +79,7 @@ def test_seed_group_mode(monkeypatch, mode):
             with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
                 get_diffusion_trainer_cls(name)(config)
         return
-    if mode == "legacy":
-        with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
-            PolicyGradientRayTrainer(config, None, {}, None)
-        with pytest.warns(DeprecationWarning):
-            _deprecate_v0_trainer(config)
-    else:
-        config.trainer.v1.trainer_mode = mode
+    config.trainer.v1.trainer_mode = mode
     with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
         validate_config(config)
 
@@ -209,30 +201,6 @@ def test_diffusion_rollout_standalone_budget_overrides_without_struct_error():
 def test_uses_v1_trainer_keeps_offline_dpo_on_v0(sample_source, trainer_type, expected):
     config = OmegaConf.create({"algorithm": {"sample_source": sample_source, "trainer_type": trainer_type}})
     assert uses_v1_trainer(config) is expected
-
-
-def _v0_launch_config(sample_source="online", trainer_type="policy_gradient", use_v1=True):
-    return OmegaConf.create(
-        {
-            "algorithm": {"sample_source": sample_source, "trainer_type": trainer_type},
-            "trainer": {"use_v1": use_v1},
-        }
-    )
-
-
-def test_v0_launch_warns_and_normalizes_use_v1():
-    config = _v0_launch_config()
-    with pytest.warns(DeprecationWarning, match="legacy \\(v0\\) diffusion trainer is deprecated"):
-        _deprecate_v0_trainer(config)
-    assert config.trainer.use_v1 is False
-
-
-def test_offline_dpo_v0_launch_stays_silent():
-    config = _v0_launch_config(sample_source="offline", trainer_type="direct_preference")
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        _deprecate_v0_trainer(config)
-    assert config.trainer.use_v1 is False
 
 
 def test_registered_trainer_uses_async_groups_and_exact_refill():
