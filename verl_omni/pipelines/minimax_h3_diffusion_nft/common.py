@@ -903,7 +903,7 @@ class MiniMaxH3RolloutWeightSyncMixin(MiniMaxH3WeightSyncBase):
         return mapped, new_config
 
     def _ensure_prompt_text(self, request: Any) -> None:
-        """Expose pre-tokenized IDs and satisfy the upstream non-empty-text check."""
+        """Expose pre-tokenized IDs and put them in the prompt text, which upstream's prompt cache uses as its key."""
         self._h3_prompt_ids = None
         prompts = getattr(request, "prompts", None)
         if not prompts or not isinstance(prompts[0], dict):
@@ -926,4 +926,4 @@ class MiniMaxH3RolloutWeightSyncMixin(MiniMaxH3WeightSyncBase):
         self._h3_prompt_ids = torch.as_tensor([int(token) for token in token_ids], dtype=torch.long)
         if self._h3_prompt_ids.numel() == 0:
             raise ValueError("MiniMax H3 requires non-empty prompt_ids.")
-        custom_prompt["prompt"] = "[pretokenized]"
+        custom_prompt["prompt"] = f"[pretokenized:{self._h3_prompt_ids.tolist()}]"
