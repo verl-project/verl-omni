@@ -36,9 +36,9 @@ FRAME_RATE=${FRAME_RATE:-24.0}
 VIDEO_FPS=${VIDEO_FPS:-${FRAME_RATE%.*}}
 NUM_INFERENCE_STEPS=${NUM_INFERENCE_STEPS:-12}
 VAL_INFERENCE_STEPS=${VAL_INFERENCE_STEPS:-20}
-VAL_MAX_SAMPLES=${VAL_MAX_SAMPLES:-24}
-LOG_VAL_GENERATIONS=${LOG_VAL_GENERATIONS:-24}
-SAVE_FREQ=${SAVE_FREQ:-20}
+VAL_MAX_SAMPLES=${VAL_MAX_SAMPLES:-64}
+LOG_VAL_GENERATIONS=${LOG_VAL_GENERATIONS:-64}
+SAVE_FREQ=${SAVE_FREQ:-30}
 TEST_FREQ=${TEST_FREQ:-10}
 
 if [[ ! "$NUM_GPUS" =~ ^[1-9][0-9]*$ || ! "$ROLLOUT_TP" =~ ^[1-9][0-9]*$ ]] || (( NUM_GPUS % ROLLOUT_TP != 0 )); then
@@ -100,16 +100,16 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.model.lora_rank=64 \
     actor_rollout_ref.model.lora_alpha=128 \
     actor_rollout_ref.model.lora_dtype=float32 \
-    actor_rollout_ref.model.target_modules="['add_q_proj','add_k_proj','add_v_proj','to_add_out']" \
+    actor_rollout_ref.model.target_modules="['add_q_proj','add_k_proj','add_v_proj','to_add_out','mlp_moe_gen.gate_proj','mlp_moe_gen.up_proj','mlp_moe_gen.down_proj']" \
     actor_rollout_ref.model.fsdp_layer_prefixes="['layers.']" \
     'actor_rollout_ref.model.trajectory_fields.required=[all_latents,all_next_latents,cond_input_ids,cond_attention_mask,uncond_input_ids,uncond_attention_mask,condition_image_latents]' \
     actor_rollout_ref.actor.strategy=fsdp2 \
     actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation=False \
-    actor_rollout_ref.actor.optim.lr=8e-5 \
+    actor_rollout_ref.actor.optim.lr=5e-5 \
     actor_rollout_ref.actor.optim.lr_warmup_steps=5 \
     actor_rollout_ref.actor.optim.lr_scheduler_type=cosine \
     actor_rollout_ref.actor.optim.min_lr_ratio=0.1 \
-    actor_rollout_ref.actor.optim.weight_decay=1e-3 \
+    actor_rollout_ref.actor.optim.weight_decay=2e-3 \
     actor_rollout_ref.actor.optim.clip_grad=0.5 \
     actor_rollout_ref.actor.optim.override_optimizer_config="{eps: 1e-9}" \
     actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE \
@@ -117,7 +117,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.diffusion_loss.clip_ratio=1e-4 \
     actor_rollout_ref.actor.diffusion_loss.adv_clip_max=5.0 \
     actor_rollout_ref.actor.use_kl_loss=True \
-    actor_rollout_ref.actor.kl_loss_coef=0.0008 \
+    actor_rollout_ref.actor.kl_loss_coef=0.001 \
     actor_rollout_ref.actor.fsdp_config.fsdp_size=$FSDP_SIZE \
     actor_rollout_ref.actor.fsdp_config.reshard_after_forward=$RESHARD_AFTER_FORWARD \
     actor_rollout_ref.actor.fsdp_config.param_offload=$PARAM_OFFLOAD \
@@ -154,7 +154,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.algo.noise_level=0.8 \
     actor_rollout_ref.rollout.algo.sde_type=cps \
     actor_rollout_ref.rollout.algo.sde_window_size=3 \
-    actor_rollout_ref.rollout.algo.sde_window_range="[2,10]" \
+    actor_rollout_ref.rollout.algo.sde_window_range="[2,9]" \
     actor_rollout_ref.rollout.algo.sde_contiguous=True \
     actor_rollout_ref.rollout.algo.sde_window_seed=42 \
     actor_rollout_ref.rollout.val_kwargs.pipeline.task=i2v \

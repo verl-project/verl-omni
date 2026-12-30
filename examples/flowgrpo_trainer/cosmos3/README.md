@@ -1,6 +1,6 @@
 # Train Cosmos3 with FlowGRPO (V1 Sync Trainer)
 
-Last updated: 12/29/2026
+Last updated: 12/30/2026
 
 Online LoRA FlowGRPO recipes for NVIDIA Cosmos3 visual world models covering
 Text-to-Image (T2I) and first-frame Image-to-Video (I2V) through the shared
@@ -122,9 +122,10 @@ MODEL_PATH=/path/to/Cosmos3-Nano \
 
 Default launcher settings match the verified 60-step 4x B200 convergence run
 (`480x832`, 25 frames @ 24 fps, `video_flow_shift=10.0`, `batch=12`,
-`mini_batch=6`, `n=12`, attention-only `lora_rank=64`, `lora_alpha=128`,
-`lora_dtype=float32`, `global_std=True`, cosine `lr=8e-5`, `min_lr_ratio=0.1`,
-`kl_loss_coef=0.0008`, `sde_type=cps`, contiguous `sde_window_range="[2,10]"`):
+`mini_batch=6`, `n=12`, `lora_rank=64`, `lora_alpha=128`, `lora_dtype=float32`,
+generation attention + SwiGLU `mlp_moe_gen.{gate_proj,up_proj,down_proj}` LoRA,
+`global_std=True`, cosine `lr=5e-5`, `min_lr_ratio=0.1`, `weight_decay=2e-3`,
+`kl_loss_coef=0.001`, `sde_type=cps`, contiguous `sde_window_range="[2,9]"`):
 
 ```bash
 MODEL_PATH=/path/to/Cosmos3-Nano \
@@ -135,9 +136,9 @@ VIDEOALIGN_BASE_MODEL_PATH=/path/to/Qwen2-VL-2B-Instruct \
 
 Override `HEIGHT=720 WIDTH=1280` for 720p (snapped to `736x1280`; parity verified
 at `58.01 GiB` under `FSDP_SIZE=4`), or pass `FSDP_SIZE=4 RESHARD_AFTER_FORWARD=True
-PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True` on 80 GB GPUs. Keep attention-only
-LoRA with KL regularization for I2V so the pretrained `mlp_moe_gen`
-spatio-temporal prior stays anchored on compact I2V datasets.
+PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True` on 80 GB GPUs. On compact I2V
+datasets (`< 500` prompts), you can restrict `target_modules` to attention-only
+(`['add_q_proj','add_k_proj','add_v_proj','to_add_out']`) to avoid overfitting.
 
 ## Cosmos3-Edge (4B) Convergence & Qualitative Results
 
@@ -188,25 +189,30 @@ ablation gain of `+0.01105`) with mean `rollout_corr/logprob_abs_diff_mean =
 1.9e-4` (max `3.9e-4`), `0/80` nonfinite grad steps, `193.79 s/step`, and
 `86.91 GiB` peak VRAM/GPU.
 
-![Cosmos3-Nano 16B T2I 1024x1024 PickScore convergence metrics on 4x B200](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/f91854481fd609ae2d1ad265f75335bdb46c6148/cosmos3_nano_b200_t2i_convergence.png)
+![Cosmos3-Nano 16B T2I 1024x1024 PickScore convergence metrics on 4x B200](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/f64d7494171e27d6e8ce510dfdd1987738df5b69/cosmos3_nano_b200_t2i_convergence.png)
 
-![Cosmos3-Nano 16B T2I 1024x1024 held-out Before vs After visual grid](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/f91854481fd609ae2d1ad265f75335bdb46c6148/cosmos3_nano_b200_t2i_val_grid.jpg)
+![Cosmos3-Nano 16B T2I 1024x1024 held-out Before vs After visual grid](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/f64d7494171e27d6e8ce510dfdd1987738df5b69/cosmos3_nano_b200_t2i_val_grid.jpg)
 
 ### First-Frame I2V VideoAlign Convergence (`480x832`, 25f, 4× NVIDIA B200 180 GB, 60 steps / 8,640 clips)
 
-Verified with `run_cosmos3_nano_i2v_videoalign_lora_v1.sh` defaults on the
-identical image-disjoint VBench-I2V split (`436` train / `24` unseen val pairs,
-20-step deterministic ODE): held-out Val VideoAlign climbed from
-**`+0.97495 → +1.01546`** peak at step 40 (**`+0.04051`**, `17/24 = 70.8%`
-wins) and **`+0.99640`** at step 60 (**`+0.02145`** mean / **`+0.1719`** median,
-`16/24 = 66.7%` wins) with healthy Farneback optical flow (`1.91 → 1.76 px/f`),
-unchanged `19.93 dB` Frame-0 PSNR across all checkpoints, mean
-`rollout_corr/logprob_abs_diff_mean = 1.6e-4`, `0/60` nonfinite grad steps,
-`311.21 s/step`, and `75.01 GiB` peak VRAM/GPU.
+Verified with `run_cosmos3_nano_i2v_videoalign_lora_v1.sh` defaults on a
+filtered, image-disjoint `WenhaoWang/TIP-I2V` split (`3,968` train / `64` unseen
+landscape val pairs, 20-step deterministic ODE): enabling SwiGLU generation-MLP
+LoRA (`mlp_moe_gen.{gate_proj,up_proj,down_proj}`, 252 targeted modules) with
+`sde_window_range="[2,9]"`, `lr=5e-5`, `weight_decay=2e-3`, and
+`kl_loss_coef=0.001` lifted held-out Val VideoAlign from **`-0.13025 → -0.05024`**
+peaking at the final checkpoint (**`+0.08000`** mean / **`+0.13427`** median,
+**`45/64 = 70.3%` wins**) with offline decomposed gains in `MQ_z` (`+0.0776`)
+and `TA_z` (`+0.0425`) while preserving `VQ_z` (`+0.0391 → +0.0337`), `+16.5%`
+richer Farneback optical flow (`0.796 → 0.927 px/f`), steady `19.14 → 19.15 dB`
+Frame-0 PSNR, `-0.2254` static-repeat plunge, positive zero-shot transfer on
+unseen VBench-I2V (`+0.0077` mean / `+0.1431` median), mean
+`rollout_corr/logprob_abs_diff_mean = 1.2e-4` (max `3.0e-4`), `0/60` nonfinite
+grad steps, `330.13 s/step`, and `77.12 GiB` peak VRAM/GPU.
 
-![Cosmos3-Nano 16B First-Frame I2V VideoAlign convergence metrics on 4x B200](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/f91854481fd609ae2d1ad265f75335bdb46c6148/cosmos3_nano_b200_i2v_convergence.png)
+![Cosmos3-Nano 16B First-Frame I2V VideoAlign convergence metrics on 4x B200](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/f64d7494171e27d6e8ce510dfdd1987738df5b69/cosmos3_nano_b200_i2v_convergence.png)
 
-![Cosmos3-Nano 16B First-Frame I2V held-out Before vs After keyframe filmstrip](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/f91854481fd609ae2d1ad265f75335bdb46c6148/cosmos3_nano_b200_i2v_filmstrip.jpg)
+![Cosmos3-Nano 16B First-Frame I2V held-out Before vs After keyframe filmstrip](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/f64d7494171e27d6e8ce510dfdd1987738df5b69/cosmos3_nano_b200_i2v_filmstrip.jpg)
 
 Pre-training qualification gates on `nvidia/Cosmos3-Nano@2cb71cf6eccc` also
 verified `0` missing/unexpected keys, exact `144` generation-only LoRA modules
@@ -220,6 +226,6 @@ save/restore.
 - **Local checkpoint required:** Load `nvidia/Cosmos3-Edge` or `nvidia/Cosmos3-Nano` from a local path so `text_tokenizer/chat_template.jinja` resolves properly.
 - **FP32 LoRA:** Keep `actor_rollout_ref.model.lora_dtype=float32` to prevent BF16 ratcheting and preserve rollout-to-actor parity.
 - **Unbatched forward (`B=1`):** `Cosmos3OmniTransformer` requires `ppo_micro_batch_size_per_gpu=1` and `ulysses_sequence_parallel_size=1`.
-- **Generation-only LoRA:** Restrict `target_modules` to `['add_q_proj', 'add_k_proj', 'add_v_proj', 'to_add_out']` (attention-only, default for Edge `relu2` and I2V) plus optional `['mlp_moe_gen.gate_proj', 'mlp_moe_gen.up_proj', 'mlp_moe_gen.down_proj']` (SwiGLU generation MLP, default for Nano T2I) to exclude frozen understanding layers, understanding MLPs, and unused sound/action heads.
+- **Generation-only LoRA:** Restrict `target_modules` to `['add_q_proj', 'add_k_proj', 'add_v_proj', 'to_add_out']` (attention-only, default for Edge `relu2`) plus optional `['mlp_moe_gen.gate_proj', 'mlp_moe_gen.up_proj', 'mlp_moe_gen.down_proj']` (SwiGLU generation MLP, default for Nano T2I and Nano I2V) to exclude frozen understanding layers, understanding MLPs, and unused sound/action heads.
 - **Attention backend:** Default to `attn_backend=native` + `rollout_attn_backend=TORCH_SDPA` (required on Blackwell `sm_100`/B200). Hopper (`sm_90`) can override to `_flash_3_varlen_hub` + `FLASH_ATTN_3_HUB`.
 - **FSDP2 `no_sync` with `fsdp_size=1`:** Keep `actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation=False` when running unsharded `fsdp_size=1` on models with unused sound/action heads (`Cosmos3-Nano` / `Cosmos3-Super`).
