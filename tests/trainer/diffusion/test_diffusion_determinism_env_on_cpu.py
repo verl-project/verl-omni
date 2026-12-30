@@ -21,7 +21,7 @@ from omegaconf import OmegaConf
 
 from verl_omni.reward_loop.reward_model import _prepare_engine_config
 from verl_omni.trainer import main_diffusion_v1, main_omni
-from verl_omni.utils.config import determinism_requested, export_full_determinism_env
+from verl_omni.utils.misc.config import determinism_requested, export_full_determinism_env
 
 _DETERMINISM_ENV_KEYS = (
     "VERL_FULL_DETERMINISM",

@@ -257,7 +257,7 @@ def test_dump_consumes_adapter_normalized_preview(layout, shape, monkeypatch, tm
         seen.append(tuple(output.data.shape))
         open(path, "wb").close()
 
-    monkeypatch.setattr(trainer, "_export_video", export)
+    monkeypatch.setattr(trainer, "export_video", export)
     context = SimpleNamespace(global_steps=1)
     with ThreadPoolExecutor(max_workers=1) as executor:
         context._dump_executor = executor

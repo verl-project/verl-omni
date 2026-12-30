@@ -241,7 +241,7 @@ def test_partially_absent_previews_still_fail_validation_logging(monkeypatch):
 def test_capped_dump_validates_audio_for_unretained_rows(monkeypatch, tmp_path, invalid_audio):
     context = SimpleNamespace(global_steps=1, _dump_executor=Mock())
     encoder = Mock()
-    monkeypatch.setattr(v0, "_export_video", encoder)
+    monkeypatch.setattr(v0, "export_video", encoder)
     dump = V1._dump_generations
     sample_rates = [32000, 32000 if invalid_audio.ndim == 3 else 0]
     with pytest.raises(ValueError, match="audio"):
