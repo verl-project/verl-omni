@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 12/21/2026.
+Last updated: 12/30/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -217,6 +217,16 @@ pytest tests/pipelines/test_sd3_sde_window_seed_on_cpu.py -v
 ```
 
 For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roots and identical overrides (all settings above, plus the reward determinism settings), and point `trainer.rollout_data_dir` at a per-run directory. Each run writes its rollout images and a per-step JSONL (`input`, `gts`, `score`, `step`). The two runs must produce bitwise-identical dumped images and identical JSONL rewards. A differing `sde_window` is a seeding bug, not kernel nondeterminism.
+
+### Single-GPU training replay
+
+Run the [layered replay gate](../../tools/consistency_checking/README.md#run-the-single-gpu-sd35-replay)
+on demand to compare two independent V1 sync SD3.5 Medium Flow-GRPO updates.
+It checks four 384×384 JPEG exports, TQ receipts, the actor's actual inputs,
+gradients and updated LoRA weights on one FSDP2 rank. The gate checks
+cross-layer row identity and runtime evidence before accepting a pair.
+Existing pairs can be compared again on CPU. Strict PyTorch algorithms
+apply to the actor update only. This check covers one step on the same GPU.
 
 ### TransferQueue rollout receipt check
 

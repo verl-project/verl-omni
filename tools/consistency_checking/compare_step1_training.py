@@ -329,6 +329,12 @@ def _difference_order(diff):
 
 def compare_step1(fixture_path: Path, left: Path, right: Path) -> dict[str, Any]:
     """Compare saved tensors by fixture identity and verify each run's optimizer consumption order."""
+    report, _ = _compare_with_runs(fixture_path, left, right)
+    return report
+
+
+def _compare_with_runs(fixture_path: Path, left: Path, right: Path) -> tuple[dict, dict[str, _Run]]:
+    """Share the validated CPU tensors with the layered replay without reloading either payload."""
     fixture, schedule, inputs, expected = _fixture(fixture_path)
     issues = []
     runs = {}
@@ -338,7 +344,7 @@ def compare_step1(fixture_path: Path, left: Path, right: Path) -> dict[str, Any]
         except (ValueError, OSError) as exc:
             issues.append({"side": side, "error": str(exc)})
     if len(runs) != 2:
-        return {"status": "incomplete", "issues": issues}
+        return {"status": "incomplete", "issues": issues}, {}
     if runs["left"].run_id == runs["right"].run_id:
         issues.append({"error": "two distinct run IDs are required"})
     order = {side: run.schedule == schedule for side, run in runs.items()}
@@ -391,7 +397,7 @@ def compare_step1(fixture_path: Path, left: Path, right: Path) -> dict[str, Any]
         report["earliest_optimizer_divergence"] = {"update": first["owner"], "kind": first["kind"]} if first else None
     if not all(order.values()):
         report["microbatch_order"] = {"fixture": schedule, **{side: run.schedule for side, run in runs.items()}}
-    return report
+    return report, runs if not issues else {}
 
 
 def main() -> int:
