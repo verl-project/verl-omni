@@ -28,7 +28,7 @@ from veomni import lora as veomni_lora
 import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl
 import verl_omni.workers.engine.veomni.lora_utils as veomni_lora_utils
 from tests.workers.veomni_lora_helpers import export_veomni_params, make_veomni_engine
-from verl_omni.utils.config import LoRASettings
+from verl_omni.utils.misc.config import LoRASettings
 from verl_omni.workers.config.diffusion import DiffusionModelConfig
 
 

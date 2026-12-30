@@ -36,7 +36,6 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 from verl import DataProto
 from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
-from verl.plugin.platform import get_platform
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, ResourcePoolManager
 from verl.single_controller.ray.base import create_colocated_worker_cls, split_resource_pool
@@ -89,16 +88,17 @@ from verl_omni.trainer.diffusion.rollout_correction import (
     rollout_correction_enabled,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
-from verl_omni.utils.config import resolve_lora_config, validate_seed_groups
-from verl_omni.utils.determinism import determinism_generator
-from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
-from verl_omni.utils.tracking import (
-    _export_video,
+from verl_omni.trainer.utils.nsight import ControllerNsightProfiler
+from verl_omni.trainer.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
+from verl_omni.utils.distributed.determinism import determinism_generator
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.logger.tracking import (
     batch_items,
+    export_video,
     log_val_samples,
     validate_audio_batch,
 )
+from verl_omni.utils.misc.config import resolve_lora_config, validate_seed_groups
 from verl_omni.workers.config.reward import reward_is_enabled, reward_role_required, streaming_reward_enabled
 from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
@@ -276,7 +276,7 @@ def dump_generations(
         for i in range(n):
             video_path = os.path.join(visual_folder, f"{i}.mp4")
             try:
-                _export_video(
+                export_video(
                     previews[i] if previews is not None else outputs[i],
                     video_path,
                     fps=fps,
@@ -451,16 +451,7 @@ class BaseRayDiffusionTrainer(ABC):
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
         self.checkpoint_manager = None
-        controller_nsight_options = OmegaConf.select(
-            self.config,
-            "global_profiler.global_tool_config.nsys.controller_nsight_options",
-            default={},
-        )
-        self._controller_nsys_profile_enabled = (
-            OmegaConf.select(self.config, "global_profiler.tool") == "nsys"
-            and controller_nsight_options.get("capture-range") == "cudaProfilerApi"
-        )
-        self._controller_nsys_profile_active = False
+        self._controller_profiler = ControllerNsightProfiler(self.config)
 
         # initialize SkipManager (verl rollout skip + verl-omni stage skip; no-op until configured).
         init_skip_manager(self.config)
@@ -1246,12 +1237,7 @@ class BaseRayDiffusionTrainer(ABC):
 
         controller_profile_started = False
         try:
-            if self._controller_nsys_profile_enabled:
-                if self._controller_nsys_profile_active:
-                    raise RuntimeError("Controller Nsight profiling is already active")
-                get_platform().profiler_start()
-                self._controller_nsys_profile_active = True
-                controller_profile_started = True
+            controller_profile_started = self._controller_profiler.start()
 
             self.actor_rollout_wg.start_profile(role="e2e", profile_step=self.global_steps)
             if self.use_reference_policy and not self.ref_in_actor:
@@ -1261,10 +1247,7 @@ class BaseRayDiffusionTrainer(ABC):
                     wg.start_profile(profile_step=self.global_steps)
         except Exception:
             if controller_profile_started:
-                try:
-                    get_platform().profiler_stop()
-                finally:
-                    self._controller_nsys_profile_active = False
+                self._controller_profiler.stop()
             raise
 
     def _stop_profiling(self, do_profile: bool) -> None:
@@ -1280,11 +1263,7 @@ class BaseRayDiffusionTrainer(ABC):
                 for wg in self.teacher_model_manager.teacher_wg.values():
                     wg.stop_profile()
         finally:
-            if self._controller_nsys_profile_active:
-                try:
-                    get_platform().profiler_stop()
-                finally:
-                    self._controller_nsys_profile_active = False
+            self._controller_profiler.stop()
 
     @abstractmethod
     def fit(self):
@@ -1439,7 +1418,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
                     # generate a batch
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
-                            self.llm_server_manager.start_profile()
+                            ray.get(self.llm_server_manager.start_profile.remote())
                             # streaming reward scores inside the gen window; colocate in the reward phase
                             if self.enable_agent_reward_loop:
                                 self.reward_loop_manager.start_profile()
@@ -1447,7 +1426,7 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
                         if not self.separate:
                             self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
-                            self.llm_server_manager.stop_profile()
+                            ray.get(self.llm_server_manager.stop_profile.remote())
                             if self.enable_agent_reward_loop:
                                 self.reward_loop_manager.stop_profile()
 
@@ -1892,14 +1871,14 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
 
                         with marked_timer("gen", timing_raw, color="red"):
                             if curr_step_profile:
-                                self.llm_server_manager.start_profile()
+                                ray.get(self.llm_server_manager.start_profile.remote())
                                 # streaming reward scores inside the gen window; colocate in the reward phase
                                 if self.enable_agent_reward_loop:
                                     self.reward_loop_manager.start_profile()
                             gen_batch_output = self._generate_sequences(gen_batch_output)
                             self.checkpoint_manager.sleep_replicas()
                             if curr_step_profile:
-                                self.llm_server_manager.stop_profile()
+                                ray.get(self.llm_server_manager.stop_profile.remote())
                                 if self.enable_agent_reward_loop:
                                     self.reward_loop_manager.stop_profile()
                             timing_raw.update(gen_batch_output.meta_info["timing"])
@@ -2202,12 +2181,12 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
         ar_logger = self.config.trainer.logger.copy()
         if "wandb" in ar_logger:
-            from verl_omni.utils.tracking import log_ar_generations_to_wandb
+            from verl_omni.utils.logger.tracking import log_ar_generations_to_wandb
 
             ar_logger.remove("wandb")  # table set output as wandb image already
             log_ar_generations_to_wandb(self.validation_generations_logger, samples, self.global_steps)
         if "swanlab" in ar_logger:
-            from verl_omni.utils.tracking import log_ar_generations_to_swanlab
+            from verl_omni.utils.logger.tracking import log_ar_generations_to_swanlab
 
             ar_logger.remove("swanlab")  # "val-generations" table set output as media already
             log_ar_generations_to_swanlab(self.validation_generations_logger, samples, self.global_steps)
@@ -2459,7 +2438,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         # generate a batch
         with marked_timer("gen", timing_raw, color="red"):
             if curr_step_profile:
-                self.llm_server_manager.start_profile()
+                ray.get(self.llm_server_manager.start_profile.remote())
                 # streaming reward scores inside the gen window; colocate in the reward phase
                 if self.enable_agent_reward_loop:
                     self.reward_loop_manager.start_profile()
@@ -2467,7 +2446,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
             if not self.separate:
                 self.checkpoint_manager.sleep_replicas()
             if curr_step_profile:
-                self.llm_server_manager.stop_profile()
+                ray.get(self.llm_server_manager.stop_profile.remote())
                 if self.enable_agent_reward_loop:
                     self.reward_loop_manager.stop_profile()
 

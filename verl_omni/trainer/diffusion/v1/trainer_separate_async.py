@@ -60,13 +60,13 @@ from verl.trainer.ppo.utils import Role
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import marked_timer
 
+from verl_omni.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import resolve_poll_interval
 from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
     register_diffusion_trainer,
 )
-from verl_omni.utils.config import is_diffusion_step_execution_enabled
-from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
+from verl_omni.utils.misc.config import is_diffusion_step_execution_enabled
 from verl_omni.workers.config.reward import reward_role_required
 from verl_omni.workers.detach_actor_worker import DiffusionDetachActorWorker
 from verl_omni.workers.rollout.diffusion_llm_server import DiffusionWholeSampleRetryLLMServerClient

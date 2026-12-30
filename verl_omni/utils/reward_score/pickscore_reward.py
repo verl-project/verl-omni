@@ -31,7 +31,7 @@ from PIL import Image
 from transformers import CLIPModel, CLIPProcessor
 from verl.utils.distributed.device import get_device_id, get_device_name
 
-from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.misc.asyncio_utils import await_owned
 from verl_omni.utils.reward_score.image_preference_utils import (
     RequestBatcher,
     clip_feature_tensor,
