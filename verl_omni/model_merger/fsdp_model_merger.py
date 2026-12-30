@@ -19,6 +19,7 @@ import os
 import shutil
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -28,6 +29,7 @@ from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from verl_omni.workers.engine.fsdp.utils.fsdp_utils import export_fsdp_lora_adapter
 
+from . import bagel
 from .architectures import _PIPELINES, _TRANSFORMERS
 from .base_model_merger import BaseModelMerger, MergeResult
 from .lora import LORA_METADATA_NAME, LoRAPlan, fuse_lora, plan_lora_fusion
@@ -151,8 +153,14 @@ def _pipeline_class(architecture: str):
     return getattr(diffusers, architecture)
 
 
-def _resolve_architecture(index: dict | None, config: dict) -> str:
+def _resolve_architecture(index: dict | None, config: dict, *, pipeline_output: bool, has_lora: bool) -> str:
     """Infer the architecture from the base artifact without a user-selected model name."""
+    if index is None and config.get("model_type") == "bagel":
+        if not pipeline_output or has_lora:
+            raise ValueError("Native BAGEL publishing requires a full generation actor and pipeline output")
+        return "BagelPipeline"
+    if pipeline_output and index is None:
+        raise ValueError("Pipeline export requires a complete base pipeline; use output_format=transformer")
     if index is not None:
         architecture = index.get("_class_name")
     else:
@@ -880,14 +888,14 @@ class FSDPModelMerger(BaseModelMerger):
         index_path = base / "model_index.json"
         index = read_json(index_path) if index_path.is_file() else None
         pipeline_output = self.config.output_format == "pipeline"
-        if pipeline_output and index is None:
-            raise ValueError("Pipeline export requires a complete base pipeline; use output_format=transformer")
         component = "transformer"
         model_root = base / component if index is not None else base
         if model_root.is_symlink():
             raise ValueError("Component directory symlinks are unsupported")
         component_config = read_json(model_root / "config.json")
-        architecture = _resolve_architecture(index, component_config)
+        architecture = _resolve_architecture(
+            index, component_config, pipeline_output=pipeline_output, has_lora=has_lora
+        )
         native_h3 = pipeline_output and architecture == "MiniMaxH3Pipeline"
         if not pipeline_output and architecture == "MiniMaxH3Pipeline" and index is not None:
             raise ValueError(
@@ -908,8 +916,18 @@ class FSDPModelMerger(BaseModelMerger):
         source_config_inventory = inventory(source_config_path.parent, [source_config_path])
         base_inventory = inventory(base, base_files)
 
-        native_weight_name = None
-        if native_h3:
+        tensor_directory = component if pipeline_output else "."
+        if architecture == "BagelPipeline":
+            artifact_type = "bagel_pipeline"
+            component = "BagelForTraining"
+            tensor_directory = "."
+            source_shapes, bagel_names = bagel.bagel_schema(base, source_config_path)
+            raw_weights = self.iter_merged_weights(source_shapes)
+            fp32_keys = set()
+            trained_weight_files = {base / bagel.EMA}
+            writer = partial(bagel.write_bagel_weights, base=base, names=bagel_names)
+        elif native_h3:
+            artifact_type = "minimax_h3_pipeline"
             _check_h3_pipeline(base)
             source_shapes, keep_fp32, source_config, native_mapping, native_shapes, native_source = _h3_source_schema(
                 source_config_path, model_root
@@ -919,8 +937,10 @@ class FSDPModelMerger(BaseModelMerger):
             )
             fp32_keys = _h3_source_fp32_keys(source_shapes, keep_fp32, native_mapping, native_source)
             trained_weight_files = set(native_mapping.values())
-            native_weight_name = "model.safetensors"
+            writer = partial(write_weights, weights_name="model.safetensors")
         else:
+            artifact_type = "diffusers_pipeline" if pipeline_output else "diffusers_transformer"
+            writer = write_weights
             if pipeline_output:
                 _check_pipeline(base, architecture, component)
             source_shapes, keep_fp32 = _transformer_schema(model_root, source_config_path, architecture)
@@ -945,13 +965,7 @@ class FSDPModelMerger(BaseModelMerger):
                 yield key, value
 
         with publication_directory(target) as staging:
-            tensor_directory = component if pipeline_output else "."
-            specs = write_weights(
-                staging / tensor_directory,
-                weights(),
-                self.config.max_shard_size,
-                weights_name=native_weight_name,
-            )
+            specs = writer(staging / tensor_directory, weights(), self.config.max_shard_size)
             rewritten = []
             copy_files = base_files if pipeline_output else [model_root / "config.json"]
             copied = {}
@@ -990,11 +1004,6 @@ class FSDPModelMerger(BaseModelMerger):
                 raise ValueError("Model rank inventory changed during export")
             import diffusers
 
-            artifact_type = (
-                "minimax_h3_pipeline"
-                if native_h3
-                else ("diffusers_pipeline" if pipeline_output else "diffusers_transformer")
-            )
             manifest = {
                 "schema_version": 1,
                 "artifact_type": artifact_type,

@@ -18,6 +18,7 @@ from pathlib import Path
 from safetensors import safe_open
 
 from .architectures import _PIPELINES, _TRANSFORMERS
+from .bagel import bagel_weight_files
 from .utils import (
     MANIFEST_NAME,
     inventory,
@@ -29,10 +30,9 @@ from .utils import (
 )
 
 
-def validate_artifact(target: str | Path) -> dict:
-    """Check portable output hashes, indexes and tensor metadata without source checkpoints."""
-    root = Path(target)
-    manifest = read_json(root / MANIFEST_NAME)
+def _validate_layout(root: Path, manifest: dict) -> None:
+    """Validate model identity and its allowed tensor directory before opening weights."""
+    native_bagel = manifest.get("artifact_type") == "bagel_pipeline"
     adapter = manifest.get("artifact_type") == "peft_adapter"
     if (
         type(manifest.get("schema_version")) is not int
@@ -43,15 +43,18 @@ def validate_artifact(target: str | Path) -> dict:
             "diffusers_transformer",
             "minimax_h3_pipeline",
             "peft_adapter",
+            "bagel_pipeline",
         }
-        or (manifest.get("architecture") != "peft" if adapter else manifest.get("architecture") not in _TRANSFORMERS)
+        or (not native_bagel and not adapter and manifest.get("architecture") not in _TRANSFORMERS)
+        or (adapter and manifest.get("architecture") != "peft")
+        or (native_bagel and manifest.get("architecture") != "BagelPipeline")
     ):
         raise ValueError("Unsupported merge manifest")
     component = manifest.get("trained_components")
     directory = manifest.get("tensor_directory")
     pipeline = manifest["artifact_type"] in {"diffusers_pipeline", "minimax_h3_pipeline"}
     native_h3 = manifest["artifact_type"] == "minimax_h3_pipeline"
-    if component != ["transformer"]:
+    if component != (["BagelForTraining"] if native_bagel else ["transformer"]):
         raise ValueError("Invalid trained component")
     if directory != ("transformer" if pipeline else "."):
         raise ValueError("Invalid tensor directory")
@@ -59,7 +62,10 @@ def validate_artifact(target: str | Path) -> dict:
         raise ValueError("Unsupported pipeline artifact")
     if native_h3 != (manifest["architecture"] == "MiniMaxH3Pipeline" and pipeline):
         raise ValueError("Invalid native MiniMax H3 artifact")
-    if adapter:
+    if native_bagel:
+        if read_json(root / "config.json").get("model_type") != "bagel":
+            raise ValueError("BAGEL config conflicts with manifest")
+    elif adapter:
         config = read_json(root / "adapter_config.json")
         # Manifests without task_type predate omni adapter export and are diffusion adapters.
         task_type = manifest.get("task_type")
@@ -76,6 +82,13 @@ def validate_artifact(target: str | Path) -> dict:
             raise ValueError("Transformer config conflicts with manifest")
     if pipeline and read_json(root / "model_index.json").get("_class_name") != manifest["architecture"]:
         raise ValueError("Pipeline config conflicts with manifest")
+
+
+def validate_artifact(target: str | Path) -> dict:
+    """Check portable output hashes, indexes and tensor metadata without source checkpoints."""
+    root = Path(target)
+    manifest = read_json(root / MANIFEST_NAME)
+    _validate_layout(root, manifest)
     files = manifest.get("files")
     if not isinstance(files, dict) or not files or MANIFEST_NAME in files:
         raise ValueError("Invalid output inventory")
@@ -90,8 +103,13 @@ def validate_artifact(target: str | Path) -> dict:
         raise ValueError("Output file inventory mismatch or external symlink")
     if inventory(root, [root / name for name in files]) != files:
         raise ValueError("Output checksum mismatch")
-    weights_name = "adapter_model.safetensors" if adapter else ("model.safetensors" if native_h3 else None)
-    mapping = weight_files(root / directory, weights_name)
+    directory = manifest["tensor_directory"]
+    artifact = manifest["artifact_type"]
+    if artifact == "bagel_pipeline":
+        mapping = bagel_weight_files(root)
+    else:
+        weights_name = {"peft_adapter": "adapter_model.safetensors", "minimax_h3_pipeline": "model.safetensors"}
+        mapping = weight_files(root / directory, weights_name.get(artifact))
     if set(mapping) != set(manifest.get("tensors", {})):
         raise ValueError("Output tensor inventory mismatch")
     for path in set(mapping.values()):

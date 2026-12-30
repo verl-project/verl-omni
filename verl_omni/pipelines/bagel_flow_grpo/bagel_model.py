@@ -447,8 +447,11 @@ class TimestepEmbedder(nn.Module):
 class PositionEmbedding(nn.Module):
     def __init__(self, max_num_patch_per_side: int, hidden_size: int):
         super().__init__()
-        pos_embed = _get_2d_sincos_pos_embed(hidden_size, max_num_patch_per_side)
-        self.pos_embed = nn.Parameter(torch.from_numpy(pos_embed).float(), requires_grad=False)
+        if torch.get_default_device().type == "meta":
+            pos_embed = torch.empty(max_num_patch_per_side**2, hidden_size, dtype=torch.float32)
+        else:
+            pos_embed = torch.from_numpy(_get_2d_sincos_pos_embed(hidden_size, max_num_patch_per_side)).float()
+        self.pos_embed = nn.Parameter(pos_embed, requires_grad=False)
 
     def forward(self, position_ids: Tensor) -> Tensor:
         return self.pos_embed[position_ids]
@@ -634,6 +637,11 @@ class BagelForTraining(NonDiffusersModelBase):
         return model
 
 
+# The native checkpoint nests the language backbone but stores generation modules at the root.
+LANGUAGE_MODEL_PREFIX = "language_model.model."
+GENERATION_PREFIXES = ("time_embedder.", "vae2llm.", "llm2vae.", "latent_pos_embed.")
+
+
 def _map_checkpoint_to_training(state_dict: dict[str, Tensor], config: BagelTrainingConfig) -> dict:
     """Map ``ema.safetensors`` keys to ``BagelForTraining`` parameter names.
 
@@ -644,15 +652,5 @@ def _map_checkpoint_to_training(state_dict: dict[str, Tensor], config: BagelTrai
     Returns:
         Dict with keys matching ``BagelForTraining`` parameters.
     """
-    mapped: dict[str, Tensor] = {}
-    for src_key, tensor in state_dict.items():
-        dst_key: str | None = None
-        if src_key.startswith("language_model.model."):
-            dst_key = src_key[len("language_model.model.") :]
-        elif src_key.startswith("language_model."):
-            continue
-        elif src_key.startswith(("time_embedder.", "vae2llm.", "llm2vae.", "latent_pos_embed.")):
-            dst_key = src_key
-        if dst_key is not None:
-            mapped[dst_key] = tensor
-    return mapped
+    prefixes = (LANGUAGE_MODEL_PREFIX, *GENERATION_PREFIXES)
+    return {k.removeprefix(LANGUAGE_MODEL_PREFIX): v for k, v in state_dict.items() if k.startswith(prefixes)}
