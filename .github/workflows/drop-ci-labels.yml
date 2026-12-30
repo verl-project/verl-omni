@@ -265,7 +265,8 @@ jobs:
       (github.event.action == 'opened' ||
        github.event.action == 'synchronize' ||
        github.event.action == 'reopened' ||
-       ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+       (github.event.action == 'unlabeled' && contains(github.event.label.name, 'ci')) ||
+       (github.event.action == 'labeled' &&
         (github.event.label.name == 'ready-for-ci' ||
          github.event.label.name == 'ci-core' ||
          github.event.label.name == 'ci-e2e-omni' ||
@@ -282,7 +283,8 @@ jobs:
         (github.event.action == 'opened' ||
         github.event.action == 'synchronize' ||
         github.event.action == 'reopened' ||
-        ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+        (github.event.action == 'unlabeled' && contains(github.event.label.name, 'ci')) ||
+        (github.event.action == 'labeled' &&
         (github.event.label.name == 'ready-for-ci' ||
         github.event.label.name == 'ci-core' ||
         github.event.label.name == 'ci-e2e-omni' ||

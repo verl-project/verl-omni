@@ -908,8 +908,11 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
         ("skipped", "open", "labeled", "bug", False, False, "99999"),
         ("success", "open", "unlabeled", "ready-for-ci", False, True, "gate"),
         ("success", "open", "unlabeled", "ci-doc", False, True, "gate"),
-        ("success", "open", "unlabeled", "L3-nightly-ci", False, False, "99999"),
-        ("success", "open", "unlabeled", "L4-npu-ci", False, False, "99999"),
+        ("success", "open", "unlabeled", "L3-nightly-ci", False, True, "gate"),
+        ("success", "open", "unlabeled", "L4-npu-ci", False, True, "gate"),
+        ("success", "open", "unlabeled", "CI-CUSTOM", False, True, "gate"),
+        ("cancelled", "open", "unlabeled", "ready-for-ci", False, False, "99999"),
+        ("failure", "open", "unlabeled", "L3-nightly-ci", False, False, "99999"),
         ("skipped", "open", "unlabeled", "bug", False, False, "99999"),
         ("skipped", "open", "opened", "", True, False, "gate"),
     ):
