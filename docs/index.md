@@ -181,6 +181,7 @@ contributing/editing-agent-instructions.md
 contributing/ci_cd.md
 contributing/pr_lint_checks.md
 contributing/testing_guide.md
+contributing/testing_a_new_model.md
 contributing/integrating_prompt_embedding_cache.md
 contributing/integrating_an_omni_model.md
 contributing/integrating_a_diffusion_model.md

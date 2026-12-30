@@ -1,6 +1,6 @@
 # Testing Guide
 
-Last updated: 12/29/2026.
+Last updated: 12/30/2026.
 
 This guide explains the test hierarchy for `verl_omni`, starting with L1 CPU tests and leaving room for higher layers such as L2 GPU smoke tests.
 
@@ -179,7 +179,9 @@ Do not put real-checkpoint 100-step recipes in L2, and do not use L3 tensor
 `atol` dumps as the L4 pass/fail signal.
 
 For triggers, hardware, run commands, and runnable L3 nightly cases, see
-`ci_cd.md`.
+`ci_cd.md`. Which tests a new model integration owes on each device, and
+when an accelerator smoke is warranted, see
+[testing_a_new_model.md](testing_a_new_model.md).
 
 When adding a new layer section, include:
 
