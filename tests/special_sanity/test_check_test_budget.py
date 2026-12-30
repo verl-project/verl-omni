@@ -76,7 +76,7 @@ def test_misplaced_ci_imports(tmp_path: Path) -> None:
 
 def test_main_passes_under_the_ceiling(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--root", str(tmp_path)]) == EXIT_PASS
-    assert "0 skipped (ceiling 36); CI tests placed under tests/special_sanity." in capsys.readouterr().out
+    assert "0 skipped (ceiling 0); CI tests placed under tests/special_sanity." in capsys.readouterr().out
 
 
 def test_main_fails_on_misplaced_ci_tests(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -116,15 +116,15 @@ def test_main_fails_over_the_skip_ceiling(
     )
     assert main(["--root", str(tmp_path), "--junitxml", str(report)]) == EXIT_BUDGET
     out = capsys.readouterr().out
-    assert "2 tests were skipped, over the 1 ceiling" in out
+    assert "2 tests were skipped, over the ceiling of 1" in out
     assert "skipped: tests.utils.test_a_on_cpu::test_a" in out
 
 
-def test_main_reports_skips_under_the_ceiling(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_main_fails_on_any_skip_at_the_zero_ceiling(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     report = tmp_path / "unit.xml"
     _write_junit(report, _JUNIT_CASE.format(name="test_a", child=_JUNIT_SKIPPED))
-    assert main(["--root", str(tmp_path), "--junitxml", str(report)]) == EXIT_PASS
-    assert "1 skipped (ceiling 36)" in capsys.readouterr().out
+    assert main(["--root", str(tmp_path), "--junitxml", str(report)]) == EXIT_BUDGET
+    assert "1 tests were skipped, over the ceiling of 0" in capsys.readouterr().out
 
 
 def test_main_errors_on_a_missing_report(tmp_path: Path) -> None:

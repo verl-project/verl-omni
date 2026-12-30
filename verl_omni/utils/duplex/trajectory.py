@@ -35,6 +35,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
@@ -526,7 +527,29 @@ def pacing_corrupted(
 
 
 def _record_set_from_wire(wire: Mapping[str, Any], session_id: str) -> DuplexActionRecordSet:
-    """Decode one record set, surfacing every wire-contract violation as ``RecordSetError``."""
+    """Decode one record set, surfacing every wire-contract violation as ``RecordSetError``.
+
+    ``unit_offsets`` is checked against the token count before the decode: the
+    pinned decoder sizes its default ``model_actions`` from the raw offsets
+    (one entry per ``end - start``), so an oversized gap would allocate before
+    :func:`validate_record_sets` could reject it.
+    """
+    try:
+        unit_offsets = tuple(int(value) for value in wire.get("unit_offsets") or (0,))
+        num_tokens = len(wire.get("token_ids") or ())
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RecordSetError(
+            f"duplex episode {session_id}: malformed action-record wire payload (unit_offsets / token_ids): {exc!r}"
+        ) from exc
+    if (
+        unit_offsets[0] != 0
+        or unit_offsets[-1] != num_tokens
+        or any(later <= earlier for earlier, later in pairwise(unit_offsets))
+    ):
+        raise RecordSetError(
+            f"duplex episode {session_id}: action record unit_offsets {unit_offsets} must hold one strictly "
+            f"increasing entry per unit boundary, from 0 to the token count {num_tokens}"
+        )
     try:
         return DuplexActionRecordSet.from_wire(wire)
     except (KeyError, TypeError, ValueError) as exc:
@@ -577,6 +600,10 @@ def reanchor_interruption(
         ValueError: When an index falls outside the fed chunks or the closing
             chunk precedes the first speech-carrying one — the driver and the
             records disagree.
+        PartialCaptureError: When an index names a fed chunk the capture
+            omitted (the close-flush tail :meth:`DuplexTrajectory.assemble`
+            tolerates): a fresh drive may capture it, and no interval is
+            invented for it here.
     """
     if trajectory.event.axis != AXIS_INTERRUPTION or speech_chunk_start_index is None or speech_chunk_end_index is None:
         return trajectory
@@ -590,18 +617,26 @@ def reanchor_interruption(
     client_spans = [
         interval for decision, interval in zip(decisions, intervals, strict=True) if decision.origin == ORIGIN_CLIENT
     ]
+    fed_count = len(trajectory.client_audio_chunks)
     start_index, end_index = int(speech_chunk_start_index), int(speech_chunk_end_index)
     for index in (start_index, end_index):
-        if not 1 <= index <= len(client_spans):
+        if not 1 <= index <= fed_count:
             raise ValueError(
                 f"duplex episode {trajectory.session_id}: speech chunk index {index} outside the "
-                f"{len(client_spans)} fed chunks; the driver and the records disagree"
+                f"{fed_count} fed chunks; the driver and the records disagree"
             )
     if start_index > end_index:
         raise ValueError(
             f"duplex episode {trajectory.session_id}: the closing speech chunk {end_index} precedes the "
             f"first speech-carrying chunk {start_index}; the driver and the records disagree"
         )
+    for index in (start_index, end_index):
+        if index > len(client_spans):
+            raise PartialCaptureError(
+                f"duplex episode {trajectory.session_id}: speech chunk index {index} names a fed chunk the "
+                f"capture omitted ({len(client_spans)} client-origin units for {fed_count} fed chunks); "
+                "a fresh drive may capture it"
+            )
     # The closing chunk's audio end, not its start: the start is up to one unit early.
     anchored = replace(
         trajectory.event,

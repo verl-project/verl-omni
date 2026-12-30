@@ -21,13 +21,11 @@ import threading
 import time
 from pathlib import Path
 
-import pytest
 import torch
 
 from verl_omni.utils import tracking
 
-if "fork" not in multiprocessing.get_all_start_methods():
-    pytest.skip("requires the fork start method", allow_module_level=True)
+assert "fork" in multiprocessing.get_all_start_methods(), "requires the fork start method"
 
 
 def _frames():
@@ -75,7 +73,6 @@ def test_fork_during_export_does_not_hang_it(tmp_path):
         exporter.join(timeout=10)
 
 
-@pytest.mark.skipif(not getattr(subprocess, "_USE_POSIX_SPAWN", False), reason="CPython has no posix_spawn path here")
 def test_export_spawns_ffmpeg_without_an_exec_status_pipe(monkeypatch, tmp_path):
     # The fork/exec fallback opens an exec-status pipe that a concurrent fork can inherit,
     # which blocks Popen itself; posix_spawn has no such pipe.
