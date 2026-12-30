@@ -199,7 +199,8 @@ fi
 
 mkdir -p -- "${OUTPUT_ROOT}"
 case ${OUTPUT_ROOT} in /*) ;; *) OUTPUT_ROOT="./${OUTPUT_ROOT}" ;; esac
-export OUTPUT_ROOT="$(CDPATH="" cd -P -- "${OUTPUT_ROOT}" && pwd -P)"
+OUTPUT_ROOT="$(CDPATH="" cd -P -- "${OUTPUT_ROOT}" && pwd -P)"
+export OUTPUT_ROOT
 ray stop --force || true
 
 failed=0
