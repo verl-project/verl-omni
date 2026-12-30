@@ -1,6 +1,6 @@
 # How to Add a New Omni Model
 
-Last updated: 12/20/2026.
+Last updated: 12/29/2026.
 
 This guide walks through adding a new omni (multimodal autoregressive) model to
 the verl-omni training framework. It uses the Qwen3-Omni Thinker adapter as a
@@ -160,8 +160,10 @@ When extending this path, cover adapter dispatch, unsupported-config rejection
 and config isolation, plus logits/gradient parity and modality forward/backward
 behavior. The existing
 [config tests](../../tests/trainer/omni/test_audiomcq_megatron_config_on_cpu.py)
-and [THD tests](../../tests/pipelines/test_qwen3_omni_megatron_inputs_on_cpu.py)
-are examples. Report dependency revisions and validation topology with results.
+are examples. Megatron adapters have no further CPU test in the suite: Megatron-gated
+tests stay out until a CI tier installs Megatron-Core (see
+[L1 CPU tests](testing_guide.md#l1-cpu-tests)). Report dependency revisions and
+validation topology with results.
 A toy smoke establishes structural execution, not learning quality or full-model
 parallelism; changes to computation, dependencies or parallelism need validation
 at the affected topology before claiming support.

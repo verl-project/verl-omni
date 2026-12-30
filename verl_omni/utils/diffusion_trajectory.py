@@ -78,8 +78,15 @@ def restore_trajectory_endpoints(batch: TensorDict, fields: list[str] | None) ->
     if _ENDPOINTS not in batch or _INDICES not in batch or _CURRENT in batch or _NEXT in batch:
         raise ValueError("Expected a batch of indexed diffusion trajectory rows with both storage columns.")
 
+    indices = batch[_INDICES]
+    if indices.is_nested:
+        # TransferQueue can return even fixed-length index rows as a jagged tensor.
+        indices = torch.stack(indices.unbind())
+    if indices.dtype != torch.long or indices.ndim != 3 or indices.shape[-1] != 2 or (indices < 0).any():
+        raise ValueError("Expected nonnegative int64 endpoint indices shaped (batch, steps, 2).")
+
     endpoints = batch.pop(_ENDPOINTS)
-    indices = batch.pop(_INDICES)
+    batch.pop(_INDICES)
     batch.pop(_STEP_IDS, None)
     for column, field in enumerate((_CURRENT, _NEXT)):
         if fields is not None and field not in fields:

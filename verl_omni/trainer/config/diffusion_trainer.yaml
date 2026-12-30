@@ -70,7 +70,7 @@ algorithm:
   # direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
   trainer_type: policy_gradient
 
-  # Distillation method used when trainer_type is distillation; only tdm is implemented
+  # Distillation method used when trainer_type is distillation (tdm or pdmd)
   distillation_method: tdm
 
   # Sample provenance: online (rollout+reward engines) or offline (actor-only, precomputed batches)
@@ -293,6 +293,9 @@ trainer:
 
     # Store exact shared endpoints in TransferQueue for pipelines that emit selected transition IDs.
     index_trajectory_endpoints: false
+
+    # Maximum bytes of CPU trajectory tensor storage retained per worker between calls. Zero disables reuse.
+    trajectory_cache_max_bytes: 0
 
     # Reporting-only diagnostics; no tuning, stopping, recovery or checkpoint actions.
     watchdog:

@@ -74,19 +74,21 @@ def test_adjacent_steps_keep_distinct_replay_bytes():
     )
 
 
-def test_ragged_endpoint_pools_keep_per_row_indices():
+@pytest.mark.parametrize("nested_indices", [False, True])
+def test_ragged_endpoint_pools_keep_per_row_indices(nested_indices):
     rows = [_trajectory([0, 1, 2]), _trajectory([0, 2, 4])]
     legacy = [row.copy() for row in rows]
     for row in rows:
         pack_trajectory_endpoints(row)
+    pairs = [row["trajectory_endpoint_indices"] for row in reversed(rows)]
     batch = TensorDict(
         {
             "trajectory_endpoints": torch.nested.as_nested_tensor(
                 [rows[1]["trajectory_endpoints"], rows[0]["trajectory_endpoints"]], layout=torch.jagged
             ),
-            "trajectory_endpoint_indices": torch.stack(
-                [rows[1]["trajectory_endpoint_indices"], rows[0]["trajectory_endpoint_indices"]]
-            ),
+            "trajectory_endpoint_indices": torch.nested.as_nested_tensor(pairs, layout=torch.jagged)
+            if nested_indices
+            else torch.stack(pairs),
         },
         batch_size=[2],
     )
@@ -107,4 +109,17 @@ def test_paired_rows_are_compatible():
 def test_incomplete_indexed_rows_raise():
     batch = TensorDict({"trajectory_endpoints": torch.zeros(1, 2, 3, 4)}, batch_size=[1])
     with pytest.raises(ValueError, match="both storage columns"):
+        restore_trajectory_endpoints(batch, None)
+
+
+@pytest.mark.parametrize("pair", [[-1, 1], [0, 1, 2]])
+def test_invalid_endpoint_indices_cannot_silently_select_a_pair(pair):
+    batch = TensorDict(
+        {
+            "trajectory_endpoints": torch.arange(12).reshape(1, 3, 4),
+            "trajectory_endpoint_indices": torch.tensor([[pair]]),
+        },
+        batch_size=[1],
+    )
+    with pytest.raises(ValueError, match="endpoint indices"):
         restore_trajectory_endpoints(batch, None)

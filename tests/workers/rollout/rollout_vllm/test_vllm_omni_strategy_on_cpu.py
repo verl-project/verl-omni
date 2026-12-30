@@ -1290,6 +1290,24 @@ def test_ar_strategy_preserves_qwen3_omni_full_without_combiner(monkeypatch):
     server._temp_deploy_ctx.cleanup()
 
 
+@pytest.mark.parametrize("supported", [None, False, True])
+def test_seed_groups(monkeypatch, supported):
+    class Pipeline:
+        uses_seed_groups = supported
+
+    model = SimpleNamespace(architecture="Architecture", algorithm="Algorithm")
+    if supported is not None:
+        registry = diffusion_strategy_module.VllmOmniPipelineBase._registry
+        monkeypatch.setitem(registry, (model.architecture, model.algorithm), Pipeline)
+    rollout = DiffusionRolloutConfig(n=24, seed_group_size=6)
+    strategy = DiffusionStrategy(SimpleNamespace(config=rollout, model_config=model))
+    if supported:
+        strategy.prepare_engine_args({}, Namespace())
+    else:
+        with pytest.raises(ValueError, match="seed_group_size"):
+            strategy.prepare_engine_args({}, Namespace())
+
+
 def test_diffusion_strategy_preserves_engine_argument_preparation(monkeypatch):
     imported = []
     monkeypatch.setattr(diffusion_strategy_module, "import_external_libs", imported.append)
@@ -1742,6 +1760,7 @@ def test_ar_deploy_config_omits_text_encoder_tp_size_on_ar_stages(tmp_path, monk
 
     class _Adapter:
         combine_engine_outputs = OmniRolloutPipelineBase.combine_engine_outputs
+        deploy_config_overrides = OmniRolloutPipelineBase.deploy_config_overrides
 
         @staticmethod
         def ensure_pipeline_registered(pipeline_mode):

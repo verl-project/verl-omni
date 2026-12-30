@@ -61,7 +61,7 @@ class MiniMaxH3WeightSyncMixin(MiniMaxH3WeightSyncBase):
         return super().encode_prompt(prepared)
 
     def _ensure_prompt_text(self, request: Any) -> None:
-        """Expose Agent Loop IDs while satisfying upstream's text check."""
+        """Expose Agent Loop IDs and put them in the prompt text, which upstream's prompt cache uses as its key."""
         self._h3_prompt_ids = None
         prompts = getattr(request, "prompts", None)
         custom_prompt = prompts[0] if prompts and isinstance(prompts[0], dict) else getattr(request, "prompt", None)
@@ -84,7 +84,7 @@ class MiniMaxH3WeightSyncMixin(MiniMaxH3WeightSyncBase):
         self._h3_prompt_ids = torch.as_tensor([int(token) for token in token_ids], dtype=torch.long)
         if self._h3_prompt_ids.numel() == 0:
             raise ValueError("MiniMax H3 requires non-empty prompt_ids.")
-        custom_prompt["prompt"] = "[pretokenized]"
+        custom_prompt["prompt"] = f"[pretokenized:{self._h3_prompt_ids.tolist()}]"
 
     def map_lora_update_to_engine(
         self,

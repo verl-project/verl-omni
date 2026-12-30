@@ -86,6 +86,12 @@ def test_delta_sharded_rejects_non_separate_async_modes(mode):
         validate_config(_delta_config(trainer={"v1": {"trainer_mode": mode}}))
 
 
+def test_delta_sharded_rejects_old_rollout_policy():
+    config = _delta_config(actor_rollout_ref={"rollout": {"rollout_adapter": "old"}})
+    with pytest.raises(ValueError, match="rollout_adapter"):
+        validate_config(config)
+
+
 def test_delta_sharded_rejects_legacy_diffusion_trainer():
     # trainer.v1.trainer_mode=separate_async but the v0 runner was selected
     with pytest.raises(ValueError, match="use_v1"):

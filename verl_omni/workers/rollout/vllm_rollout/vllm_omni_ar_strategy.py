@@ -18,6 +18,7 @@ import math
 import os
 import tempfile
 from argparse import Namespace
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import yaml
@@ -34,10 +35,6 @@ from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
 from verl_omni.utils.config import reject_engine_side_expert_parallel, validate_expert_parallel_degree
 from verl_omni.workers.config import OmniModelConfig
-from verl_omni.workers.rollout.vllm_rollout.process_hidden_states import (
-    RETURN_FLAG_KEY,
-    extract_hidden_states,
-)
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniStrategyBase
 
 logger = logging.getLogger(__file__)
@@ -45,6 +42,19 @@ logger.setLevel(logging.INFO)
 
 _SCORED_PROMPT_IDS_KEY = "_verl_omni_scored_prompt_ids"  # popped before the engine call
 _STAGE_HANDOFF_CONNECTOR = "stage_handoff"
+
+
+def _extract_teacher_hidden_states(req_output) -> object:
+    outputs = getattr(req_output, "outputs", None)
+    if not outputs:
+        return None
+    multimodal_output = getattr(outputs[0], "multimodal_output", None)
+    if multimodal_output is None:
+        return None
+    if isinstance(multimodal_output, dict):
+        return multimodal_output.get("teacher_hidden_states")
+    getter = getattr(multimodal_output, "get", None)
+    return getter("teacher_hidden_states") if callable(getter) else None
 
 
 def lora_engine_extras(model_config: OmniModelConfig) -> dict[str, Any]:
@@ -79,6 +89,42 @@ def _drop_none_mapping_values(value: Any) -> Any:
     return value
 
 
+def _duplex_session_capacity(engine_kwargs: dict[str, Any], config: Any) -> int | None:
+    """The session cap of a duplex deploy, or ``None`` when the knob is unset.
+
+    ``engine_kwargs.vllm_omni.duplex_session.max_sessions_per_worker`` times
+    ``rollout.agent.num_workers``. Unset, the adapter's own
+    ``duplex_session.max_sessions`` stands.
+
+    Args:
+        engine_kwargs: The ``engine_kwargs.vllm_omni`` mapping.
+        config: The rollout config.
+
+    Returns:
+        The number of sessions one rollout wave may admit.
+
+    Raises:
+        ValueError: When either factor is not a positive integer, or
+            ``duplex_session`` is not a mapping.
+    """
+    duplex_session = engine_kwargs.get("duplex_session")
+    if duplex_session is not None and not isinstance(duplex_session, Mapping):
+        raise ValueError(
+            f"engine_kwargs.vllm_omni.duplex_session must be a mapping, got {type(duplex_session).__name__}"
+        )
+    per_worker = (duplex_session or {}).get("max_sessions_per_worker")
+    if per_worker is None:
+        return None
+    num_workers = config.agent.num_workers
+    for name, value in (
+        ("duplex_session.max_sessions_per_worker", per_worker),
+        ("rollout.agent.num_workers", num_workers),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"duplex session capacity: {name} must be a positive integer, got {value!r}")
+    return per_worker * num_workers
+
+
 _TIMEOUT_KEYS = frozenset({"stage_init_timeout", "stage-init-timeout", "init_timeout", "init-timeout"})
 
 
@@ -92,6 +138,9 @@ class ARStrategy(OmniStrategyBase):
 
     rollout_config_cls = RolloutConfig
     model_config_cls = OmniModelConfig
+    #: The server monkey-patches the model runner for this mode
+    #: (``collective_rpc("monkey_patch_model")`` after engine start).
+    patches_model_runner = True
 
     def __init__(self, server: Any) -> None:
         super().__init__(server)
@@ -297,6 +346,27 @@ class ARStrategy(OmniStrategyBase):
         tp_size = self.server.config.tensor_model_parallel_size
 
         deploy_dict: dict[str, object] = {"pipeline": pipeline_id}
+        deploy_dict.update(adapter_cls.deploy_config_overrides(pipeline_mode))
+        if deploy_dict.get("session_mode") == "duplex":
+            if lora_extras:
+                # The pinned duplex engine reads no LoRA selector from the session config, so a
+                # trainable unmerged adapter would be synced but never selected: every session
+                # would run the base weights while the actor trains the adapter. Merged LoRA
+                # rides in the base weights and needs no engine LoRA args (lora_extras is empty).
+                raise ValueError(
+                    "vLLM-Omni's duplex engine takes LoRA only as merged weights: the session config "
+                    "carries no LoRA selector, so rollout sessions would run the base weights while the "
+                    "actor trains the adapter. Set actor_rollout_ref.model.lora.merge=True."
+                )
+            capacity = _duplex_session_capacity(engine_kwargs, self.server.config)
+            if capacity is not None:
+                # A parked session holds its runner slot until the next step frees it, so the
+                # policy stage's table must hold a whole wave (the global cap would bind every stage).
+                session = dict(deploy_dict.get("duplex_session") or {})
+                session["max_sessions"] = capacity
+                deploy_dict["duplex_session"] = session
+                stage_extras[policy_stage_id].setdefault("max_num_seqs", capacity)
+                engine_kwargs["max_num_seqs"] = None
         # Default to serial execution: the orchestrator's async-chunk prewarm
         # submits unconditioned placeholder requests that crash downstream
         # stages whose preprocess needs bridge tensors (e.g. MiniCPM-o's talker).
@@ -498,7 +568,7 @@ class ARStrategy(OmniStrategyBase):
         if return_hidden:
             policy_stage_params = params[self._policy_stage_index] if isinstance(params, list) else params
             extra_args = dict(policy_stage_params.extra_args or {})
-            extra_args[RETURN_FLAG_KEY] = True
+            extra_args["return_hidden_states"] = True
             policy_stage_params.extra_args = extra_args
         return prompt, params
 
@@ -566,7 +636,7 @@ class ARStrategy(OmniStrategyBase):
 
         # Teacher hidden states ride CompletionOutput.multimodal_output when the
         # request opted in via sampling_params["return_hidden_states"].
-        hidden = extract_hidden_states(req_output)
+        hidden = _extract_teacher_hidden_states(req_output)
         if hidden is not None:
             extra_fields["teacher_hidden_states"] = hidden
         completion = req_output.outputs[0]

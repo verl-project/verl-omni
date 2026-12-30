@@ -37,8 +37,7 @@ _BOOGU_LAYER_PREFIXES = (
 
 @pytest.fixture(scope="module", autouse=True)
 def _single_rank_process_group(tmp_path_factory):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is required for FSDP LoRA collection tests.")
+    assert torch.cuda.is_available(), "CUDA is required for FSDP LoRA collection tests."
     if dist.is_initialized():
         yield
         return
@@ -53,7 +52,8 @@ def _single_rank_process_group(tmp_path_factory):
 
 
 def _build_tiny_boogu_model():
-    boogu_transformer = pytest.importorskip("boogu.models.transformers.transformer_boogu")
+    from boogu.models.transformers import transformer_boogu as boogu_transformer
+
     model = boogu_transformer.BooguImageTransformer2DModel(
         hidden_size=64,
         num_layers=2,
