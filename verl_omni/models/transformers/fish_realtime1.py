@@ -1,0 +1,64 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+# SPDX-License-Identifier: Apache-2.0
+"""Train the Fish speech-conditioned text policy using the rollout encoder."""
+
+import torch
+from torch import nn
+from transformers import GenerationMixin, PreTrainedModel
+from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextModel
+from vllm_omni.model_executor.models.fish_omni.configuration_fish_omni import FishOmniConfig
+from vllm_omni.model_executor.models.fish_realtime.audio_encoder import FishCausalAudioEncoder, precompute_freqs_cis
+
+
+class FishThinker(PreTrainedModel, GenerationMixin):
+    """Preserve the checkpoint namespace so merged weights can be sent directly to vLLM-Omni."""
+
+    config_class = FishOmniConfig
+    supports_gradient_checkpointing = True
+    _supports_flash_attn = True
+    _supports_sdpa = True
+    _no_split_modules = ["Qwen3_5MoeDecoderLayer", "FishCausalAudioEncoder"]
+    _keys_to_ignore_on_load_unexpected = [r"^mtp\."]
+    _is_stateful = True
+
+    def __init__(self, config):
+        super().__init__(config)
+        if not config.is_thinker_only:
+            raise ValueError("Expected a Fish Realtime1-Mini-Thinker checkpoint")
+        text = config.text_config
+        self.audio_encoder = FishCausalAudioEncoder(config.audio_encoder_config).requires_grad_(False)
+        self.model = nn.Module()
+        self.model.language_model = Qwen3_5MoeTextModel(text)
+        self.lm_head = nn.Linear(text.hidden_size, text.vocab_size, bias=False)
+        self.post_init()
+
+    def reset_audio_rope(self):
+        """Restore the non-persistent audio RoPE cache after HF materializes meta buffers."""
+        encoder = self.audio_encoder
+        encoder.freqs_cis = precompute_freqs_cis(
+            encoder.max_source_positions, encoder.head_dim, base=getattr(encoder.config, "rope_base", 10000.0)
+        ).to(encoder.conv2d1.weight.device)
+
+    def get_input_embeddings(self):
+        return self.model.language_model.embed_tokens
+
+    def forward(
+        self, input_ids, audio_frames=None, audio_lengths=None, attention_mask=None, position_ids=None, **kwargs
+    ):
+        embeddings = self.get_input_embeddings()(input_ids)
+        mask = input_ids == self.config.audio_pad_token_id
+        if audio_frames is not None:
+            if audio_lengths is None:
+                raise ValueError("Packed audio frames require audio_lengths")
+            with torch.no_grad():
+                audio = self.audio_encoder(audio_frames.T.contiguous(), audio_lengths)
+            if mask.sum() != audio.shape[0]:
+                raise ValueError("Audio embeddings do not match expanded audio tokens")
+            embeddings = embeddings.masked_scatter(mask.unsqueeze(-1), audio.to(embeddings))
+        elif mask.any():
+            raise ValueError("Missing audio for Fish prompt")
+        outputs = self.model.language_model(
+            inputs_embeds=embeddings, position_ids=position_ids, attention_mask=attention_mask, use_cache=False
+        )
+        return CausalLMOutputWithPast(logits=self.lm_head(outputs.last_hidden_state))

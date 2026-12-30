@@ -28,6 +28,14 @@ def record(tmp_path):
     return {"audio_path": "clip.wav", "question": "Which sound?", "choices": ["A bell", "A voice"], "answer": "A voice"}
 
 
+def test_letter_prompt_preserves_scoring(record, tmp_path):
+    original = build_rl_row(record, tmp_path, 7)
+    letter = build_rl_row(record, tmp_path, 7, letter_only=True)
+    assert original["prompt"][0]["content"].endswith("Output the final answer in <answer> </answer>.")
+    assert "single correct option letter" in letter["prompt"][0]["content"]
+    assert original["reward_model"] == letter["reward_model"]
+
+
 def test_row_preserves_option_order_and_audio(record, tmp_path):
     row = build_rl_row(record, tmp_path, 7)
     assert row["prompt"][0]["content"].count("<audio>") == 1

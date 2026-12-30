@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/28/2026.
+Last updated: 12/30/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -361,6 +361,12 @@ a supported recipe until that validation lands.
 ---
 
 ## Omni-Modality Models
+
+### Fish Realtime1-Mini-Thinker
+
+[AudioMCQ GRPO](../examples/fish_realtime1/grpo_trainer_fish_realtime1.md) trains the
+text policy of `fishaudio/realtime1-mini-thinker` with FSDP2 LoRA and single-stage
+vLLM-Omni rollout. The audio encoder stays frozen.
 
 ### Qwen3-Omni-30B-A3B Thinker
 

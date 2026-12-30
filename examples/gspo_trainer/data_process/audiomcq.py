@@ -14,7 +14,7 @@ import pandas as pd
 DATA_SOURCE = "Harland/AudioMCQ-StrongAC-GeminiCoT"
 
 
-def build_rl_row(record: dict, audio_root: Path, index: int) -> dict:
+def build_rl_row(record: dict, audio_root: Path, index: int, *, letter_only: bool = False) -> dict:
     """Preserve option order and exact labels; reject ambiguous or missing inputs."""
     question = record.get("question")
     choices = record.get("choices")
@@ -41,9 +41,15 @@ def build_rl_row(record: dict, audio_root: Path, index: int) -> dict:
         raise ValueError("missing_audio")
     label_index = choices.index(answer)
     options = "\n".join(f"{chr(65 + i)}. {choice}" for i, choice in enumerate(choices))
+    instruction = (
+        "Reply with only the single correct option letter inside <answer> and </answer>. "
+        "Do not include the option text or an explanation."
+        if letter_only
+        else "Output the final answer in <answer> </answer>."
+    )
     prompt = (
         f"<audio>\n[Question] {question.strip()}\nPlease choose the answer from the following options:\n"
-        f"{options}\nOutput the final answer in <answer> </answer>."
+        f"{options}\n{instruction}"
     )
     return {
         "data_source": DATA_SOURCE,
@@ -85,7 +91,9 @@ def split_rows(rows: list[dict], validation_size: int, seed: int) -> tuple[list[
     return train, validation
 
 
-def convert(input_jsonl: Path, audio_root: Path, output_dir: Path, validation_size: int, seed: int) -> dict:
+def convert(
+    input_jsonl: Path, audio_root: Path, output_dir: Path, validation_size: int, seed: int, *, letter_only: bool = False
+) -> dict:
     """Audit AudioMCQ records and write a deterministic, asset-disjoint split.
 
     Args:
@@ -94,6 +102,7 @@ def convert(input_jsonl: Path, audio_root: Path, output_dir: Path, validation_si
         output_dir: New directory for the generated dataset; it must not exist.
         validation_size: Number of distinct audio assets held out for validation.
         seed: Seed used to shuffle audio assets before splitting.
+        letter_only: Request a single option letter while preserving the scoring contract.
 
     Returns:
         Report with source paths, seed, split row counts, and dropped-row reasons.
@@ -118,7 +127,7 @@ def convert(input_jsonl: Path, audio_root: Path, output_dir: Path, validation_si
             if not isinstance(record, dict):
                 raise ValueError(f"Line {index + 1} must contain a JSON object")
             try:
-                rows.append(build_rl_row(record, audio_root, index))
+                rows.append(build_rl_row(record, audio_root, index, letter_only=letter_only))
             except ValueError as error:
                 dropped[str(error)] += 1
     train, validation = split_rows(rows, validation_size, seed)
@@ -145,8 +154,9 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--validation-size", type=int, default=256, help="Number of held-out audio assets")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--letter-only", action="store_true", help="Prompt for a single option letter")
     args = parser.parse_args()
-    print(json.dumps(convert(args.input_jsonl, args.audio_root, args.output_dir, args.validation_size, args.seed)))
+    print(json.dumps(convert(**vars(args))))
 
 
 if __name__ == "__main__":

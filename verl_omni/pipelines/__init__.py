@@ -46,6 +46,7 @@ from . import (
     sd3_tdm,
     wan22_dance_grpo,
 )
+from . import fish_realtime1 as fish_realtime1
 from .bagel_flow_grpo import *  # noqa: F401, F403
 from .boogu_image_diffusion_nft import *  # noqa: F401, F403
 from .boogu_image_flow_grpo import *  # noqa: F401, F403
