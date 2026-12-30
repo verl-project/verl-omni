@@ -26,7 +26,7 @@ import pytest
 import torch
 
 import verl_omni.workers.engine_workers as ew
-from verl_omni.utils.config import LoRASettings
+from verl_omni.utils.misc.config import LoRASettings
 
 
 def _lora_settings(*, enabled=True, merge=False) -> LoRASettings:

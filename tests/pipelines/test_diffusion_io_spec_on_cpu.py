@@ -71,7 +71,9 @@ _PRIMARY_MODALITY = [
     ("verl_omni.pipelines.wan22_dance_grpo.vllm_omni_rollout_adapter", "WanPipeline", "dance_grpo", "video"),
     ("verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter", "LTX2Pipeline", "flow_grpo", "video"),
     ("verl_omni.pipelines.ltx2_omni_nft.vllm_omni_rollout_adapter", "LTX2Pipeline", "omni_nft", "video"),
+    ("verl_omni.pipelines.ltx2_diffusion_art.vllm_omni_rollout_adapter", "LTX2Pipeline", "diffusion_art", "video"),
     ("verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter", "MiniMaxH3Pipeline", "flow_grpo", "video"),
+    ("verl_omni.pipelines.minimax_h3_pdmd.vllm_omni_rollout_adapter", "MiniMaxH3Pipeline", "pdmd", "video"),
     (
         "verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter",
         "MiniMaxH3Pipeline",
@@ -83,6 +85,7 @@ _PRIMARY_MODALITY = [
 # (architecture, algorithm, declared audio sample rate) for joint video/audio pipelines.
 _JOINT_AUDIO_SAMPLE_RATE = [
     ("verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter", "MiniMaxH3Pipeline", "flow_grpo", 32000),
+    ("verl_omni.pipelines.minimax_h3_pdmd.vllm_omni_rollout_adapter", "MiniMaxH3Pipeline", "pdmd", 32000),
     (
         "verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter",
         "MiniMaxH3Pipeline",
@@ -91,6 +94,7 @@ _JOINT_AUDIO_SAMPLE_RATE = [
     ),
     ("verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter", "LTX2Pipeline", "flow_grpo", 24000),
     ("verl_omni.pipelines.ltx2_omni_nft.vllm_omni_rollout_adapter", "LTX2Pipeline", "omni_nft", 24000),
+    ("verl_omni.pipelines.ltx2_diffusion_art.vllm_omni_rollout_adapter", "LTX2Pipeline", "diffusion_art", 24000),
 ]
 
 

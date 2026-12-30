@@ -550,7 +550,7 @@ def test_upstream_skip_config_strips_the_v0_rollout_keys():
     from omegaconf.errors import ConfigKeyError
     from verl.trainer.utils.skip import SkipManager
 
-    from verl_omni.utils.skip.manager import upstream_skip_config
+    from verl_omni.trainer.utils.skip.manager import upstream_skip_config
 
     cfg = _make_config(drop_incomplete_groups=False)
     cfg.trainer.use_v1 = True

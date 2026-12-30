@@ -31,7 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
-from verl_omni.utils.config import LoRASettings
+from verl_omni.utils.misc.config import LoRASettings
 
 __all__ = ["SyncExport", "SyncRolloutAction", "SyncPlan", "resolve_lora_sync_plan"]
 

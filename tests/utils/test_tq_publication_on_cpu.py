@@ -36,7 +36,7 @@ from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorke
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.diffusion_algos import compute_flow_grpo_outcome_advantage
 from verl_omni.trainer.diffusion.v1 import tq_utils
-from verl_omni.utils.tq_publication import (
+from verl_omni.utils.distributed.tq_publication import (
     PUBLICATION_SCHEMA_VERSION,
     PUBLICATION_STATE_COMMITTED,
     PUBLICATION_STATE_FAILED,

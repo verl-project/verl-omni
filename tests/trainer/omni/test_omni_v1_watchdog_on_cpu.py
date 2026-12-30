@@ -48,7 +48,7 @@ def config_name(request):
     return request.param
 
 
-@patch("verl_omni.trainer.training_watchdog.TrainingWatchdog")
+@patch("verl_omni.trainer.utils.training_watchdog.TrainingWatchdog")
 def test_defaults_disabled_and_invalid_enabled(constructor, parent, config_name):
     config = _config(config_name=config_name)
     cfg = config.trainer.v1.watchdog

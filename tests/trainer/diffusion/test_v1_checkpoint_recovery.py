@@ -268,7 +268,7 @@ def test_sealed_publication_commit_sample_and_abort_on_real_tq(initialized_tq):
 
     from tests.trainer.diffusion.test_v1_streaming_dataloader_on_cpu import _make_actor, _sample
     from verl_omni.agent_loop.diffusion_agent_loop import _InternalDiffusionAgentLoopOutput
-    from verl_omni.utils.tq_publication import (
+    from verl_omni.utils.distributed.tq_publication import (
         TAG_PUBLICATION_STATE,
         PromptPublication,
     )

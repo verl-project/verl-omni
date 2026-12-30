@@ -37,8 +37,8 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
 from verl_omni.agent_loop.utils import derive_rollout_seed, derive_validation_seed
 from verl_omni.pipelines.rollout_media import ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
 from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
-from verl_omni.utils.asyncio_utils import await_owned, settle_owned
-from verl_omni.utils.tq_publication import PromptPublication, SupersededPublicationError
+from verl_omni.utils.distributed.tq_publication import PromptPublication, SupersededPublicationError
+from verl_omni.utils.misc.asyncio_utils import await_owned, settle_owned
 from verl_omni.workers.config.reward import named_streaming_enabled
 
 logger = logging.getLogger(__name__)

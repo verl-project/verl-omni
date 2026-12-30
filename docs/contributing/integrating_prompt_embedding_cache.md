@@ -109,7 +109,7 @@ supplies IDs, masks, or text to the text encoder.
 
 The cache configuration must be exposed through
 `DiffusionRolloutConfig` and forwarded by
-[`vllm_omni_async_server.py`](../../verl_omni/workers/rollout/vllm_rollout/vllm_omni_async_server.py)
+[`vllm_omni_async_server.py`](../../verl_omni/workers/rollout/vllm/vllm_omni_async_server.py)
 to `AsyncOmni`:
 
 ```yaml

@@ -170,7 +170,7 @@ class TestProcessorPreparationHook:
             patch.object(runner, "add_reward_model_resource_pool"),
             patch.object(runner, "add_ref_policy_worker"),
             patch.object(runner, "init_resource_pool_mgr", side_effect=_StopAfterProcessor),
-            patch("verl_omni.utils.fs.resolve_model_local_dir", return_value=str(model_dir)),
+            patch("verl_omni.utils.misc.fs.resolve_model_local_dir", return_value=str(model_dir)),
             patch("verl.utils.hf_tokenizer", return_value="tokenizer"),
             patch("verl.utils.hf_processor", side_effect=_fake_hf_processor),
             pytest.raises(_StopAfterProcessor),
