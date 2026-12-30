@@ -239,7 +239,10 @@ groups fit within 8 GPUs:
 | all groups | `0,1`, `2,3`, and `4,5,6,7` |
 
 The mapping is intentionally conservative; `tests/special_sanity/test_gpu_smoke_selector_coverage.py` asserts every
-file under `verl_omni/**` resolves to an explicit rule or a bucket and that no bucket matches zero files:
+file under `verl_omni/**` resolves to an explicit rule or a bucket and that no bucket matches zero files. Explicit
+rules win over the bucket rows below, which apply only to a `verl_omni/**` path no explicit rule matches — for
+example `verl_omni/utils/reward_score/pickscore_reward.py` and `imagebind.py` select only `ci-e2e-diffusion`, and
+`verl_omni/trainer/config/{data,optim,profiler}/**` keep `ci-core` through the full-suite rule:
 
 | Changed paths | Selected group |
 |---|---|
