@@ -801,6 +801,7 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
         "tests/gpu_smoke/lib_gpu_smoke.sh",
         "tests/nightly/collect_metrics.py",
         "tests/npu_smoke/**",
+        "tests/special_e2e/build_qwen3_tts_tiny_random.py",
         "tests/special_e2e/check_diffusion_numerical_health.py",
     ):
         assert required_path in cpu_tests["on"]["push"]["paths"]

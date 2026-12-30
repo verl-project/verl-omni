@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/29/2026.
+Last updated: 12/30/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -147,16 +147,17 @@ in `tests/npu_smoke/requirements_tts_smoke.txt`. Only E2E and shard 1 prepare
 these dependencies. Remove the workflow installation fallback once the CI
 image includes and verifies SoX, the same SDK revision, and the audio pins.
 
-After installing the prerequisites, cache the tiny source configs and
-tokenizer files before an offline run:
+After installing the prerequisites, verify SoX, imports, installed audio
+versions, and project bounds offline:
 
 ```bash
 bash tests/npu_smoke/prepare_tts_smoke.sh
 ```
 
-Use `--check-only` to check SoX, imports, installed audio versions, and project
-bounds without downloading the source. The workflow checks the SDK source
-against the pinned archive separately.
+`--check-only` is accepted as an alias. The workflow checks the SDK source
+against the pinned archive separately, and
+`tests/special_e2e/build_qwen3_tts_tiny_random.py` builds the tiny 16-codebook
+checkpoint offline at launcher time.
 The launcher runs two full-parameter updates with the existing duration reward.
 
 ## Add a New NPU Smoke Test

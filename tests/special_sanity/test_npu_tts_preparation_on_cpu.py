@@ -13,7 +13,6 @@
 # limitations under the License.
 """Exercise offline TTS preparation without model packages or network access."""
 
-import json
 import os
 import shutil
 import subprocess
@@ -50,7 +49,7 @@ def preparation_runtime(tmp_path):
     stub = bins / "python3"
     stub.write_text(
         f"#!{sys.executable}\n"
-        "import json,os,pathlib,sys,types\n"
+        "import os,sys,types\n"
         "sys.path.insert(0, os.getcwd())\n"
         "if sys.argv[1:] != ['-']: raise SystemExit(91)\n"
         "for name in ('librosa','onnxruntime','soundfile','sox','qwen_tts',"
@@ -58,36 +57,27 @@ def preparation_runtime(tmp_path):
         "    sys.modules[name]=types.ModuleType(name)\n"
         "sys.modules['qwen_tts.core.models.modeling_qwen3_tts'].Qwen3TTSForConditionalGeneration=object\n"
         "hub=types.ModuleType('huggingface_hub')\n"
-        "hub.snapshot_download=lambda *args,**kwargs:pathlib.Path(os.environ['CACHE_CAPTURE']).write_text("
-        "json.dumps(dict(args=args,kwargs=kwargs)))\n"
+        "hub.snapshot_download=lambda *args,**kwargs: (_ for _ in ()).throw("
+        "AssertionError('prepare_tts_smoke.sh must not contact huggingface_hub'))\n"
         "sys.modules['huggingface_hub']=hub\n"
         "exec(compile(sys.stdin.read(),'<preparation>','exec'))\n"
     )
     stub.chmod(0o755)
     (bins / "sox").write_text("#!/bin/sh\nexit 0\n")
     (bins / "sox").chmod(0o755)
-    env = dict(os.environ, PATH=f"{bins}:{os.environ['PATH']}", CACHE_CAPTURE=str(tmp_path / "cache.json"))
+    env = dict(os.environ, PATH=f"{bins}:{os.environ['PATH']}")
     return root, scripts, env
 
 
 @pytest.mark.parametrize("check_only", [False, True])
 def test_preparation_checks_without_installing_packages(preparation_runtime, check_only):
-    """Preparation imports prerequisites and downloads only the pinned source."""
+    """Preparation validates prerequisites offline without contacting Hugging Face Hub."""
     _, scripts, env = preparation_runtime
     command = ["bash", str(scripts / "prepare_tts_smoke.sh")]
     if check_only:
         command.append("--check-only")
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
-    capture = Path(env["CACHE_CAPTURE"])
-    assert capture.exists() != check_only
-    if not check_only:
-        data = json.loads(capture.read_text())
-        assert data["args"] == ["optimum-intel-internal-testing/tiny-random-qwen3-tts"]
-        assert data["kwargs"] == {
-            "revision": "6374d605b31381cac6f9577f5e742af2f76ba79c",
-            "allow_patterns": ["*.json", "merges.txt"],
-        }
 
 
 @pytest.mark.parametrize("requirement", ["librosa>=0.12.0", "librosa<0.11"])
@@ -101,7 +91,6 @@ def test_project_bounds_reject_incompatible_pins(preparation_runtime, requiremen
     )
     assert result.returncode != 0
     assert "conflicts with pyproject.toml" in result.stderr
-    assert not Path(env["CACHE_CAPTURE"]).exists()
 
 
 def test_preparation_requires_exact_ci_pins(preparation_runtime):
@@ -114,7 +103,6 @@ def test_preparation_requires_exact_ci_pins(preparation_runtime):
     )
     assert result.returncode != 0
     assert "Expected an exact audio smoke pin" in result.stderr
-    assert not Path(env["CACHE_CAPTURE"]).exists()
 
 
 def test_check_only_rejects_stale_installed_package(preparation_runtime):
@@ -130,4 +118,3 @@ def test_check_only_rejects_stale_installed_package(preparation_runtime):
     )
     assert result.returncode != 0
     assert "Expected soundfile==" in result.stderr
-    assert not Path(env["CACHE_CAPTURE"]).exists()

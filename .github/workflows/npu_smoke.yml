@@ -180,7 +180,7 @@ jobs:
           python tests/special_e2e/build_qwen_image_tiny_random.py \
             --output-dir "${MODEL_PATH}" --force
       # Remove the fallback once the CI image ships the pinned SDK, audio packages and SoX.
-      - name: Ensure Qwen3-TTS prerequisites and cache the tiny source
+      - name: Ensure Qwen3-TTS prerequisites
         if: matrix.group == 'e2e' || matrix.group == 'shard-1'
         shell: bash
         run: |
