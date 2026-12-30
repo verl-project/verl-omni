@@ -112,6 +112,17 @@ actor_rollout_ref.model.attn_backend=flash_varlen_hub
 actor_rollout_ref.rollout.rollout_attn_backend=FLASH_ATTN_HUB
 ```
 
+### cuDNN attention
+
+`native` / `TORCH_SDPA` leaves the kernel choice to PyTorch. With the pinned vLLM that choice excludes cuDNN: importing vLLM turns cuDNN attention off for the whole process ([vllm#74787](https://github.com/vllm-project/vllm/issues/74787)), and the training workers import vLLM too. To use cuDNN, select it on both sides:
+
+```bash
+actor_rollout_ref.model.attn_backend=_native_cudnn
+actor_rollout_ref.rollout.rollout_attn_backend=CUDNN_ATTN
+```
+
+Both backends enable cuDNN only around their own attention calls, so vLLM's setting stays unchanged. There is no fallback: a shape that cuDNN cannot run, such as a key/value length of 1, raises an error.
+
 ### Flash Attention 2 (omni trainer)
 
 The omni trainer's actor is a transformers LLM; following verl's practice for LLM training, it defaults to `flash_attention_2`, which requires the local `flash-attn` package. The VeOmni Thinker recipes and the legacy `FLASH_ATTN` rollout backend also load it.
