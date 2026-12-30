@@ -114,7 +114,7 @@ class TestDumpGenerations:
                 raise subprocess.CalledProcessError(1, ["ffmpeg"])
             Path(output_path).write_bytes(b"video")
 
-        monkeypatch.setattr(ray_diffusion_trainer, "_export_video", fake_export)
+        monkeypatch.setattr(ray_diffusion_trainer, "export_video", fake_export)
         _dump(tmp_path, outputs)
 
         rows = _read_jsonl(tmp_path)

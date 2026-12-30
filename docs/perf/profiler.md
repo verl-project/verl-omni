@@ -1,6 +1,6 @@
 # Profiling diffusion and Omni V1 training in VeRL-Omni
 
-Last updated: 12/21/2026.
+Last updated: 12/29/2026.
 
 VeRL-Omni reuses the profiler subsystem from upstream
 [verl](https://github.com/verl-project/verl) (`verl.utils.profiler`) and exposes
@@ -217,13 +217,10 @@ discrete profiled steps or contiguous step groups before Ray starts the
 TaskRunner.
 
 Diffusion V1 profiling has been validated with the NPU and PyTorch
-(`tool=torch`) backends. Nsight (`tool=nsys`) has been validated on V1 for
-worker-side capture only: the actor ranks record the configured steps and
-write one report each. V1 does not implement controller capture start/stop
-calls, so controller `capture-range=cudaProfilerApi` is rejected when Nsight
-profiling steps are configured; the controller report covers the whole
-TaskRunner lifetime. This restriction does not apply to worker-side capture
-settings.
+(`tool=torch`) backends. With the Nsight options above, Diffusion V1 and
+Omni V1 capture both the controller and the selected actor ranks around the
+configured steps. The controller starts capture before the workers and stops
+after them.
 
 `*.nsys-rep` files are written by Ray under
 `/tmp/ray/session_latest/logs/nsight/` on each node (this path is fixed by
@@ -326,9 +323,9 @@ collect traces. Each profiled replica writes its trace to
 `{save_path}/agent_loop_rollout_replica_{replica_rank}` (named by the replica
 index, not the selected global rank), next to the actor traces.
 For diffusion V1 rollout collection, keep
-`global_profiler.profile_continuous_steps=False`. V1 rejects continuous-step profiling
-when rollout profiling is enabled and profiling steps are configured;
-actor-only continuous profiling remains allowed. In `separate_async`, select ranks
+`global_profiler.profile_continuous_steps=False`. To collect continuous windows
+on the controller and training workers, set `actor_rollout_ref.rollout.profiler.enable=False`.
+In `separate_async`, select ranks
 belonging to the standalone rollout replicas according to the actual worker
 layout, rather than using replica indices or physical device IDs.
 Combine with recipe 1 to capture the actor train phase and the rollout in the
@@ -542,9 +539,11 @@ matches the global tool and an active role.
 
 Roles that share a worker group share a capture. Rollout uses the backend's
 replica selection. For `nsys`, configure nonempty `global_profiler.steps` so
-Ray starts the workers under Nsight. An explicit Nsight capture range limit
-counts static windows against the available ranges before a trigger can
-schedule a capture.
+Ray starts the workers under Nsight. If workers have an explicit capture range
+limit, the trigger reserves ranges for upcoming static windows before scheduling
+a capture. The trigger does not yet support step-scoped Nsight controller capture
+(`controller_nsight_options.capture-range=cudaProfilerApi`) because the controller
+range count only includes windows scheduled by `global_profiler.steps`.
 
 After warmup, the trigger builds a rolling median from comparable normal steps.
 Once the baseline has enough samples, a step counts as slow when it meets both

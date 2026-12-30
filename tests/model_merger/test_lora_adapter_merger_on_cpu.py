@@ -31,7 +31,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file
 
 from verl_omni.model_merger.fsdp_model_merger import _lora_task_type_from_actor_config
-from verl_omni.utils.fsdp_utils import _merge_fsdp_lora_tensors, _to_peft_lora_key
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import _merge_fsdp_lora_tensors, _to_peft_lora_key
 
 
 @pytest.fixture
@@ -39,17 +39,29 @@ def api(monkeypatch):
     # Isolate training/GPU registration; checkpoint I/O and PEFT remain real.
     before = set(sys.modules)
     root = Path(__file__).parents[2]
-    for name in ("verl_omni", "verl_omni.utils"):
+    # The engine packages are stubbed too: their real ``__init__`` files register FSDP engines, and the
+    # teardown below drops the modules without undoing that registration.
+    for name in (
+        "verl_omni",
+        "verl_omni.utils",
+        "verl_omni.workers",
+        "verl_omni.workers.engine",
+        "verl_omni.workers.engine.fsdp",
+        "verl_omni.workers.engine.fsdp.utils",
+    ):
         if name not in sys.modules:
             package = ModuleType(name)
             package.__path__ = [str(root.joinpath(*name.split(".")))]
             monkeypatch.setitem(sys.modules, name, package)
-    if "verl.workers.engine.fsdp.utils.fsdp_utils" not in sys.modules:
-        upstream = ModuleType("verl.workers.engine.fsdp.utils.fsdp_utils")
-        for name in ("fsdp_version", "collect_lora_params", "layered_summon_lora_params"):
-            setattr(upstream, name, Mock(side_effect=AssertionError("Offline export must not call live FSDP")))
-        monkeypatch.setitem(sys.modules, upstream.__name__, upstream)
-    yield importlib.import_module("verl_omni.utils.fsdp_utils")
+    # Import the real upstream module first so verl's sibling modules keep their real bindings;
+    # the mock intercepts verl_omni's own imports and falls through to the real module otherwise.
+    real_upstream = importlib.import_module("verl.workers.engine.fsdp.utils.fsdp_utils")
+    upstream = ModuleType("verl.workers.engine.fsdp.utils.fsdp_utils")
+    for name in ("fsdp_version", "collect_lora_params", "layered_summon_lora_params"):
+        setattr(upstream, name, Mock(side_effect=AssertionError("Offline export must not call live FSDP")))
+    upstream.__getattr__ = lambda attr: getattr(real_upstream, attr)
+    monkeypatch.setitem(sys.modules, upstream.__name__, upstream)
+    yield importlib.import_module("verl_omni.workers.engine.fsdp.utils.fsdp_utils")
     for name in set(sys.modules) - before:
         if name.startswith("verl_omni."):
             sys.modules.pop(name, None)

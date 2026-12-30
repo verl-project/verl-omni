@@ -92,7 +92,7 @@ rollout backend is drifting too far — tighten the RS band or fall back to
 
 Diffusion (legacy and V1) and Omni V1 (`omni_sync`, `omni_colocate_async`, and
 `omni_separate_async`, including proximal-anchor reuse) share
-`verl_omni.trainer.rollout_consistency`. With `actor_rollout_ref.rollout.calculate_log_probs=true`
+`verl_omni.trainer.utils.rollout_consistency`. With `actor_rollout_ref.rollout.calculate_log_probs=true`
 and `bypass_mode=false`, they log `rollout_corr/*` by default, even without an
 `algorithm.rollout_correction` config.
 
