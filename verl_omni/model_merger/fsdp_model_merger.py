@@ -16,7 +16,7 @@
 import os
 import shutil
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import torch
@@ -57,7 +57,6 @@ from .utils import (
 _NativeExportPlanner = Callable[["FSDPModelMerger", Path, Path, Path, Mapping | None], ExportPlan]
 _NATIVE_EXPORTS: dict[str, _NativeExportPlanner] = {"MiniMaxH3Pipeline": minimax_h3.plan_native_export}
 
-_H3_NATIVE_CLASS = NATIVE_TRANSFORMERS["MiniMaxH3Pipeline"]
 _DIFFUSION_CONFIG_MARKERS = frozenset(
     {
         "latents_dim",
@@ -89,7 +88,8 @@ def _lora_task_type_from_actor_config(actor_config: Mapping) -> str | None:
     architectures = actor_config.get("architectures") or ()
     if isinstance(architectures, str):
         architectures = (architectures,)
-    if model_type == _H3_NATIVE_CLASS or _H3_NATIVE_CLASS in architectures:
+    native_classes = frozenset(NATIVE_TRANSFORMERS.values())
+    if model_type in native_classes or any(isinstance(name, str) and name in native_classes for name in architectures):
         return None
     if any(
         isinstance(name, str) and name.endswith(("ForCausalLM", "ForConditionalGeneration")) for name in architectures
@@ -369,13 +369,14 @@ class FSDPModelMerger(BaseModelMerger):
         dtype = None if self.config.dtype == "preserve" else getattr(torch, self.config.dtype)
 
         def weights():
-            for key, value in plan.weights:
-                if dtype is not None and value.is_floating_point() and key != "rope.inv_freq":
-                    effective_dtype = torch.float32 if key in plan.fp32_keys else dtype
-                    value = value.to(effective_dtype)
-                    if not torch.isfinite(value).all():
-                        raise ValueError(f"Requested cast produced non-finite weights: {key}")
-                yield key, value
+            with closing(plan.weights):
+                for key, value in plan.weights:
+                    if dtype is not None and value.is_floating_point():
+                        effective_dtype = torch.float32 if key in plan.fp32_keys else dtype
+                        value = value.to(effective_dtype)
+                        if not torch.isfinite(value).all():
+                            raise ValueError(f"Requested cast produced non-finite weights: {key}")
+                    yield key, value
 
         return weights
 

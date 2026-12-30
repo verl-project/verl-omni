@@ -119,12 +119,16 @@ class DiffusionTrajectoryFieldsConfig(BaseConfig):
 def _validate_condition_row_fields(names: list[str]) -> None:
     """Reject names whose ``<x>_row_count`` and ``<x>_rows_mask`` partners cannot be derived."""
     well_formed = isinstance(names, list) and all(
-        isinstance(name, str) and name.endswith("_rows") and name.count("_rows") == 1 for name in names
+        isinstance(name, str)
+        and name.endswith("_rows")
+        and name.count("_rows") == 1
+        and bool(name.removesuffix("_rows").strip())
+        for name in names
     )
     if not well_formed or len(set(names)) != len(names):
         raise ValueError(
             f"Invalid condition_row_fields: {names}. "
-            "Entries must be distinct field names that end with '_rows' and contain it nowhere else."
+            "Entries must be distinct field names with a non-empty prefix before a single '_rows' suffix."
         )
 
 

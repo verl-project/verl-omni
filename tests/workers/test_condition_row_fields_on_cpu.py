@@ -52,10 +52,21 @@ def test_condition_row_fields_default_to_the_reference_modalities(tmp_path):
         ["condition_rows_rows"],
         ["condition_video_rows", "condition_video_rows"],
         [""],
+        ["_rows"],
+        [" _rows"],
         [17],
         None,
     ],
-    ids=["missing_suffix", "repeated_suffix", "duplicate", "empty", "not_a_name", "not_a_list"],
+    ids=[
+        "missing_suffix",
+        "repeated_suffix",
+        "duplicate",
+        "empty",
+        "bare_suffix",
+        "whitespace_prefix",
+        "not_a_name",
+        "not_a_list",
+    ],
 )
 def test_condition_row_fields_reject_malformed_or_duplicate_names(tmp_path, fields):
     with pytest.raises(ValueError, match="Invalid condition_row_fields"):

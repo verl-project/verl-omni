@@ -119,7 +119,7 @@ class ExportPlan:
     trained_weight_files: set[Path]
     # Tensors that keep FP32 when a cast is requested.
     fp32_keys: frozenset[str]
-    # Complete schema-checked tensors, read lazily while the checkpoint stays mmapped.
+    # Closeable iterator over complete schema-checked tensors, read lazily while the checkpoint stays mmapped.
     weights: Iterator[tuple[str, torch.Tensor]]
 
 

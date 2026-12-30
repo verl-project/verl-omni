@@ -131,11 +131,11 @@ def source_schema(
     for name in _SHARED_CONFIG_FIELDS:
         if canonical_config_value(native_config.get(name)) != canonical_config_value(source_config.get(name)):
             raise ValueError(f"MiniMax H3 native/base config mismatch: {name}")
-    for source_name, native_name in _CONFIG_RENAMES.items():
-        if canonical_config_value(native_config.get(native_name)) != canonical_config_value(
+    for source_name, target_name in _CONFIG_RENAMES.items():
+        if canonical_config_value(native_config.get(target_name)) != canonical_config_value(
             source_config.get(source_name)
         ):
-            raise ValueError(f"MiniMax H3 native/base config mismatch: {native_name}")
+            raise ValueError(f"MiniMax H3 native/base config mismatch: {target_name}")
     hidden_size = source_config.get("hidden_size")
     if native_config.get("adaln_out_features") != 18 * hidden_size:
         raise ValueError("MiniMax H3 native adaln_out_features mismatch")
@@ -199,21 +199,6 @@ def _fp32_weight_keys(mapping: Mapping[str, Path]) -> set[str]:
     return keys
 
 
-def _h3_source_fp32_keys(
-    source_shapes: Mapping[str, tuple[int, ...]],
-    keep_fp32: tuple[str, ...],
-    native_mapping: Mapping[str, Path],
-    native_source: bool,
-) -> set[str]:
-    if native_source:
-        return _fp32_weight_keys(native_mapping)
-    return {
-        target
-        for target, (_, names) in conversion_plan(source_shapes).items()
-        if any(keeps_fp32(name, keep_fp32) for name in names)
-    }
-
-
 def conversion_plan(source_shapes: Mapping[str, tuple[int, ...]]) -> dict[str, tuple[str, tuple[str, ...]]]:
     """Plan the complete Diffusers-to-native H3 tensor conversion."""
     plan: dict[str, tuple[str, tuple[str, ...]]] = {}
@@ -247,6 +232,7 @@ def iter_native_weights(
     native_mapping: Mapping[str, Path],
     tensor_for: Callable[[str], torch.Tensor],
     native_source: bool = False,
+    plan: Mapping[str, tuple[str, tuple[str, ...]]] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Yield native MiniMax H3 tensors from a Diffusers or VeOmni-native actor checkpoint."""
     if native_source:
@@ -263,7 +249,7 @@ def iter_native_weights(
             yield target, value
         return
 
-    plan = conversion_plan(source_shapes)
+    plan = conversion_plan(source_shapes) if plan is None else plan
     if set(plan) | {"rope.inv_freq"} != set(native_shapes):
         raise ValueError(
             "MiniMax H3 conversion does not cover the native schema: "
@@ -315,6 +301,7 @@ def plan_native_export(
     source_shapes, keep_fp32, source_config, native_mapping, native_shapes, native_source = source_schema(
         source_config_path, model_root
     )
+    plan = None
     if native_source:
         if set(source_shapes) != set(native_shapes) - {"rope.inv_freq"}:
             raise ValueError("MiniMax H3 native source schema does not match the native base")
@@ -326,14 +313,20 @@ def plan_native_export(
                 f"missing={sorted(set(native_shapes) - set(plan) - {'rope.inv_freq'})[:8]}, "
                 f"unexpected={sorted(set(plan) - set(native_shapes))[:8]}"
             )
-    fp32_keys = frozenset(_h3_source_fp32_keys(source_shapes, keep_fp32, native_mapping, native_source))
+    if native_source:
+        fp32_keys = frozenset(_fp32_weight_keys(native_mapping) | {"rope.inv_freq"})
+    else:
+        fp32_keys = frozenset(
+            {target for target, (_, names) in plan.items() if any(keeps_fp32(name, keep_fp32) for name in names)}
+            | {"rope.inv_freq"}
+        )
 
     def weights():
         with merger.schema_tensors(source_shapes, lora_metadata) as (tensor_for, lora_plan):
             if lora_plan is not None and not lora_plan.sources:
                 raise ValueError("LoRA-only checkpoints cannot be fused into a native MiniMax H3 pipeline")
             yield from iter_native_weights(
-                native_shapes, source_shapes, source_config, native_mapping, tensor_for, native_source
+                native_shapes, source_shapes, source_config, native_mapping, tensor_for, native_source, plan
             )
 
     return ExportPlan(
