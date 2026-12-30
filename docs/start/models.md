@@ -54,8 +54,9 @@ requirements.
 
 **Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated).
 DualGRPO joint training scores the DiT with
-`CodeGoat24/UnifiedReward-2.0-qwen3vl` and reads PickScore for the text
-encoder; see the [DualGRPO recipe](../examples/dualgrpo_trainer.md).
+`CodeGoat24/UnifiedReward-2.0-qwen3vl-2b` (V1 LoRA) or
+`CodeGoat24/UnifiedReward-2.0-qwen3vl-8b` (v0 async reward) and reads PickScore
+for the text encoder; see the [DualGRPO recipe](../examples/dualgrpo_trainer.md).
 
 ### Qwen-Image-Edit
 
@@ -516,7 +517,7 @@ trainer's README in `examples/`.
 | [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — | — |
 | [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionART](../algo/diffusionart.md) | GPU smoke e2e | — | — | — | — | — | — | WIP | — | — | — | — | — | — |
-| [DualGRPO](../algo/dualgrpo.md) | GPU smoke e2e | — | — | — | — | — | — | — | — | — | — | — | — |
+| [DualGRPO](../algo/dualgrpo.md) | GPU smoke e2e | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | [AWM](../algo/awm.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | — | NPU ✅ | — | — | — | — | — | — |
 | [DanceOPD](../algo/danceopd.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |

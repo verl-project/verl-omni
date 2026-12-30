@@ -550,7 +550,7 @@ Its contract, in brief:
 `algorithm.trainer_type=composite_policy_gradient`,
 `actor_rollout_ref.model.train_ar=true`, and
 `actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent`.
-[`validate_composite_v1_config`](../../verl_omni/utils/config.py) also requires
+[`validate_composite_v1_config`](../../verl_omni/utils/misc/config.py) also requires
 colocated hybrid (`actor_rollout_ref.separate=false`),
 `trainer.v1.worker_side_trajectory=false`, no reference or teacher model, no
 `algorithm.rollout_correction.bypass_mode`, and when LoRA is enabled

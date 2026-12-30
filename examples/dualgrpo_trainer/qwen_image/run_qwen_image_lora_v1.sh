@@ -35,7 +35,7 @@ MAX_NUM_SEQS=${MAX_NUM_SEQS:-256}
 
 ATTN_BACKEND=_flash_3_varlen_hub
 ROLLOUT_ATTN_BACKEND=FLASH_ATTN
-if ! python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
+if ! python3 -c 'from verl_omni.trainer.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
     ATTN_BACKEND=native
     ROLLOUT_ATTN_BACKEND=TORCH_SDPA
 fi
@@ -45,8 +45,8 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.v1.trainer_mode=sync \
     trainer.v1.sampler.drop_incomplete_groups=True \
     algorithm.adv_estimator=flow_grpo \
-    data.train_files=$data_train_path \
-    data.val_files=$data_test_path \
+    data.train_files="$data_train_path" \
+    data.val_files="$data_test_path" \
     data.train_batch_size=8 \
     data.val_batch_size=4 \
     data.val_max_samples=8 \
