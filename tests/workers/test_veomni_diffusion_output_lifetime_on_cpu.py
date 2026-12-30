@@ -20,10 +20,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
-pytest.importorskip("veomni")
-import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl  # noqa: E402
+import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl
 
 
 def _make_engine(monkeypatch: pytest.MonkeyPatch):

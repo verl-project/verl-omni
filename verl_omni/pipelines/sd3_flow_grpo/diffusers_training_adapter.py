@@ -19,7 +19,7 @@ from typing import Optional
 import torch
 from diffusers import ModelMixin
 from tensordict import TensorDict
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler

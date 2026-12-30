@@ -23,7 +23,7 @@ Covers:
 import pytest
 from hydra import compose, initialize_config_module
 from hydra.errors import InstantiationException
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import DistillationConfig
 
 from verl_omni.workers.config.omni.distillation import (

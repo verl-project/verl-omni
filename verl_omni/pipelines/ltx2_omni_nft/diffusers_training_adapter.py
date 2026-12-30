@@ -22,7 +22,7 @@ from diffusers import FlowMatchEulerDiscreteScheduler, ModelMixin
 from tensordict import TensorDict
 from torch.utils._pytree import tree_map
 from torch.utils.checkpoint import checkpoint
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 from verl_omni.pipelines.ltx2_flow_grpo.common import apply_x0_cfg, set_ltx23_timesteps
 from verl_omni.pipelines.model_base import DiffusionModelBase
@@ -51,7 +51,7 @@ class LTX23OmniNFT(DiffusionModelBase):
     @classmethod
     def configure_gradient_checkpointing(cls, module, engine_config) -> None:
         """Configure the FSDP2 checkpoint wrapper only for OmniNFT training."""
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         precision = engine_config.mixed_precision
         param_dtype = PrecisionType.to_dtype(precision.get("param_dtype", "bf16") if precision is not None else "bf16")

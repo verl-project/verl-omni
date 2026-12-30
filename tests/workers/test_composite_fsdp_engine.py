@@ -36,10 +36,10 @@ import ray
 import torch
 from tensordict import TensorDict
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils import tensordict_utils as tu
-from verl.utils.model import create_random_mask
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import create_random_mask
+from verl.utils.tensor.padding import left_right_2_no_padding
 from verl.workers.config import TrainingWorkerConfig
-from verl.workers.utils.padding import left_right_2_no_padding
 
 from verl_omni.pipelines.utils import build_scheduler
 from verl_omni.workers.config import DiffusionModelConfig, FSDPDiffusionActorConfig
@@ -52,11 +52,10 @@ from .test_diffusers_fsdp_engine import _create_sp_compatible_model, _diffusers_
 
 
 def _require_composite_model(model_path: str) -> None:
-    if not os.path.isdir(os.path.join(model_path, "text_encoder")):
-        pytest.skip(
-            f"CompositeFSDPEngine requires a text_encoder/ subfolder under {model_path}. "
-            "Use a Qwen-Image checkpoint that includes text_encoder/ (see composite agent-loop tests)."
-        )
+    assert os.path.isdir(os.path.join(model_path, "text_encoder")), (
+        f"CompositeFSDPEngine requires a text_encoder/ subfolder under {model_path}. "
+        "Use a Qwen-Image checkpoint that includes text_encoder/ (see composite agent-loop tests)."
+    )
 
 
 def create_composite_training_config(
@@ -77,7 +76,7 @@ def create_composite_training_config(
     tokenizer_path = os.path.join(path, "tokenizer")
 
     from hydra import compose, initialize_config_dir
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     model_overrides = [
         "path=" + path,
@@ -280,13 +279,13 @@ def test_composite_fsdp_engine_infer_and_train(strategy: str) -> None:
     tmp_dir = tempfile.mkdtemp(prefix="composite_fsdp_engine_sp_")
     try:
         device_count = resolve_requested_num_gpus(default_num_gpus=max(1, torch.cuda.device_count()))
-        if device_count > 1 and device_count % 2 != 0:
-            pytest.skip(f"Need even GPU count for cp=2/fsdp_size=device_count test, got {device_count}")
+        assert device_count == 1 or device_count % 2 == 0, (
+            f"Need even GPU count for cp=2/fsdp_size=device_count test, got {device_count}"
+        )
 
         sp_enabled = device_count > 1 and _diffusers_sp_supported()
         base_model_path = os.path.expanduser("~/models/tiny-random/Qwen-Image")
-        if not os.path.isdir(base_model_path):
-            pytest.skip(f"Missing tiny model at {base_model_path}")
+        assert os.path.isdir(base_model_path), f"Missing tiny model at {base_model_path}"
 
         if sp_enabled:
             # SP requires num_attention_heads divisible by sp_size (cp=2).

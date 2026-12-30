@@ -133,7 +133,8 @@ def test_soundtrack_decode_failure_is_actionable(dataset_module, monkeypatch, fa
 def test_real_aac_mp4_soundtrack_and_clip(dataset_module, monkeypatch, tmp_path):
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
-        imageio_ffmpeg = pytest.importorskip("imageio_ffmpeg")
+        import imageio_ffmpeg
+
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     path = tmp_path / "clip with spaces.mp4"
     subprocess.run(

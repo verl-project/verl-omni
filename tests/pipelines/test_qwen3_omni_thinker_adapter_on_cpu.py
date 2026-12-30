@@ -123,7 +123,6 @@ def test_prepare_megatron_config_rejects_ascend_grouped_mm():
 
 def test_configure_processor_binds_multimodal_pad_dedup(monkeypatch):
     """The V1 processor path must collapse image, video, and audio pad runs."""
-    pytest.importorskip("transformers")
     _require_version("transformers", "5.0.0")
 
     from transformers import AutoConfig
@@ -176,7 +175,6 @@ def test_configure_processor_binds_multimodal_pad_dedup(monkeypatch):
 @pytest.mark.parametrize("has_audio,has_video", [(True, False), (False, True), (True, True), (False, False)])
 def test_v1_adapter_forwards_qwen3_omni_media_metadata_to_rope(monkeypatch, has_audio, has_video):
     """Forward audio lengths and video timing without adding absent modalities."""
-    pytest.importorskip("transformers")
     _require_version("transformers", "5.0.0")
 
     from transformers import AutoConfig
@@ -368,7 +366,6 @@ class _MoEModel(nn.Module):
 
 def test_peft_lora_attaches_to_fused_moe_natively():
     """PEFT converts gate_proj+up_proj → gate_up_proj with doubled rank."""
-    pytest.importorskip("peft")
     _require_version("peft", "0.19.0")
     from peft import LoraConfig, get_peft_model
 
@@ -417,7 +414,6 @@ def test_peft_lora_attaches_to_fused_moe_natively():
 
 def test_tie_word_embeddings_is_false_by_default():
     """v5 config: ``tie_word_embeddings=False`` on the thinker sub-config."""
-    pytest.importorskip("transformers")
     _require_version("transformers", "5.0.0")
     from transformers.models.qwen3_omni_moe import Qwen3OmniMoeConfig
 
@@ -431,7 +427,6 @@ def test_tie_word_embeddings_is_false_by_default():
 
 def test_thinker_class_no_split_modules_is_correct():
     """Thinker subclass already uses the right FSDP layer class name."""
-    pytest.importorskip("transformers")
     _require_version("transformers", "5.0.0")
     from transformers.models.qwen3_omni_moe import (
         Qwen3OmniMoeThinkerForConditionalGeneration,
@@ -455,7 +450,6 @@ def test_thinker_class_no_split_modules_is_correct():
 
 def test_peft_wrapped_model_forwards():
     """PEFT-wrapped _MoEModel runs a forward pass and produces valid output."""
-    pytest.importorskip("peft")
     _require_version("peft", "0.19.0")
     from peft import LoraConfig, get_peft_model
 

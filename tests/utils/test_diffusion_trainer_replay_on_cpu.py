@@ -21,8 +21,8 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 
-torch = pytest.importorskip("torch")
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "consistency_checking" / "replay_diffusion_trainer_capture.py"
 BATCH = "a" * 32
 SOURCE = "b" * 64

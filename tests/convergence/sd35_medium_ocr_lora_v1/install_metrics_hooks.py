@@ -59,7 +59,7 @@ def _json_default(value: Any) -> Any:
 def install_metrics_hooks() -> None:
     """Wrap ``verl.utils.tracking.Tracking.log`` so each step is appended to JSONL."""
     try:
-        from verl.utils.tracking import Tracking
+        from verl.utils.logger.tracking import Tracking
     except Exception:
         return
 

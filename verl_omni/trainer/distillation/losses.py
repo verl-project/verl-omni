@@ -14,6 +14,7 @@
 """Distillation loss dispatch for the omni hidden-state (nitrobrew) path."""
 
 import logging
+import math
 import os
 
 import torch
@@ -23,9 +24,9 @@ from verl.trainer.distillation import (
     distillation_ppo_loss,
     register_distillation_loss,
 )
-from verl.utils.metric import AggregationType, Metric
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import no_padding_2_padding
 
 from verl_omni.trainer.distillation.nitrobrew_loss import (
     compute_nitrobrew_multi_kl,
@@ -87,6 +88,7 @@ def _compute_nitrobrew_in_logits_processor(
     unembeds = {int(key_to_id[k]): W for k, W in unembeds_map.items()}
 
     key_ids = _per_token_teacher_key_ids(data, teacher_hidden_states, key_to_id)
+    rollout_temperature = _per_token_rollout_temperature(data, teacher_hidden_states)
 
     fn = compute_nitrobrew_multi_reverse_kl if reverse else compute_nitrobrew_multi_kl
     return fn(
@@ -97,7 +99,47 @@ def _compute_nitrobrew_in_logits_processor(
         config=distillation_config,
         data_format=data_format,
         response_rows=_response_prediction_mask(data, key_ids),
+        student_logit_scale=rollout_temperature,
     )
+
+
+def _expand_per_seq_values(per_seq: torch.Tensor, teacher_hidden_states: torch.Tensor) -> torch.Tensor:
+    if teacher_hidden_states.is_nested:
+        # unbind rather than offsets(): CPU nested tensors use the slow-path
+        # layout and do not expose offsets().
+        seq_lens = torch.tensor([t.shape[0] for t in teacher_hidden_states.unbind()], device=per_seq.device)
+        return torch.repeat_interleave(per_seq, seq_lens)
+    return per_seq.repeat_interleave(teacher_hidden_states.shape[1])
+
+
+def _per_token_rollout_temperature(data, teacher_hidden_states: torch.Tensor) -> float | torch.Tensor:
+    temperature = data.get("temperature", None)
+    if isinstance(temperature, NonTensorData):
+        temperature = temperature.data
+    if isinstance(temperature, NonTensorStack):
+        temperature = [item.data if isinstance(item, NonTensorData) else item for item in temperature]
+    if temperature is None:
+        return 1.0
+    if isinstance(temperature, list | tuple):
+        temperature = torch.as_tensor(temperature, dtype=torch.float64)
+    if isinstance(temperature, torch.Tensor) and temperature.ndim != 0:
+        if temperature.ndim != 1 or temperature.shape[0] != teacher_hidden_states.shape[0]:
+            raise ValueError("rollout temperature must be a scalar or have one value per sequence")
+        if not (torch.isfinite(temperature) & (temperature > 0)).all():
+            raise ValueError("rollout temperature must be finite and positive")
+        temperature = (
+            temperature.to(device=teacher_hidden_states.device, dtype=torch.float64)
+            .clamp(min=1e-8)
+            .to(dtype=torch.float32)
+        )
+        if not (torch.isfinite(temperature) & (temperature > 0)).all():
+            raise ValueError("rollout temperature must be finite and positive")
+        return _expand_per_seq_values(temperature, teacher_hidden_states)
+
+    temperature = float(temperature)
+    if not (math.isfinite(temperature) and temperature > 0.0 and temperature <= torch.finfo(torch.float32).max):
+        raise ValueError("rollout temperature must be finite and positive")
+    return temperature
 
 
 def _response_prediction_mask(data, key_ids: torch.Tensor) -> torch.Tensor | None:
@@ -149,14 +191,7 @@ def _per_token_teacher_key_ids(data, teacher_hidden_states, key_to_id):
     if unknown:
         raise ValueError(f"teacher_key values {unknown} have no id mapping; known keys: {sorted(key_to_id)}.")
     per_seq_ids = torch.tensor([key_to_id[k] for k in keys], dtype=torch.long, device=device)
-
-    if teacher_hidden_states.is_nested:
-        # unbind rather than offsets(): CPU nested tensors use the slow-path
-        # layout and do not expose offsets().
-        seq_lens = torch.tensor([t.shape[0] for t in teacher_hidden_states.unbind()], device=device)
-        return torch.repeat_interleave(per_seq_ids, seq_lens)
-    # Flat [bsz, S, D] packing: one id per (sequence, position) pair.
-    return per_seq_ids.repeat_interleave(teacher_hidden_states.shape[1])
+    return _expand_per_seq_values(per_seq_ids, teacher_hidden_states)
 
 
 def _mask_like_response_mask(raw_response_mask: torch.Tensor, padded_bool_mask: torch.Tensor) -> torch.Tensor:

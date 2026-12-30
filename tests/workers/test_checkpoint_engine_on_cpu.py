@@ -238,6 +238,66 @@ async def test_abort_replicas_keep_resumes_original_replicas_on_caller_cancellat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cancel_pause", "rollback_error"),
+    [
+        pytest.param(False, None, id="rollback-succeeds"),
+        pytest.param(False, RuntimeError("manager actor died"), id="rollback-fails"),
+        pytest.param(True, None, id="pause-cancelled-while-rollback-pending"),
+    ],
+)
+async def test_abort_replicas_keep_rolls_back_the_pool_after_a_failed_pause(
+    cancel_pause: bool, rollback_error: RuntimeError | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    pause_error: BaseException = (
+        asyncio.CancelledError("pause cancelled") if cancel_pause else TimeoutError("pause timed out")
+    )
+    resume_started = asyncio.Event()
+    allow_resume_to_finish = asyncio.Event()
+    resumes_finished: list[bool] = []
+
+    async def pause(*, mode: str) -> None:
+        assert mode == "keep"
+        raise pause_error
+
+    async def resume() -> None:
+        resume_started.set()
+        await allow_resume_to_finish.wait()
+        resumes_finished.append(True)
+        if rollback_error is not None:
+            raise rollback_error
+
+    pool = SimpleNamespace(
+        name="standalone",
+        pause_generation=AsyncMock(side_effect=pause),
+        resume_generation=AsyncMock(side_effect=resume),
+    )
+    manager = OmniCheckpointEngineManager(CheckpointEngineConfig(), object(), rollout=pool, pause_mode="keep")
+    with closing(manager):
+        abort_task = asyncio.create_task(manager.abort_replicas())
+        try:
+            await asyncio.wait_for(resume_started.wait(), timeout=5)
+            if cancel_pause:
+                for _ in range(2):
+                    assert abort_task.cancel("cancellation while rolling back")
+                    await asyncio.sleep(0)
+                    assert not abort_task.done()
+        finally:
+            allow_resume_to_finish.set()
+        with pytest.raises(type(pause_error)):
+            await asyncio.wait_for(abort_task, timeout=5)
+
+    assert resumes_finished == [True]
+    pool.resume_generation.assert_awaited_once_with()
+    rollback_warnings = [
+        record.args
+        for record in caplog.records
+        if record.name == OmniCheckpointEngineManager.__module__ and record.levelno == logging.WARNING
+    ]
+    assert rollback_warnings == ([("standalone", rollback_error)] if rollback_error else [])
+
+
+@pytest.mark.asyncio
 async def test_update_weights_keeps_requests_paused_through_coupled_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str]] = []
     replica_names = ["replica-0", "replica-1"]

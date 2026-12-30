@@ -121,6 +121,9 @@ actor_rollout_ref:
         # Use autoregressive output for text-token rollout.
         output_mode: ar
 
+        # Stage start-up budget in seconds; vLLM 0.35.0's FlashInfer JIT compiles on first use.
+        stage_init_timeout: 1800
+
     # Checkpoint engine configuration.
     checkpoint_engine:
 
@@ -246,6 +249,9 @@ trainer:
 
   # V1 trainer settings.
   v1:
+
+    # Retain generated validation audio for up to trainer.log_val_generations sessions.
+    log_val_audio: false
 
     # Reporting-only diagnostics; no tuning, stopping, recovery or checkpoint actions.
     watchdog:

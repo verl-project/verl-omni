@@ -1,6 +1,6 @@
 # Diffusion V1 training
 
-Last updated: 12/25/2026
+Last updated: 12/26/2026
 
 This guide runs the diffusion V1 trainer in synchronous, colocated-asynchronous or separate-asynchronous
 mode using the provided Stable Diffusion 3.5 Medium FlowGRPO OCR recipes.
@@ -205,7 +205,7 @@ activation memory for less computation; measure peak memory at the chosen
 image resolution and actor micro-batch size. The default remains enabled.
 
 `trainer.v1.colocate_async.num_warmup_batches` controls the queued backlog
-(default 1, use 0 for no warmup). Training samples only complete prompt groups.
+(default 1; verl's async data actor requires at least 1). Training samples only complete prompt groups.
 Before actor computation, the trainer closes routing and aborts unfinished
 requests. It sleeps rollout weights when `free_cache_engine=true`. After training, it installs the new
 weights and resumes generation before reopening routing. Aborted diffusion
@@ -359,8 +359,9 @@ bash examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1_separate_async.s
 ```
 
 `sync_compatible=true` pauses standalone generation during actor updates. It
-requires `num_warmup_batches=0`; set it to `false` to retain rollout/training
-overlap.
+requires `num_warmup_batches=0`, which verl's async data actor rejects when the
+watermark defaults to it (the in-flight watermark must be positive); set it to
+`false` to retain rollout/training overlap.
 
 ### Weight-sync backends
 
@@ -410,19 +411,22 @@ and optimizer before relying on the speedup.
 
 ### Model-agnostic LoRA policy snapshots
 
-With FSDP2, a single `default` LoRA adapter, and sequence parallel size 1,
-separate-async CPU snapshots retain only the trainable parameters regardless of
-model architecture. This includes any trainable parameters outside the LoRA
-layers. The cycle-start `π_old` and current-actor restoration semantics are
-unchanged; no new configuration is required.
+In `separate_async` mode, FSDP2 and VeOmni can save CPU snapshots containing
+only trainable parameters, including those outside the LoRA layers. The
+snapshot tests use Qwen-Image, but the same rules apply across model
+architectures. No new configuration is required.
 
-This reduces the snapshot payload, not the cost of materializing the actor
-when manual parameter offload is enabled. FSDP1 and other backends, multiple
-policy adapters, native FSDP2 CPU offload policy, and full-parameter training
-retain full snapshots. Changing the trainable parameter set or shard layout
-within a snapshot's lifetime is unsupported and fails before restore. Qwen-Image
-is the validation fixture, not an eligibility restriction. FSDP snapshot copy
-and restore failures are reported across actor ranks before the RPC returns.
+Both the model and `policy_state_adapters` must list `default` as the only
+LoRA adapter. The sequence parallel size must be 1, and the native FSDP2
+CPU offload policy must be disabled. Each actor rank needs at least one
+frozen parameter and one trainable `DTensor`. If any rank is ineligible
+at save time, all ranks save a full snapshot. FSDP1 always saves full snapshots.
+
+With manual parameter offload, the worker still materializes the actor.
+Restoring the cycle-start `π_old` or the current actor works as before.
+If the trainable parameter set or shard layout changes, the worker rejects
+the restore before copying any parameters. Snapshot copy and restore
+failures are reported across actor ranks before the RPC returns.
 A failed save preserves the previous snapshot. A restore can fail after some
 local shards were copied: the training step fails rather than continuing with
 mixed weights; this does not provide transactional rollback or recovery from
@@ -595,6 +599,14 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   For custom recipes, declare the tensors the training pipeline consumes,
   including embedding masks and any CFG inputs. Missing required fields
   raise without reading the full row.
+- `trainer.v1.trajectory_cache_max_bytes` (default `0`) enables CPU trajectory
+  reuse with `worker_side_trajectory=true`. It caps retained tensor storage per
+  worker between actor inference and update. For example, `67108864` allows
+  64 MiB per rank. The cache holds one shard from the current sampled batch.
+  A colocated reference can reuse it when its ordered rows and field projection
+  match. The update releases the entry, and oversized shards use the regular
+  TransferQueue read. Driver-computed log-probs, advantages, and call metadata
+  continue to come from the current request.
 - `trainer.reuse_proximal_anchor` (default `false`) takes the old log-probs of
   each step's first mini-batch from its own training forward, which runs before
   any optimizer step, and skips their separate `old_log_prob` forward. Later
@@ -604,7 +616,8 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   `parameter_sync_step` local updates. Startup refuses the flag unless the run
   uses the V1 trainer with `algorithm.trainer_type=policy_gradient`,
   `actor_rollout_ref.model.model_type=diffusion_model`, an FSDP actor,
-  `ppo_epochs=1`, `shuffle=false` and a loss that reads the old log-probs, with
+  `ppo_epochs=1`, `shuffle=false`, a loss that reads the old log-probs and an
+  estimator that reads neither `old_log_probs` nor `old_prev_sample_mean`, with
   rollout correction (bypass, IS or RS) off in both `algorithm` and
   `actor_rollout_ref.actor` and `omni_skip.old_log_prob` disabled. The first
   update also refuses any active dropout in the actor, such as the

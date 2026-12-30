@@ -120,7 +120,7 @@ jobs:
       max-parallel: 2
       matrix:
         group: ${{ fromJSON(needs.resolve_groups.outputs.jobs) }}
-    runs-on: linux-aarch64-a2b4-8
+    runs-on: linux-aarch64-a2-8
     timeout-minutes: 120
     container:
       # Previous-generation image that exists in the registry; the pinned
@@ -154,6 +154,18 @@ jobs:
         shell: bash
         run: |
           bash tests/npu_smoke/sync_npu_stack.sh
+      # Keep model links outside RUNNER_TEMP because the runner copies it back from the pod.
+      - name: Give the job a writable home cache
+        shell: bash
+        run: |
+          JOB_HOME="$(mktemp -d "/tmp/verl-omni-home.XXXXXXXX")"
+          for entry in "${HOME}"/* "${HOME}"/.[!.]*; do
+            if [ -e "${entry}" ] && [ "$(basename "${entry}")" != .cache ]; then
+              ln -s "${entry}" "${JOB_HOME}/$(basename "${entry}")"
+            fi
+          done
+          python3 tests/npu_smoke/prepare_model_caches.py "${JOB_HOME}"
+          echo "HOME=${JOB_HOME}" >> "${GITHUB_ENV}"
       - name: Prepare NPU image-edit dependency
         if: matrix.group != 'core'
         shell: bash
@@ -164,8 +176,9 @@ jobs:
         shell: bash
         run: |
           MODEL_PATH="${HOME}/.cache/modelscope/hub/models/tiny-random/Qwen-Image"
+          # A preloaded checkpoint can have the completion marker but lack weight files.
           python tests/special_e2e/build_qwen_image_tiny_random.py \
-            --output-dir "${MODEL_PATH}"
+            --output-dir "${MODEL_PATH}" --force
       # Remove the fallback once the CI image ships the pinned SDK, audio packages and SoX.
       - name: Ensure Qwen3-TTS prerequisites and cache the tiny source
         if: matrix.group == 'e2e' || matrix.group == 'shard-1'
@@ -189,6 +202,10 @@ jobs:
         env:
           NPU_SMOKE_JOB: ${{ matrix.group }}
         run: |
+          # Datasets needs writable storage for Parquet locks and Arrow files even with local inputs.
+          HF_DATASETS_CACHE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/hf-datasets.XXXXXXXX")"
+          export HF_DATASETS_CACHE
+          trap 'rm -rf -- "$HF_DATASETS_CACHE"' EXIT
           mkdir -p logs/npu_smoke/parallel
           case "${NPU_SMOKE_JOB}" in
             core|e2e)

@@ -86,7 +86,8 @@ def _heads(steps: int = 6) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _tiny_native_actor():
-    pytest.importorskip("diffusers.models.transformers.transformer_minimax_h3_image")
+    from diffusers.models.transformers import transformer_minimax_h3_image  # noqa: F401
+
     from verl_omni.pipelines.minimax_h3_image_diffusion_nft.diffusers_training_adapter import _actor_model_class
 
     config = dict(_tiny_actor().config)

@@ -27,7 +27,7 @@ import threading
 import torch
 from PIL import Image
 from transformers import CLIPModel, CLIPProcessor
-from verl.utils.device import get_device_id, get_device_name
+from verl.utils.distributed.device import get_device_id, get_device_name
 
 from verl_omni.utils.reward_score.image_preference_utils import (
     RequestBatcher,

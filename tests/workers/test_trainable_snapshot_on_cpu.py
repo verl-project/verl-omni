@@ -86,9 +86,23 @@ def worker(monkeypatch, request):
     return instance
 
 
-@pytest.mark.parametrize("offload", [False, True])
-def test_snapshot_is_trainable_only_independent_and_preserves_parameter_identity(worker, offload):
+def _use_veomni(worker):
+    worker.config.actor.strategy = "veomni"
     engine = worker.actor.engine
+    engine.engine_config = SimpleNamespace(ulysses_parallel_size=1)
+    del engine.module.peft_config
+    engine.module.veomni_lora_config = {"default": object()}
+
+
+@pytest.mark.parametrize("strategy, path_only", [("fsdp2", False), ("veomni", False), ("veomni", True)])
+@pytest.mark.parametrize("offload", [False, True])
+def test_snapshot_is_trainable_only_independent_and_preserves_parameter_identity(worker, offload, path_only, strategy):
+    engine = worker.actor.engine
+    if strategy == "veomni":
+        _use_veomni(worker)
+    if path_only:
+        engine.model_config.lora_rank = 0
+        engine.model_config.lora_adapter_path = "adapter"
     engine.is_param_offload_enabled = offload
     model = engine.module
     parameters = tuple(model.parameters())
@@ -121,11 +135,54 @@ def test_snapshot_is_trainable_only_independent_and_preserves_parameter_identity
 
 
 @pytest.mark.parametrize(
+    "unsupported", ["peft_only", "extra_adapter", "invalid_adapter", "sp", "missing_sp", "offload_policy"]
+)
+def test_veomni_requires_a_single_native_adapter_and_unsharded_sequence(worker, unsupported):
+    _use_veomni(worker)
+    engine = worker.actor.engine
+    model = engine.module
+    if unsupported == "peft_only":
+        del model.veomni_lora_config
+        model.peft_config = {"default": object()}
+    elif unsupported == "extra_adapter":
+        model.veomni_lora_config["old"] = object()
+    elif unsupported == "invalid_adapter":
+        model.veomni_lora_config = ["default"]
+    elif unsupported == "sp":
+        engine.engine_config.ulysses_parallel_size = 2
+        engine.engine_config.ulysses_sequence_parallel_size = 1
+    elif unsupported == "missing_sp":
+        del engine.engine_config.ulysses_parallel_size
+    else:
+        engine._uses_fsdp2_cpu_offload_policy = True
+
+    worker.save_model_to_cpu(0)
+    assert worker.test_calls == [tuple(id(param) for param in model.parameters())]
+    with torch.no_grad():
+        model.base.add_(1)
+    worker.restore_model_from_cpu(0)
+    torch.testing.assert_close(model.base, torch.arange(32.0), rtol=0, atol=0)
+
+
+def test_veomni_rechecks_native_adapter_before_restore(worker):
+    _use_veomni(worker)
+    model = worker.actor.engine.module
+    worker.save_model_to_cpu(0)
+    model.veomni_lora_config["old"] = object()
+    with torch.no_grad():
+        model.adapter.add_(1)
+    with pytest.raises(RuntimeError, match="parameter mapping changed"):
+        worker.restore_model_from_cpu(0)
+    torch.testing.assert_close(model.adapter, torch.tensor([2.0, 3.0]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
     "unsupported",
     [
         "fsdp",
         "veomni",
         "no_lora",
+        "fsdp2_path_only",
         "multi_adapter",
         "module_adapter",
         "sp",
@@ -142,6 +199,9 @@ def test_unsupported_combinations_keep_full_snapshot(worker, unsupported):
         worker.config.actor.strategy = unsupported
     elif unsupported == "no_lora":
         engine.model_config.lora_rank = 0
+    elif unsupported == "fsdp2_path_only":
+        engine.model_config.lora_rank = 0
+        engine.model_config.lora_adapter_path = "adapter"
     elif unsupported == "multi_adapter":
         engine.model_config.policy_state_adapters = ("default", "old")
     elif unsupported == "module_adapter":

@@ -143,6 +143,9 @@ m: 1
 # Per-step base is ``seed + global_step - 1``. null disables rollout seeding.
 seed: 42
 
+# V1 training sessions per shared initial noise draw; null keeps independent requests.
+seed_group_size: null
+
 # Whether to enable full determinism for reproducibility.
 full_determinism: False
 
@@ -159,7 +162,10 @@ multi_turn:
 engine_kwargs:
 
   # vllm-omni engine config
-  vllm_omni: {}
+  vllm_omni:
+
+    # Stage start-up budget in seconds; vLLM 0.35.0's FlashInfer JIT compiles on first use.
+    stage_init_timeout: 1800
 
 # Reuse text-encoder outputs for repeated diffusion prompts.
 enable_prompt_embed_cache: false
@@ -447,6 +453,30 @@ prometheus:
 
   # Whether to enable prometheus metrics
   enable: false
+
+# trace rollout data
+trace:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.workers.config.TraceConfig
+
+  # Project name for experiment tracking (e.g., wandb)
+  project_name: ${oc.select:trainer.project_name,null}
+
+  # Experiment name for run identification in tracking tools
+  experiment_name: ${oc.select:trainer.experiment_name,null}
+
+  # trace backend, support mlflow, weave, trackio
+  backend: null
+
+  # whether translate token id to text in output
+  token2text: False
+
+  # Maximum number of unique samples to trace per agent worker per training step.
+  max_samples_per_step_per_worker: null
+
+  # Export vLLM request spans to the RL-Insight OTLP endpoint (vLLM only).
+  enable_otel: false
 
 # type of quantization in vllm-omni
 quantization: null

@@ -107,6 +107,10 @@ actor_rollout_ref:
       art_guidance_gain: 1.0
       art_mask_threshold: 1.0e-05
       art_reference_noise_level: 0.8
+      pdmd_critic_steps: 5
+      pdmd_fake_score_lr: 1.0e-05
+      pdmd_projection_eps: 1.0e-08
+      pdmd_loss_clamp: 5.0
       video_weight: 1.0
       audio_weight: 1.0
       video_ref_kl_coef: 0.0
@@ -280,12 +284,14 @@ actor_rollout_ref:
     'n': 1
     m: 1
     seed: 42
+    seed_group_size: null
     full_determinism: false
     multi_turn:
       _target_: verl.workers.config.MultiTurnConfig
       enable: false
     engine_kwargs:
-      vllm_omni: {}
+      vllm_omni:
+        stage_init_timeout: 1800
     enable_prompt_embed_cache: false
     prompt_embed_cache_size: 32
     enable_prompt_embed_cache_routing_affinity: false
@@ -375,6 +381,14 @@ actor_rollout_ref:
     prometheus:
       _target_: verl.workers.config.PrometheusConfig
       enable: false
+    trace:
+      _target_: verl.workers.config.TraceConfig
+      project_name: ${oc.select:trainer.project_name,null}
+      experiment_name: ${oc.select:trainer.experiment_name,null}
+      backend: null
+      token2text: false
+      max_samples_per_step_per_worker: null
+      enable_otel: false
     quantization: null
     mtp: ${oc.select:actor_rollout_ref.model.mtp, null}
     external_lib: null
@@ -609,6 +623,7 @@ reward:
     max_inflight: 8
     timeout: null
     extra_fields: null
+    prefer_local_workers: false
   custom_reward_function:
     path: null
     name: compute_score
@@ -761,6 +776,7 @@ trainer:
   reuse_proximal_anchor: false
   v1:
     worker_side_trajectory: false
+    trajectory_cache_max_bytes: 0
     watchdog:
       enabled: false
       window_size: 3
@@ -857,7 +873,7 @@ transfer_queue:
       local_buffer_size: 1073741824
       hard_pin: true
 skip:
-  _target_: verl.utils.skip.SkipManagerConfig
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
   rollout:
     enable: false
     dump_dir: ~/.verl/rollout_dump

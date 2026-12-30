@@ -59,9 +59,10 @@ def _check_smoke_expert_group(rank, rendezvous):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires the CPU Gloo backend")
 def test_backend_smoke_builds_a_shared_expert_group(tmp_path, monkeypatch):
-    pytest.importorskip("veomni")
+    assert torch.distributed.is_gloo_available(), "requires the CPU Gloo backend"
+    import veomni  # noqa: F401
+
     monkeypatch.syspath_prepend(str(_ROOT / "tests/special_e2e"))
     torch.multiprocessing.spawn(_check_smoke_expert_group, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
 
@@ -134,7 +135,7 @@ def backend_setup():
     handlers = {}
     with _patch_modules(
         {
-            "verl.workers.engine.veomni.utils": SimpleNamespace(MOE_PARAM_HANDERS=handlers),
+            "verl.workers.engine.veomni.utils.veomni_utils": SimpleNamespace(MOE_PARAM_HANDERS=handlers),
             _QWEN_BACKEND: qwen_backend,
         }
     ):
@@ -385,7 +386,7 @@ def test_external_adapter_uses_existing_registry_loader(monkeypatch):
         assert name == "test_external_adapter"
         monkeypatch.setitem(OmniModelBase._registry, ("ExternalArchitecture", "thinker"), external_adapter)
 
-    with patch("verl.utils.import_utils.import_external_libs", side_effect=register_external):
+    with patch("verl.utils.misc.import_utils.import_external_libs", side_effect=register_external):
         assert engine._get_model_config_path() == "checkpoint"
     external_adapter.setup_veomni.assert_called_once_with(engine.model_config, engine.engine_config)
 

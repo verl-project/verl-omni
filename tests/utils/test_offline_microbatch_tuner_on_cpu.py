@@ -112,8 +112,8 @@ class PlanTests(unittest.TestCase):
 class WorkerTests(unittest.TestCase):
     """Validate fresh workers, numerical alignment and failure exclusion."""
 
-    @unittest.skipUnless(os.name == "posix", "POSIX file modes and umask")
     def test_token_budget_artifacts_are_owner_only_with_permissive_umask(self) -> None:
+        assert os.name == "posix", "POSIX file modes and umask"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = root / "plan.json"
@@ -164,8 +164,8 @@ class WorkerTests(unittest.TestCase):
                 with self.subTest(path=path.relative_to(output)):
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o777, 0o700 if path.is_dir() else 0o600)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX file modes and umask")
     def test_standalone_ar_worker_output_is_private_and_exclusive(self) -> None:
+        assert os.name == "posix", "POSIX file modes and umask"
         with tempfile.TemporaryDirectory() as directory:
             result = Path(directory) / "identity.json"
             command = [

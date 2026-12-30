@@ -112,7 +112,6 @@ def test_request_requires_matched_identity_and_one_update() -> None:
 
 
 def test_real_pinned_packer_replays_the_same_rows(captured_batch: dict[str, torch.Tensor]) -> None:
-    pytest.importorskip("verl")
     from verl.workers.engine.utils import prepare_micro_batches
 
     counts = []
@@ -124,8 +123,7 @@ def test_real_pinned_packer_replays_the_same_rows(captured_batch: dict[str, torc
 
 
 def test_real_ppo_loss_keeps_the_mini_batch_denominator(captured_batch: dict[str, torch.Tensor]) -> None:
-    pytest.importorskip("verl")
-    from verl.utils import tensordict_utils as tu
+    from verl.utils.tensor import tensordict_utils as tu
     from verl.workers.config.actor import FSDPActorConfig
     from verl.workers.engine.utils import prepare_micro_batches
     from verl.workers.utils.losses import ppo_loss
