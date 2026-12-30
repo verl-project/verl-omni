@@ -139,7 +139,7 @@ def test_checker_passes_logs_that_only_retried_aborted_requests(tmp_path):
     ("lib", "stub_body", "expected_result_line", "expected_returncode"),
     [
         ("gpu", "echo 'step:1 actor/loss: 0.5'", r"\[PASS\] \[0\] stub\s+\(\d+s\)", 0),
-        ("gpu", "echo 'gate skipped: needs Hopper'; exit 5", r"\[SKIP\] \[0\] stub\s+\(\d+s\) \(skipped\)", 0),
+        ("gpu", "echo 'gate skipped: needs Hopper'; exit 5", r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=5", 1),
         (
             "gpu",
             "echo 'Error in _run_prompt for uid=7f3a-0'; exit 0",
@@ -151,14 +151,12 @@ def test_checker_passes_logs_that_only_retried_aborted_requests(tmp_path):
             "echo 'step:1 actor/loss: 0.5'",
             r"\[PASS\] \[0\] stub\s+\(\d+s\)",
             0,
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="lib_npu_smoke.sh requires Linux Bash 4+"),
         ),
         pytest.param(
             "npu",
             "echo 'Error in _run_prompt for uid=7f3a-0'; exit 0",
             r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=0 log_guard=1",
             1,
-            marks=pytest.mark.skipif(sys.platform != "linux", reason="lib_npu_smoke.sh requires Linux Bash 4+"),
         ),
     ],
     ids=[
@@ -184,9 +182,9 @@ def test_run_test_judges_the_log_not_only_the_exit_status(
         ("echo 'gate skipped'; exit 5", 1, r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=5 tee_exit=1"),
         ("echo 'step:1 actor/loss: 0.5'", 5, r"\[FAIL\] \[0\] stub\s+\(\d+s\)\s+exit=0 tee_exit=5"),
     ],
-    ids=["self-skip-with-broken-tee", "clean-exit-with-tee-exit-5"],
+    ids=["exit-5-with-broken-tee", "clean-exit-with-tee-exit-5"],
 )
-def test_gpu_run_test_fails_when_tee_fails_even_on_skip_code(tmp_path, stub_body, tee_rc, expected_pattern):
+def test_gpu_run_test_fails_when_tee_fails(tmp_path, stub_body, tee_rc, expected_pattern):
     real_tee = shutil.which("tee")
     assert real_tee is not None
     bins = tmp_path / "bin"
@@ -205,5 +203,5 @@ def test_gpu_run_test_fails_when_tee_fails_even_on_skip_code(tmp_path, stub_body
     result = _run_stub_through_gpu_run_test(tmp_path, stub_body, extra_path=bins)
 
     assert re.search(expected_pattern, result.stdout), result.stdout + result.stderr
-    assert "Failed: 1  |  Skipped: 0" in result.stdout, result.stdout + result.stderr
+    assert "Passed: 0  |  Failed: 1" in result.stdout, result.stdout + result.stderr
     assert result.returncode == 1

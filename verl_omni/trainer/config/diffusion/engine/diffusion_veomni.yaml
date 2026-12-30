@@ -10,7 +10,7 @@ optimizer_offload: false
 # FSDP shard group size. -1 means use all data-parallel ranks.
 fsdp_size: -1
 
-# Qwen-Image VeOmni backend does not support Ulysses SP yet.
+# VeOmni diffusion does not support Ulysses sequence parallelism. Keep this value at 1.
 ulysses_parallel_size: 1
 
 # Expert parallel size. Kept for config compatibility; Qwen-Image uses 1.

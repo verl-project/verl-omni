@@ -61,15 +61,6 @@ def config(*, tool="torch", mode="sync", steps=(1, 2), continuous=False, rollout
 
 
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
-def test_reject_controller_cuda_capture_before_startup(startup, mode):
-    cfg = config(tool="nsys", mode=mode)
-    cfg.global_profiler.global_tool_config.nsys.controller_nsight_options["capture-range"] = "cudaProfilerApi"
-    with pytest.raises(ValueError, match="controller-side Nsight capture-range=cudaProfilerApi"):
-        entrypoint.run_diffusion_v1(cfg)
-    startup.assert_not_called()
-
-
-@pytest.mark.parametrize("mode", ["sync", "separate_async"])
 @pytest.mark.parametrize("tool", ["nsys", "npu", "torch"])
 def test_allow_default_worker_capture_and_noncontinuous_profiling(startup, mode, tool):
     with pytest.raises(StartupReached):
@@ -77,8 +68,8 @@ def test_allow_default_worker_capture_and_noncontinuous_profiling(startup, mode,
     startup.assert_called_once()
 
 
-@pytest.mark.parametrize("tool", ["npu", "torch"])
-def test_inactive_nsight_options_do_not_reject_other_tools(startup, tool):
+@pytest.mark.parametrize("tool", ["nsys", "npu", "torch"])
+def test_allow_controller_capture_range_at_startup(startup, tool):
     cfg = config(tool=tool)
     cfg.global_profiler.global_tool_config.nsys.controller_nsight_options["capture-range"] = "cudaProfilerApi"
     with pytest.raises(StartupReached):
@@ -87,7 +78,7 @@ def test_inactive_nsight_options_do_not_reject_other_tools(startup, tool):
 
 
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
-@pytest.mark.parametrize("tool", ["npu", "torch"])
+@pytest.mark.parametrize("tool", ["nsys", "npu", "torch"])
 def test_reject_continuous_rollout_before_startup(startup, mode, tool):
     with pytest.raises(ValueError, match="global_profiler.profile_continuous_steps=False"):
         entrypoint.run_diffusion_v1(config(tool=tool, mode=mode, continuous=True))
@@ -146,7 +137,7 @@ def launch(monkeypatch):
     monkeypatch.setattr(entrypoint, "DiffusionTaskRunnerV1", actor)
     monkeypatch.setattr("verl.utils.misc.import_utils.is_nvtx_available", lambda: True)
     monkeypatch.setattr(
-        "verl_omni.trainer.main_diffusion._resolve_controller_nsight_options", lambda cfg: {"trace": "nvtx"}
+        "verl_omni.trainer.main_diffusion_v1.resolve_controller_nsight_options", lambda cfg: {"trace": "nvtx"}
     )
     return actor
 

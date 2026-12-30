@@ -298,7 +298,6 @@ def test_reward_dictionary_requires_score():
 
 
 def test_run_single_routes_squim_scorer(monkeypatch):
-    pytest.importorskip("torchaudio")
     import verl_omni.utils.reward_score.scorers.squim as squim_scorer
 
     class _StubModel:

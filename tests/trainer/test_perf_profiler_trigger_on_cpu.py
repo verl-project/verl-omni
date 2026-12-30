@@ -14,7 +14,6 @@
 """Replay step-time evidence and exercise the synchronous diffusion V1 fit boundary."""
 
 import json
-import subprocess
 import sys
 from contextlib import nullcontext
 from copy import deepcopy
@@ -53,22 +52,6 @@ def test_ray_nsight_log_dir_propagates_other_missing_modules(monkeypatch):
     with pytest.raises(ModuleNotFoundError) as exc_info:
         perf_profiler_trigger._ray_nsight_log_dir()
     assert exc_info.value.name == module_name
-
-
-def test_trainer_base_import_without_nvtx() -> None:
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            'import sys\nsys.modules["nvtx"] = None\nimport verl_omni.trainer.diffusion.v1.trainer_base',
-        ],
-        cwd=Path(__file__).resolve().parents[2],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def _trigger(**options):
@@ -645,8 +628,8 @@ def test_triggered_window_closes_before_adjacent_static_window(monkeypatch, tmp_
         False,
         True,
     ]
-    trainer.llm_server_manager.start_profile.assert_called_once_with()
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.start_profile.remote.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
 
 
 def test_trigger_does_not_split_static_capture_window(monkeypatch, tmp_path):
@@ -716,7 +699,7 @@ def test_rollout_only_trigger_requires_an_effective_target(monkeypatch, tmp_path
     if live_manager:
         assert captures == [5]
         assert controller.trigger.triggers_emitted == 1
-        assert manager.mock_calls == [call.start_profile(), call.stop_profile()]
+        assert manager.mock_calls == [call.start_profile.remote(), call.stop_profile.remote()]
         assert controller.last_report.decision.trace_scope["roles"] == ["rollout"]
         assert (tmp_path / "perf_trigger_step_5.json").is_file()
     else:

@@ -25,6 +25,7 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
+from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
 from verl_omni.workers.utils.losses import diffusion_loss
 
@@ -63,10 +64,25 @@ class TestSkipOldLogProb:
         )
         assert skip_old_log_prob(cfg) is True
 
-    @pytest.mark.parametrize("loss_mode", ["dgpo", "dmd2"])
+    @pytest.mark.parametrize("loss_mode", ["dgpo", "dmd2", "distill_fm_mse"])
     def test_other_log_prob_free_losses_skip(self, loss_mode):
         cfg = compose_cfg([f"actor_rollout_ref.actor.diffusion_loss.loss_mode={loss_mode}"])
         assert skip_old_log_prob(cfg) is True
+
+    @pytest.mark.parametrize(
+        ("fields", "skipped"),
+        [
+            (("all_timesteps", "old_log_probs"), False),
+            (("old_prev_sample_mean",), False),
+            (("rollout_log_probs",), True),
+        ],
+    )
+    def test_estimator_fields(self, monkeypatch, fields, skipped):
+        monkeypatch.setitem(ESTIMATOR_FIELDS_REGISTRY, "reader", fields)
+        cfg = compose_cfg(
+            ["actor_rollout_ref.actor.diffusion_loss.loss_mode=distill_kl", "algorithm.adv_estimator=reader"]
+        )
+        assert skip_old_log_prob(cfg) is skipped
 
     def test_direct_preference_never_sets_the_flag(self):
         cfg = compose_cfg(

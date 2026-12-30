@@ -13,6 +13,7 @@
 # limitations under the License.
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ from vllm.entrypoints.openai.api_server import build_app
 from vllm_omni.engine.arg_utils import OmniEngineArgs, OrchestratorArgs, orchestrator_field_names
 from vllm_omni.engine.messages import CollectiveRPCRequestMessage, CollectiveRPCResultMessage
 from vllm_omni.entrypoints import AsyncOmni
+from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 from vllm_omni.entrypoints.openai.api_server import omni_init_app_state
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
@@ -51,11 +53,16 @@ from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEO
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexEpisodeError, DuplexStrategy
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 _DIFFUSION_STEP_EXECUTION_KEYS = {"step_execution", "streaming_output", "diffusion_streaming_output"}
+#: How often a parked duplex episode re-reads the admission gate. The rejecting
+#: transition (``abort_all_requests(reject_request=True)``) clears an already-clear
+#: resume event and so wakes nobody; a paused, non-rejecting call still parks.
+_ADMISSION_RECHECK_S = 1.0
 
 
 def _abort_ack_timeout_s() -> float:
@@ -74,7 +81,7 @@ def _states_by_external_id(engine, *, excluded: set[str] | None = None) -> dict[
     return grouped
 
 
-class _RolloutAsyncOmni(AsyncOmni):
+class _BoundedSchedulerRPCMixin:
     """Bound scheduler RPCs without duplicating upstream pause/resume logic."""
 
     async def collective_rpc(
@@ -114,6 +121,14 @@ class _RolloutAsyncOmni(AsyncOmni):
         if not isinstance(result, CollectiveRPCResultMessage):
             raise RuntimeError(f"unexpected collective RPC result type: {type(result).__name__}")
         return list(result.results)
+
+
+class _RolloutAsyncOmni(_BoundedSchedulerRPCMixin, AsyncOmni):
+    """The turn-based engine client: ``AsyncOmni`` with bounded scheduler RPCs."""
+
+
+class _RolloutDuplexOmni(_BoundedSchedulerRPCMixin, DuplexOmni):
+    """The duplex engine client: ``DuplexOmni`` with bounded scheduler RPCs."""
 
 
 # Sentinel: ``None`` is a valid cached value (LoRA not loaded).
@@ -230,6 +245,19 @@ def _drop_defaulted_engine_args(engine_args: dict) -> dict:
     }
 
 
+def resolve_output_mode_strategy(output_mode: str) -> type:
+    """The rollout strategy class an ``output_mode`` selector value maps to.
+
+    ``"ar"`` and ``"duplex"`` select their strategies; anything else, including an
+    unknown value, selects the diffusion strategy.
+    """
+    if output_mode == "ar":
+        return ARStrategy
+    if output_mode == "duplex":
+        return DuplexStrategy
+    return DiffusionStrategy
+
+
 def _normalize_rollout_logging_level() -> None:
     """Canonicalize VLLM_LOGGING_LEVEL before diffusion workers spawn.
 
@@ -314,7 +342,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         omni_kwargs = engine_kwargs.get("vllm_omni", {}) or {}
         # TODO (mike): drop this once the legacy omni training script is removed.
         # It should be automatically inferred from the model config.
-        strategy_cls = ARStrategy if omni_kwargs.get("output_mode", "diffusion") == "ar" else DiffusionStrategy
+        strategy_cls = resolve_output_mode_strategy(omni_kwargs.get("output_mode", "diffusion"))
         self._generate_strategy = strategy_cls(self)
         self._rollout_flags: dict[int, dict] = {}
         rollout_config = self._generate_strategy.init_config(config)
@@ -449,7 +477,9 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 attn_backend,
             )
 
-        engine_client = _RolloutAsyncOmni(**engine_args)
+        engine_client_factory = getattr(type(self._generate_strategy), "engine_client_factory", None)
+        engine_client_factory = engine_client_factory() if engine_client_factory is not None else _RolloutAsyncOmni
+        engine_client = engine_client_factory(**engine_args)
         engine_step_mode = _engine_step_execution_mode(engine_client)
         self._step_execution_enabled = (
             engine_step_mode
@@ -465,7 +495,9 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             self._temp_deploy_ctx = None
 
         self.engine = engine_client
-        if isinstance(self._generate_strategy, ARStrategy):
+        if isinstance(self._generate_strategy, ARStrategy) and getattr(
+            self._generate_strategy, "patches_model_runner", True
+        ):
             # attach engine-level monkey patches
             await self.collective_rpc(method="monkey_patch_model")
         self._server_port, self._server_task = await run_uvicorn(app, args, self._server_address)
@@ -474,6 +506,49 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         """Run headless server in a separate thread."""
         # TODO (mike): support multi node
         raise NotImplementedError("vLLM-Omni headless mode is not implemented yet.")
+
+    async def run_duplex_episode(self, run_spec: dict[str, Any]) -> dict[str, Any]:
+        """Drive one duplex session on the active strategy.
+
+        The episode enters through the same admission gate as ``generate``:
+        while submission is paused it waits for the resume event (bounded by
+        the admission timeout, and re-checked every :data:`_ADMISSION_RECHECK_S`
+        so a gate that turns rejecting wakes a parked episode too), and while
+        the server is rejecting requests it fails instead of waiting. An
+        admitted episode counts as an active generation until it returns, so
+        ``quiesce_generation`` waits for open sessions before validation sleeps
+        or weights sync.
+
+        Args:
+            run_spec: One episode, as the duplex agent loop's run spec.
+
+        Returns:
+            The episode's drained action-record scopes and fed chunks.
+
+        Raises:
+            RuntimeError: When the server does not run the duplex strategy.
+            DuplexEpisodeError: When the server is rejecting new work.
+        """
+        strategy = self._generate_strategy
+        if not isinstance(strategy, DuplexStrategy):
+            raise RuntimeError(
+                "run_duplex_episode requires engine_kwargs.vllm_omni.output_mode=duplex; "
+                f"the server runs {type(strategy).__name__}"
+            )
+        timeout_s = float(os.getenv("VERL_OMNI_ADMISSION_TIMEOUT_S", str(DEFAULT_REQUEST_TIMEOUT_S)))
+        async with asyncio.timeout(timeout_s):
+            while self._submission_paused:
+                if self._rejecting:
+                    raise DuplexEpisodeError("the rollout server is rejecting new work; duplex episode not admitted")
+                # The rejecting transition leaves the resume event clear, so the wait is
+                # bounded and the gate re-read; the admission timeout above still bounds the park.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._resume_event.wait(), timeout=_ADMISSION_RECHECK_S)
+        self._active_generations += 1
+        try:
+            return await strategy.run_duplex_episode(run_spec)
+        finally:
+            self._active_generations -= 1
 
     async def collective_rpc(
         self,
@@ -677,7 +752,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         for ack in acks or []:
             if isinstance(ack, dict):
                 raise RuntimeError(f"{method} failed on a stage: {ack.get('error', ack)}")
-            elif ack.status != "SUCCESS":
+            if ack.status != "SUCCESS":
                 raise RuntimeError(f"{method} failed on a stage: {getattr(ack, 'error_msg', None) or ack!r}")
 
     # -----------------------------------------------------------------------

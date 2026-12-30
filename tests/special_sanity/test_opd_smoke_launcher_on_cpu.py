@@ -32,7 +32,7 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 
 from verl_omni.workers.config.omni.distillation import OmniDistillationConfig
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 SMOKE = "tests/special_e2e/run_opd_qwen3_omni_thinker_lora_v1_smoke.sh"
 BUILDER = "tests/special_e2e/build_qwen3_omni_tiny_random.py"
 TRAINER_PREFIX = ["-m", "verl_omni.trainer.main_omni"]

@@ -62,8 +62,7 @@ def test_avqa_launcher_selects_runner_and_propagates_training_status(
     tmp_path, model, runner, expected_runner, graph_mode, device_count, exit_code
 ):
     bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("Bash is required to exercise the launcher")
+    assert bash is not None, "Bash is required to exercise the launcher"
     for env_script in (tmp_path / "cann/set_env.sh", tmp_path / "nnal/atb/set_env.sh"):
         env_script.parent.mkdir(parents=True)
         env_script.touch()
@@ -162,9 +161,6 @@ def test_npu_smoke_registers_qwen3_omni_cases():
 
 def test_tiny_qwen3_omni_checkpoint_rejects_corrupt_processor_json(tmp_path):
     """Compatibility validation parses processor/chat-template JSON and rejects corruption."""
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
-    pytest.importorskip("tokenizers")
     import json
 
     from tests.special_e2e.build_qwen3_omni_tiny_random import _checkpoint_is_compatible
@@ -210,9 +206,6 @@ def test_tiny_qwen3_omni_checkpoint_rejects_corrupt_processor_json(tmp_path):
 
 def test_ensure_tiny_qwen3_omni_checkpoint_rejects_mismatched_cold_race_without_clobbering(tmp_path, monkeypatch):
     """Non-forced cold-cache race with an incompatible peer raises ValueError without overwriting."""
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
-    pytest.importorskip("tokenizers")
     import json
 
     from tests.special_e2e import build_qwen3_omni_tiny_random as builder
