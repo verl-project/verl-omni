@@ -118,6 +118,7 @@ examples/diffusionopd_trainer.md
 examples/danceopd_trainer.md
 examples/agenticllmgrpo_trainer.md
 examples/tdm_trainer.md
+examples/pdmd_trainer.md
 examples/flowgrpo_trainer_sd35_drm.md
 examples/qwen_image/flowgrpo_trainer_qwen_image.md
 examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md

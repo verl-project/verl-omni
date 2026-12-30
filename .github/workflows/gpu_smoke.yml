@@ -24,6 +24,7 @@ on:
       - .github/boogu_image_pin.txt
       - .github/actions/gpu-smoke-prepare/**
       - .github/actions/gpu-smoke-upload-logs/**
+      - .github/actions/run-with-retry/**
       # CPU tests run in cpu_unit_tests.yml; a diff touching only them must not start the smoke.
       - "!tests/**/*_on_cpu.py"
   workflow_call:
@@ -54,14 +55,15 @@ jobs:
       !cancelled() && github.repository_owner == 'verl-project' &&
       (github.event_name == 'push' || github.event.pull_request.state == 'open')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       mode: ${{ steps.resolve-mode.outputs.mode }}
       groups-json: ${{ steps.resolve-groups.outputs.groups-json }}
       group-count: ${{ steps.resolve-groups.outputs.group-count }}
       total-gpus: ${{ steps.resolve-groups.outputs.total-gpus }}
       runner-size: ${{ steps.resolve-groups.outputs.runner-size }}
-      runner-label: ${{ steps.create-runner.outputs.runner-label }}
-      mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id }}
+      runner-label: ${{ steps.create-runner.outputs.runner-label || steps.create-runner-retry.outputs.runner-label }}
+      mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id || steps.create-runner-retry.outputs.mlp-task-id }}
     steps:
       - id: resolve-mode
         env:
@@ -130,6 +132,17 @@ jobs:
           PY
       - id: create-runner
         if: steps.resolve-mode.outputs.mode != 'none'
+        continue-on-error: true
+        uses: volcengine/vemlp-github-runner@v1
+        with:
+          mode: "create"
+          faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
+          mlp-image: "${{ env.IMAGE }}"
+      - name: Wait before retrying runner creation
+        if: steps.resolve-mode.outputs.mode != 'none' && steps.create-runner.outcome == 'failure'
+        run: sleep 15
+      - id: create-runner-retry
+        if: steps.resolve-mode.outputs.mode != 'none' && steps.create-runner.outcome == 'failure'
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "create"
@@ -278,14 +291,33 @@ jobs:
 
   cleanup:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs:
       - setup_runner
       - gpu_smoke
     if: always() && needs.setup_runner.outputs.mlp-task-id != ''
     steps:
       - id: destroy-runner
+        continue-on-error: true
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "destroy"
           faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
           mlp-task-id: "${{ needs.setup_runner.outputs.mlp-task-id }}"
+      - name: Wait before retrying runner cleanup
+        if: steps.destroy-runner.outcome == 'failure'
+        run: sleep 15
+      - id: destroy-runner-retry
+        if: steps.destroy-runner.outcome == 'failure'
+        continue-on-error: true
+        uses: volcengine/vemlp-github-runner@v1
+        with:
+          mode: "destroy"
+          faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
+          mlp-task-id: "${{ needs.setup_runner.outputs.mlp-task-id }}"
+      - name: Warn if runner cleanup failed
+        if: steps.destroy-runner-retry.outcome == 'failure'
+        env:
+          MLP_TASK_ID: ${{ needs.setup_runner.outputs.mlp-task-id }}
+        run: |
+          echo "::warning::Failed to destroy dynamic runner ${MLP_TASK_ID} after retry; check the Volcengine runner endpoint."

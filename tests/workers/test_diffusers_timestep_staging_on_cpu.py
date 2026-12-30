@@ -30,7 +30,7 @@ from verl.workers.config import FSDPEngineConfig
 
 import verl_omni
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 from verl_omni.workers.config import FSDPDiffusionActorConfig
 from verl_omni.workers.engine.fsdp import diffusers_impl
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker

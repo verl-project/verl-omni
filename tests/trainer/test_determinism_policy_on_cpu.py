@@ -22,7 +22,7 @@ import pytest
 from omegaconf import OmegaConf
 from verl.trainer.constants_ppo import BATCH_INVARIANT_ENV
 
-from verl_omni.utils.determinism import prepare_determinism
+from verl_omni.utils.distributed.determinism import prepare_determinism
 
 _ROOT = Path(__file__).resolve().parents[2]
 _DETERMINISM_ENV = (*BATCH_INVARIANT_ENV, "VERL_FULL_DETERMINISM", "PYTHONHASHSEED", "VERL_SEED")
@@ -76,11 +76,15 @@ def _entrypoint_stubs():
             use_composite_policy_gradient=lambda config: False,
             validate_separate_config=lambda config: None,
         ),
-        "verl_omni.utils.diffusion_attention": _module(
-            "verl_omni.utils.diffusion_attention", validate_attention_consistency=lambda config: None
+        "verl_omni.trainer.utils.diffusion_attention": _module(
+            "verl_omni.trainer.utils.diffusion_attention", validate_attention_consistency=lambda config: None
         ),
-        "verl_omni.utils.fs": _module("verl_omni.utils.fs", resolve_model_local_dir=lambda *args, **kwargs: ""),
-        "verl_omni.utils.rl_insight": _module("verl_omni.utils.rl_insight", enable_rl_insight=lambda config: None),
+        "verl_omni.utils.misc.fs": _module(
+            "verl_omni.utils.misc.fs", resolve_model_local_dir=lambda *args, **kwargs: ""
+        ),
+        "verl_omni.utils.logger.rl_insight": _module(
+            "verl_omni.utils.logger.rl_insight", enable_rl_insight=lambda config: None
+        ),
         "verl_omni.workers.config.reward": _module(
             "verl_omni.workers.config.reward",
             get_reward_model_entries=lambda config: {},
@@ -301,7 +305,7 @@ def test_real_config_exports_determinism_env_to_ray_runtime(
         get_ppo_ray_runtime_env,
     )
 
-    from verl_omni.utils.config import export_full_determinism_env
+    from verl_omni.utils.misc.config import export_full_determinism_env
 
     config = OmegaConf.load(_ROOT / config_path)
     config.trainer.determinism.enable = True

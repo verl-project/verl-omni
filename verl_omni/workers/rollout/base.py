@@ -17,7 +17,7 @@ from verl.workers.rollout.base import _ROLLOUT_REGISTRY
 # inheriting verl's ServerAdapter weight sender and server-handle setup,
 # including the omni_delta_sharded named_tensors wire (see checkpoint_engine.py).
 _ROLLOUT_REGISTRY[("vllm_omni", "async")] = (
-    "verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server.vLLMOmniServerAdapter"
+    "verl_omni.workers.rollout.vllm.vllm_omni_async_server.vLLMOmniServerAdapter"
 )
 
 
