@@ -54,16 +54,24 @@ class DiffusionAlgoConfig(BaseConfig):
     paired_preference: bool = False  # True for pair-based algorithms (e.g. DPO)
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
-    def __post_init__(self):
-        valid_trainer_types = {"policy_gradient", "composite_policy_gradient", "direct_preference", "distillation"}
-        if self.trainer_type not in valid_trainer_types:
-            raise ValueError(f"Invalid trainer_type: {self.trainer_type}. Must be one of {sorted(valid_trainer_types)}")
-        valid_distillation_methods = {"tdm", "pdmd"}
+    def _validate_distillation_fields(self) -> None:
+        valid_distillation_methods = {"tdm", "pdmd", "dmd2"}
         if self.distillation_method not in valid_distillation_methods:
             raise ValueError(
                 f"Invalid distillation_method: {self.distillation_method}. "
                 f"Must be one of {sorted(valid_distillation_methods)}"
             )
+        valid_sample_sources = {"online", "offline"}
+        if self.sample_source not in valid_sample_sources:
+            raise ValueError(
+                f"Invalid sample_source: {self.sample_source}. Must be one of {sorted(valid_sample_sources)}"
+            )
+
+    def __post_init__(self):
+        valid_trainer_types = {"policy_gradient", "composite_policy_gradient", "direct_preference", "distillation"}
+        if self.trainer_type not in valid_trainer_types:
+            raise ValueError(f"Invalid trainer_type: {self.trainer_type}. Must be one of {sorted(valid_trainer_types)}")
+        self._validate_distillation_fields()
         valid_adv_modes = {"continuous", "positive_only", "negative_only", "one_only", "binary"}
         if self.adv_mode not in valid_adv_modes:
             raise ValueError(f"Invalid adv_mode: {self.adv_mode}. Must be one of {sorted(valid_adv_modes)}")

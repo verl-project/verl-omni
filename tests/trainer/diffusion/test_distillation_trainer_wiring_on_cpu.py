@@ -411,7 +411,7 @@ class TestDiffusionAlgoConfigTrainerType:
         with pytest.raises(ValueError, match="trainer_type"):
             DiffusionAlgoConfig(trainer_type=trainer_type)
 
-    @pytest.mark.parametrize("method", ["bogus", "dmd2", "opd"])
+    @pytest.mark.parametrize("method", ["bogus", "opd"])
     def test_unknown_distillation_method_is_rejected(self, method):
         with pytest.raises(ValueError, match="distillation_method"):
             DiffusionAlgoConfig(trainer_type="distillation", distillation_method=method)

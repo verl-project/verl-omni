@@ -10,11 +10,17 @@ _target_: verl_omni.workers.config.diffusion.DiffusionModelConfig
 # path to the huggingface model
 path: ~/models/Qwen/Qwen-Image
 
+# Optional explicit diffusion architecture class name; null infers from model_index.json
+architecture: null
+
 # RL algorithm name
 algorithm: flow_grpo
 
 # path to the huggingface tokenizer. In case it is not the same as path
 tokenizer_path: null
+
+# Whether to load HuggingFace tokenizers and processors; false skips loading for precomputed-condition runs
+load_tokenizer: True
 
 # Optional per-text-encoder tokenizers for models with multiple text encoders
 extra_tokenizers: null
