@@ -134,7 +134,8 @@ def test_video_tensor_to_rgb24_requires_canonical_or_declared_layout(monkeypatch
 
 
 def test_export_video_pads_odd_dimensions_and_preserves_video_when_audio_is_short(monkeypatch, tmp_path):
-    imageio = pytest.importorskip("imageio")
+    import imageio
+
     tracking = _load_tracking_module(monkeypatch)
     output_path = tmp_path / "odd.mp4"
 

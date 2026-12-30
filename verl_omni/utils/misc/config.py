@@ -114,6 +114,12 @@ def _validate_delta_sharded(config: Any) -> None:
             f"rank={settings.rank}, adapter_path={settings.adapter_path!r}, merge={settings.merge}."
         )
 
+    if _select(config, "actor_rollout_ref.rollout.rollout_adapter", "default") != "default":
+        raise ValueError(
+            "checkpoint_engine.backend='omni_delta_sharded' exports only the current policy. "
+            "Use the naive backend with synchronous training for rollout_adapter='old'."
+        )
+
     for qat_path in ("actor_rollout_ref.actor.fsdp_config.qat.enable", "actor_rollout_ref.actor.megatron.qat.enable"):
         if _select(config, qat_path, False):
             raise ValueError(
@@ -323,6 +329,55 @@ def _validate_omni_colocate_async(config: Any) -> None:
         )
 
 
+def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
+    """Check that rollouts are grouped exactly when the loss needs it, in whole groups that replay can reproduce.
+
+    Trainers other than V1 sync pass ``supported=False``, whatever mode the configuration names.
+    """
+    size = _select(config, "actor_rollout_ref.rollout.seed_group_size")
+    grouped = size is not None
+    sync = _select(config, "trainer.use_v1", True) and _select(config, "trainer.v1.trainer_mode") == "sync"
+    if grouped and not (supported and sync):
+        raise ValueError("rollout.seed_group_size requires V1 sync so all branches use the same policy.")
+    loss_mode = _select(config, "actor_rollout_ref.actor.diffusion_loss.loss_mode")
+    if loss_mode is None and not grouped:
+        return
+    from verl.utils.misc.import_utils import import_external_libs
+
+    from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_LOSS_REGISTRY, ESTIMATOR_FIELDS_REGISTRY
+    from verl_omni.workers.config.diffusion import DiffusionRolloutConfig
+
+    estimator = _select(config, "algorithm.adv_estimator")
+    uses_estimator = _select(config, "algorithm.trainer_type") not in ("direct_preference", "distillation")
+    if grouped or (uses_estimator and estimator not in ESTIMATOR_FIELDS_REGISTRY):
+        import_external_libs(_select(config, "actor_rollout_ref.model.external_lib"))
+    if getattr(DIFFUSION_LOSS_REGISTRY.get(loss_mode), "uses_seed_groups", False) != grouped:
+        verb = "does not support" if grouped else "requires"
+        raise ValueError(f"diffusion_loss.loss_mode={loss_mode} {verb} rollout.seed_group_size.")
+    if not grouped:
+        if uses_estimator and "initial_seed" in ESTIMATOR_FIELDS_REGISTRY.get(estimator, ()):
+            raise ValueError(f"algorithm.adv_estimator={estimator} requires rollout.seed_group_size.")
+        return
+    # Runs the dataclass's check of the group size before Ray starts.
+    DiffusionRolloutConfig(n=_select(config, "actor_rollout_ref.rollout.n"), seed_group_size=size)
+    if not _select(config, "trainer.v1.sampler.drop_incomplete_groups"):
+        raise ValueError("rollout.seed_group_size requires trainer.v1.sampler.drop_incomplete_groups=true.")
+    agent = _select(config, "actor_rollout_ref.rollout.agent", {})
+    if agent.get("agent_loop_manager_class") or agent.get("default_agent_loop") == "composite_single_turn_agent":
+        raise ValueError(
+            "rollout.seed_group_size supports neither agent_loop_manager_class nor composite_single_turn_agent."
+        )
+    rollout_only = {"sample_strategy", "iters_per_group", "sde_window_seed", "aspect_ratio", "output_type"}
+    for section in ("algo", "pipeline"):
+        model = _select(config, f"actor_rollout_ref.model.{section}", {})
+        rollout = _select(config, f"actor_rollout_ref.rollout.{section}", {})
+        for key in sorted({*model, *rollout} - rollout_only):
+            if model.get(key) != rollout.get(key):
+                raise ValueError(
+                    f"Seed groups require model.{section}.{key}={model.get(key)!r} to match {rollout.get(key)!r}."
+                )
+
+
 def _validate_diffusion_colocate_async(config: Any) -> None:
     if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
         return
@@ -530,6 +585,98 @@ def _validate_separate_config(config: Any) -> None:
         raise ValueError("Separate mode requires a non-naive checkpoint engine backend.")
 
 
+def _validate_composite_v1_topology(config: Any) -> None:
+    """Require sync colocated topology; reject ref, teacher, bypass, and incomplete groups."""
+    from verl.trainer.distillation import is_distillation_enabled
+    from verl.trainer.ppo.utils import need_reference_policy
+
+    if _select(config, "trainer.v1.trainer_mode", "sync") != "sync":
+        raise ValueError("Composite v1 training requires trainer.v1.trainer_mode=sync.")
+    if bool(_select(config, "actor_rollout_ref.separate", False)):
+        raise ValueError("Composite v1 training requires actor_rollout_ref.separate=false.")
+    if bool(_select(config, "trainer.v1.worker_side_trajectory", False)):
+        raise ValueError("Composite v1 training requires trainer.v1.worker_side_trajectory=false.")
+    if need_reference_policy(config):
+        raise ValueError("Composite trainer does not support a reference model.")
+    if is_distillation_enabled(_select(config, "distillation", None)):
+        raise ValueError("Composite trainer does not support a teacher model.")
+
+    rollout_corr = _select(config, "algorithm.rollout_correction", None)
+    if rollout_corr is not None and bool(rollout_corr.get("bypass_mode", False)):
+        raise ValueError(
+            "Composite v1 training does not support algorithm.rollout_correction.bypass_mode "
+            "(unimplemented; AR infer always runs and DiT correction hardcodes bypass_mode=False)."
+        )
+    if not bool(_select(config, "trainer.v1.sampler.drop_incomplete_groups", False)):
+        raise ValueError("Composite v1 training requires trainer.v1.sampler.drop_incomplete_groups=true.")
+
+
+def _validate_composite_v1_joint_stage_skip(config: Any) -> None:
+    """Reject skips that leave AR rows or the AR/DiT engine stage unrestored."""
+    from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
+
+    if bool(_select(config, "skip.rollout_tq.enable", False)):
+        raise ValueError(
+            "Composite v1 training cannot enable skip.rollout_tq (replay restores only the diffusion partition)."
+        )
+
+    if bool(_select(config, "actor_rollout_ref.model.freeze_diffusion", False)):
+        return
+    if skip_old_log_prob(config):
+        raise ValueError("Composite joint training cannot skip the DiT old_log_prob stage.")
+    for role in ("old_log_prob", "actor_update"):
+        if bool(_select(config, f"omni_skip.{role}.enable", False)):
+            raise ValueError(
+                f"Composite joint V1 training cannot enable omni_skip.{role} (AR and DiT share that stage role)."
+            )
+
+
+def _validate_composite_v1_agent_loop(config: Any) -> None:
+    """Require composite_single_turn_agent under DiffusionAgentLoopManagerTQ."""
+    if _select(config, "actor_rollout_ref.rollout.agent.default_agent_loop", None) != "composite_single_turn_agent":
+        raise ValueError(
+            "Composite v1 training requires "
+            "actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent."
+        )
+    manager_fqn = _select(config, "actor_rollout_ref.rollout.agent.agent_loop_manager_class", None)
+    if manager_fqn is None:
+        return
+
+    from verl.utils.misc.import_utils import load_class_from_fqn
+
+    from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ
+
+    manager_cls = load_class_from_fqn(manager_fqn, "AgentLoopManager")
+    if not (isinstance(manager_cls, type) and issubclass(manager_cls, DiffusionAgentLoopManagerTQ)):
+        raise ValueError(
+            f"Composite v1 training requires DiffusionAgentLoopManagerTQ (or a subclass); got {manager_fqn!r}."
+        )
+
+
+def validate_composite_v1_config(config: Any) -> None:
+    """Validate composite policy gradient settings for the v1 trainer."""
+    _validate_composite_policy_gradient_config(config)
+    if _select(config, "algorithm.trainer_type", "policy_gradient") != "composite_policy_gradient":
+        return
+
+    _validate_composite_v1_topology(config)
+    _validate_composite_v1_joint_stage_skip(config)
+
+    lora_settings = resolve_lora_config(config.actor_rollout_ref.model)
+    if lora_settings.enabled and not lora_settings.merge:
+        raise ValueError(
+            "Composite v1 LoRA training requires actor_rollout_ref.model.lora.merge=true "
+            "so AR and DiT sync merged weights."
+        )
+
+    _validate_composite_v1_agent_loop(config)
+
+    rollout_m = int(_select(config, "actor_rollout_ref.rollout.m", 1))
+    rollout_n = int(_select(config, "actor_rollout_ref.rollout.n", 1))
+    if rollout_m < 1 or rollout_n < 1:
+        raise ValueError("Composite training requires actor_rollout_ref.rollout.m >= 1 and rollout.n >= 1.")
+
+
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
     if _select(config, "reward.streaming") is not None:
@@ -555,6 +702,7 @@ def validate_config(config: Any) -> None:
 
     _validate_omni_colocate_async(config)
 
+    validate_seed_groups(config)
     _validate_diffusion_colocate_async(config)
 
     if _select(config, "actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation", False):

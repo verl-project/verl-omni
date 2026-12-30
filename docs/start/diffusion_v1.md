@@ -599,6 +599,14 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   For custom recipes, declare the tensors the training pipeline consumes,
   including embedding masks and any CFG inputs. Missing required fields
   raise without reading the full row.
+- `trainer.v1.trajectory_cache_max_bytes` (default `0`) enables CPU trajectory
+  reuse with `worker_side_trajectory=true`. It caps retained tensor storage per
+  worker between actor inference and update. For example, `67108864` allows
+  64 MiB per rank. The cache holds one shard from the current sampled batch.
+  A colocated reference can reuse it when its ordered rows and field projection
+  match. The update releases the entry, and oversized shards use the regular
+  TransferQueue read. Driver-computed log-probs, advantages, and call metadata
+  continue to come from the current request.
 - `trainer.reuse_proximal_anchor` (default `false`) takes the old log-probs of
   each step's first mini-batch from its own training forward, which runs before
   any optimizer step, and skips their separate `old_log_prob` forward. Later
@@ -608,7 +616,8 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   `parameter_sync_step` local updates. Startup refuses the flag unless the run
   uses the V1 trainer with `algorithm.trainer_type=policy_gradient`,
   `actor_rollout_ref.model.model_type=diffusion_model`, an FSDP actor,
-  `ppo_epochs=1`, `shuffle=false` and a loss that reads the old log-probs, with
+  `ppo_epochs=1`, `shuffle=false`, a loss that reads the old log-probs and an
+  estimator that reads neither `old_log_probs` nor `old_prev_sample_mean`, with
   rollout correction (bypass, IS or RS) off in both `algorithm` and
   `actor_rollout_ref.actor` and `omni_skip.old_log_prob` disabled. The first
   update also refuses any active dropout in the actor, such as the

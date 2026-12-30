@@ -22,12 +22,10 @@ of init and of every step would block on the pause condition.
 from types import SimpleNamespace
 
 import pytest
+from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 
-pytest.importorskip("verl_omni.trainer.omni.ray_omni_trainer")
-
-from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync  # noqa: E402
-
-from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync  # noqa: E402
+import verl_omni.trainer.omni.ray_omni_trainer  # noqa: F401  (registry import)
+from verl_omni.trainer.omni.ray_omni_trainer import OmniPPOTrainerSync
 
 
 class _HoldModel:
@@ -140,7 +138,8 @@ def test_unbridged_parent_hooks_leave_hold_set():
 
 async def test_server_wake_up_resumes_admission_after_ack():
     """A full wake resumes generation when admission is not explicitly paused."""
-    server_module = pytest.importorskip("verl_omni.workers.rollout.vllm.vllm_omni_async_server")
+    from verl_omni.workers.rollout.vllm import vllm_omni_async_server as server_module
+
     server = object.__new__(server_module.vLLMOmniHttpServer)
     server.node_rank = 0
     server.replica_rank = 0

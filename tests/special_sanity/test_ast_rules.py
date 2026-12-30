@@ -179,12 +179,12 @@ def test_cpu_marker_cannot_hide_a_misnamed_cpu_test(source: str, expected: list[
 @pytest.mark.parametrize(
     ("path", "source", "expected"),
     [
-        (CORE, "from verl_omni.utils.tracking import _export_video", ["VO003"]),
+        (CORE, "from verl_omni.utils.logger.tracking import _export_video", ["VO003"]),
         (CORE, "from ...utils.tracking import _export_video as export", ["VO003"]),
         (CORE, "from .utils import _local", []),
         (CORE, "from . import _local", []),
-        (CORE, "from verl_omni.utils.tracking import export_video", []),
-        (CORE, "from verl_omni.utils.tracking import __all__", []),
+        (CORE, "from verl_omni.utils.logger.tracking import export_video", []),
+        (CORE, "from verl_omni.utils.logger.tracking import __all__", []),
         (ADAPTER, "import verl_omni.pipelines.sibling._private as shared", ["VO003"]),
         (ADAPTER, "from ..sibling.common import _prepare", ["VO003"]),
         (ADAPTER, "from .common import _prepare", []),
@@ -196,7 +196,7 @@ def test_cpu_marker_cannot_hide_a_misnamed_cpu_test(source: str, expected: list[
         ("verl_omni/utils/reward_score/scorers/first.py", "from ..reward_utils import _get_audio", []),
         ("verl_omni/utils/reward_score/desync.py", "from .reward_utils import _get_audio", []),
         ("verl_omni/pipelines/foo/sub/mod.py", "from ..common import _helper", []),
-        (TEST, "from verl_omni.utils.tracking import _export_video", []),
+        (TEST, "from verl_omni.utils.logger.tracking import _export_video", []),
     ],
 )
 def test_private_imports_respect_module_boundaries(path: str, source: str, expected: list[str]) -> None:

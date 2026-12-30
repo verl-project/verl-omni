@@ -186,7 +186,7 @@ def test_rollout_output_reaches_actor_and_replays_joint_transition(monkeypatch) 
         rollout_output = pipeline.forward(request_batch)
 
     pipeline.tokenizer.decode.assert_not_called()
-    assert request.prompt["prompt"] == "[pretokenized]"
+    assert request.prompt["prompt"] == "[pretokenized:[1, 2]]"
     assert pipeline._h3_prompt_ids is None
     torch.testing.assert_close(rollout_output.trajectory_latents, trajectory["all_latents"])
     metadata = rollout_output.output["metadata"]
@@ -852,7 +852,6 @@ def test_actor_accepts_a_shared_replicated_h3_layout() -> None:
 
 
 def test_veomni_restores_dense_h3_prompts_before_packed_forward() -> None:
-    pytest.importorskip("veomni")
     from tests.workers.veomni_lora_helpers import make_veomni_engine
     from verl_omni.pipelines.minimax_h3_flow_grpo.veomni import predict_row_velocities
     from verl_omni.workers.utils.padding import embeds_padding_2_no_padding

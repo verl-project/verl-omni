@@ -33,10 +33,11 @@ from ..utils.gpu_test_topology import enabled_gpu_count, resolve_diffusion_agent
 
 MODEL_PATH = os.path.expanduser("~/models/tiny-random/Qwen-Image")
 
-pytestmark = [
-    pytest.mark.skipif(not enabled_gpu_count(), reason="requires a GPU"),
-    pytest.mark.skipif(not os.path.isdir(MODEL_PATH), reason=f"tiny model missing at {MODEL_PATH}"),
-]
+
+@pytest.fixture(autouse=True)
+def _require_gpu_and_tiny_model() -> None:
+    assert enabled_gpu_count(), "requires a GPU"
+    assert os.path.isdir(MODEL_PATH), f"tiny model missing at {MODEL_PATH}"
 
 
 def _create_tp_compatible_model(parent_dir, src_model_path, num_attention_heads=2):
@@ -147,8 +148,7 @@ def _build_seed_rollout_config(tmp_dir: str, *, default_num_gpus: int, num_worke
 
 @pytest.fixture
 def multi_worker_seed_rollout_config() -> DictConfig:
-    if enabled_gpu_count() < 2:
-        pytest.skip("requires >= 2 GPUs for multi-worker agent loop")
+    assert enabled_gpu_count() >= 2, "requires >= 2 GPUs for multi-worker agent loop"
     with tempfile.TemporaryDirectory() as tmp_dir:
         yield _build_seed_rollout_config(tmp_dir, default_num_gpus=2, num_workers=2)
 

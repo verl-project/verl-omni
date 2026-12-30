@@ -121,6 +121,7 @@ examples/tdm_trainer.md
 examples/flowgrpo_trainer_sd35_drm.md
 examples/qwen_image/flowgrpo_trainer_qwen_image.md
 examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md
+examples/qwen_image_21/flowgrpo_trainer_qwen_image_21.md
 examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md
 examples/ltx2/flowgrpo_trainer_ltx2.md
 examples/ltx2/omninft_trainer_ltx2.md

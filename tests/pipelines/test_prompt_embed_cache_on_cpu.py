@@ -139,8 +139,6 @@ def test_prompt_collators_preserve_lists_only_when_requested():
 
 
 def test_qwen_encode_prompt_preserves_previous_tensor_inputs():
-    pytest.importorskip("vllm_omni")
-
     from verl_omni.pipelines.qwen_image_diffusion_nft.vllm_omni_rollout_adapter import (
         QwenImageDiffusionNFTPipeline,
     )
@@ -190,8 +188,6 @@ def test_qwen_encode_prompt_preserves_previous_tensor_inputs():
 
 
 def test_flow_encode_prompt_accepts_packed_lists_and_tensors():
-    pytest.importorskip("vllm_omni")
-
     from verl_omni.pipelines.qwen_image_flow_grpo.vllm_omni_rollout_adapter import QwenImagePipelineWithLogProb
 
     encoded_inputs = {}
@@ -222,8 +218,6 @@ def test_flow_encode_prompt_accepts_packed_lists_and_tensors():
 
 @pytest.mark.parametrize("use_tensors", [False, True])
 def test_qwen_encode_prompt_preserves_output_semantics_after_tensorization(use_tensors):
-    pytest.importorskip("vllm_omni")
-
     from verl_omni.pipelines.qwen_image_dpo.vllm_omni_rollout_adapter import QwenImageDPOPipeline
     from verl_omni.pipelines.qwen_image_flow_grpo.common import QwenImageTokenIdPromptMixin
     from verl_omni.pipelines.qwen_image_flow_grpo.vllm_omni_rollout_adapter import QwenImagePipelineWithLogProb
@@ -263,8 +257,6 @@ def test_qwen_encode_prompt_preserves_output_semantics_after_tensorization(use_t
 
 
 def test_qwen_encode_prompt_accepts_precomputed_embeds_without_prompt_ids():
-    pytest.importorskip("vllm_omni")
-
     from verl_omni.pipelines.qwen_image_dpo.vllm_omni_rollout_adapter import QwenImageDPOPipeline
     from verl_omni.pipelines.qwen_image_flow_grpo.common import QwenImageTokenIdPromptMixin
     from verl_omni.pipelines.qwen_image_flow_grpo.vllm_omni_rollout_adapter import QwenImagePipelineWithLogProb
@@ -285,7 +277,6 @@ def test_qwen_encode_prompt_accepts_precomputed_embeds_without_prompt_ids():
 
 
 def test_qwen_list_inputs_hit_vllm_prompt_cache():
-    pytest.importorskip("vllm_omni")
     from vllm_omni.diffusion.cache.prompt_embed_cache import install_prompt_embed_cache
 
     from verl_omni.pipelines.qwen_image_dpo.vllm_omni_rollout_adapter import QwenImageDPOPipeline
@@ -328,8 +319,6 @@ def test_qwen_list_inputs_hit_vllm_prompt_cache():
     ids=["not-installed", "disabled", "enabled"],
 )
 def test_step_prompt_tokenizers_follow_prompt_cache_mode(cache_enabled):
-    pytest.importorskip("vllm_omni")
-
     from verl_omni.pipelines.qwen_image_diffusion_nft.vllm_omni_rollout_adapter import (
         QwenImageDiffusionNFTPipeline,
     )
@@ -398,8 +387,6 @@ def test_step_prompt_tokenizers_follow_prompt_cache_mode(cache_enabled):
 
 @pytest.mark.parametrize("use_tensors", [False, True])
 def test_dpo_prepare_encode_preserves_input_path_and_batch_size(use_tensors):
-    pytest.importorskip("vllm_omni")
-
     from verl_omni.pipelines.qwen_image_dpo.vllm_omni_rollout_adapter import QwenImageDPOPipeline
 
     class StopAfterLatents(Exception):
@@ -453,8 +440,6 @@ def test_dpo_prepare_encode_preserves_input_path_and_batch_size(use_tensors):
 
 @pytest.mark.parametrize("use_tensors", [False, True])
 def test_nft_prepare_context_preserves_input_path_and_batch_size(use_tensors):
-    pytest.importorskip("vllm_omni")
-
     from verl_omni.pipelines.qwen_image_diffusion_nft.vllm_omni_rollout_adapter import (
         QwenImageDiffusionNFTPipeline,
     )
@@ -513,8 +498,6 @@ def test_nft_prepare_context_preserves_input_path_and_batch_size(use_tensors):
 
 
 def test_dpo_forward_passes_list_inputs_to_encode_prompt():
-    pytest.importorskip("vllm_omni")
-
     from verl_omni.pipelines.qwen_image_dpo.vllm_omni_rollout_adapter import QwenImageDPOPipeline
 
     class StopAfterPromptEncoding(Exception):
@@ -563,8 +546,6 @@ def test_dpo_forward_passes_list_inputs_to_encode_prompt():
 
 @pytest.mark.parametrize("use_tensors", [False, True])
 def test_flow_forward_preserves_input_path_through_encode_prompt(use_tensors):
-    pytest.importorskip("vllm_omni")
-
     from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
     from verl_omni.pipelines.qwen_image_flow_grpo.vllm_omni_rollout_adapter import QwenImagePipelineWithLogProb

@@ -24,9 +24,11 @@ from numbers import Integral, Real
 from pathlib import Path
 from typing import Any
 
+import ray
 from omegaconf import DictConfig, OmegaConf
 
 from verl_omni.trainer.utils.training_watchdog import nonnegative_int
+from verl_omni.trainer.utils.nsight import ControllerNsightProfiler, is_controller_capture_enabled
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -451,6 +453,8 @@ def build_perf_profiler_controller(
         raise ValueError("perf_profiler_trigger supports global_profiler.tool=torch, torch_memory, npu, or nsys")
     if tool == "nsys" and not profiler.get("steps"):
         raise ValueError("perf_profiler_trigger with nsys requires nonempty global_profiler.steps")
+    if is_controller_capture_enabled(config):
+        raise ValueError("perf_profiler_trigger does not yet support step-scoped Nsight controller capture")
     trigger = PerfProfilerTrigger(**options)
     targets = select_target_configs(role_profilers, tool=tool)
     if not targets:
@@ -763,6 +767,7 @@ class ProfileWindowMixin:
 
     def _init_profile_state(self) -> None:
         """Initialize state for worker and rollout profiling targets."""
+        self._controller_profiler = ControllerNsightProfiler(self.config)
         self._profile_window_active = False
         self._step_aborted = False
         self._active_profile_targets: list[Any] = []
@@ -778,14 +783,14 @@ class ProfileWindowMixin:
         target.start_profile(**kwargs)
 
     @staticmethod
-    def _stop_profile_targets(*groups: tuple[list[Any], dict[str, Any]]) -> None:
+    def _stop_profile_targets(*groups: tuple[list[Any], Callable[[Any], None]]) -> None:
         """Drain each group in reverse startup order and propagate the first stop failure."""
         first_error = None
-        for targets, kwargs in groups:
+        for targets, stop in groups:
             while targets:
                 target = targets.pop()
                 try:
-                    target.stop_profile(**kwargs)
+                    stop(target)
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
@@ -794,16 +799,20 @@ class ProfileWindowMixin:
         if first_error is not None:
             raise first_error
 
+    @staticmethod
+    def _stop_rollout_manager(manager: Any) -> None:
+        ray.get(manager.stop_profile.remote())
+
     def _start_rollout_profiling(self) -> None:
         """Start and track the rollout replicas selected by the trainer mode."""
         for manager in self._rollout_server_managers():
             self._active_rollout_profile_targets.append(manager)
-            manager.start_profile()
+            ray.get(manager.start_profile.remote())
 
     def _stop_rollout_profiling(self) -> None:
         """Close the rollout phase unless it belongs to a continuous window."""
         if not self.config.global_profiler.profile_continuous_steps:
-            self._stop_profile_targets((self._active_rollout_profile_targets, {}))
+            self._stop_profile_targets((self._active_rollout_profile_targets, self._stop_rollout_manager))
 
     def _open_profile_window(self, roles: set[str] | None = None) -> None:
         """Open one worker profiling window."""
@@ -813,6 +822,7 @@ class ProfileWindowMixin:
             raise RuntimeError("Profiling window is already active")
 
         try:
+            self._controller_profiler.start()
             for *_, worker_group, kwargs in self._profile_worker_groups(roles):
                 self._start_profile_target(worker_group, **kwargs)
 
@@ -831,9 +841,12 @@ class ProfileWindowMixin:
     ) -> None:
         """Close all targets opened for the current profiling window."""
         worker_targets = list(self._active_profile_targets)
-        groups: list[tuple[list[Any], dict[str, Any]]] = [(self._active_profile_targets, {"run_command": run_command})]
+        groups: list[tuple[list[Any], Callable[[Any], None]]] = [
+            (self._active_profile_targets, lambda worker: worker.stop_profile(run_command=run_command))
+        ]
         if close_rollout or self.config.global_profiler.profile_continuous_steps:
-            groups.append((self._active_rollout_profile_targets, {}))
+            groups.append((self._active_rollout_profile_targets, self._stop_rollout_manager))
+        groups.append(([self._controller_profiler], lambda controller: controller.stop()))
         try:
             self._stop_profile_targets(*groups)
             if (
@@ -861,7 +874,9 @@ class ProfileWindowMixin:
         pending = getattr(self, "_pending_finish_targets", [])
         controller.on_train_end(
             has_pending_worker_targets=bool(pending),
-            flush_finish_command=lambda: self._stop_profile_targets((pending, {"run_command": True})),
+            flush_finish_command=lambda: self._stop_profile_targets(
+                (pending, lambda worker: worker.stop_profile(run_command=True))
+            ),
         )
 
     def _cleanup_active_profiling(self) -> None:

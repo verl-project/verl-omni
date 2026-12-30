@@ -51,6 +51,18 @@ LTX2_LORA_TARGET_MODULES = [
 ]
 
 
+# LTX-2.3 guidance terms beyond CFG at the values that switch them off. Rollouts whose transitions the training
+# forward recomputes with CFG alone must keep them here.
+LTX_NEUTRAL_GUIDANCE = {
+    "video_stg_scale": 0.0,
+    "audio_stg_scale": 0.0,
+    "video_modality_scale": 1.0,
+    "audio_modality_scale": 1.0,
+    "video_rescale_scale": 0.0,
+    "audio_rescale_scale": 0.0,
+}
+
+
 def normalize_ltx_output_type(output_type: str | None) -> str | None:
     """Translate the generic image default to an LTX video tensor output."""
     return "pt" if output_type == "image" else output_type
@@ -107,9 +119,9 @@ def apply_x0_cfg(
     positive_velocity: torch.Tensor,
     negative_velocity: torch.Tensor,
     sigma: torch.Tensor,
-    guidance_scale: float,
+    guidance_scale: float | torch.Tensor,
 ) -> torch.Tensor:
-    """Apply LTX-2.3 classifier-free guidance in clean-sample space."""
+    """Apply LTX-2.3 classifier-free guidance in clean-sample space; a tensor scale broadcasts per sample."""
     positive_x0 = sample - sigma * positive_velocity
     negative_x0 = sample - sigma * negative_velocity
     guided_x0 = positive_x0 + (guidance_scale - 1.0) * (positive_x0 - negative_x0)

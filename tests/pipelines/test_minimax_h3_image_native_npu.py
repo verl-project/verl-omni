@@ -30,7 +30,8 @@ from verl_omni.pipelines.minimax_h3_image_diffusion_nft.diffusers_training_adapt
 
 def test_native_device_preparation_all_heads_and_backward(monkeypatch):
     """Start with NPU tensors so neither lookup nor model-time conversion bypasses the device path."""
-    pytest.importorskip("torch_npu")
+    import torch_npu  # noqa: F401
+
     from verl_omni.pipelines.minimax_h3_image_diffusion_nft.diffusers_training_adapter import _actor_model_class
     from verl_omni.workers.engine.fsdp.diffusers_impl import _cast_loaded_diffusers_module
     from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin

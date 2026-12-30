@@ -36,15 +36,18 @@ def resolve_diffusion_trainer_cls(config: Any) -> type:
     algorithm = config.get("algorithm") or {}
     trainer_type = algorithm.get("trainer_type", "policy_gradient")
     if trainer_type == "composite_policy_gradient":
-        raise NotImplementedError(
-            "algorithm.trainer_type=composite_policy_gradient is not supported on the v1 trainer; "
-            "launch `python -m verl_omni.trainer.main_diffusion`."
-        )
+        trainer_mode = config.trainer.v1.get("trainer_mode", "sync")
+        if trainer_mode != "sync":
+            raise NotImplementedError(
+                "Composite v1 training reuses the sync trainer; "
+                f"got trainer.v1.trainer_mode={trainer_mode!r}, expected 'sync'."
+            )
+        return get_diffusion_trainer_cls("sync")
     if trainer_type == "distillation":
         trainer_mode = config.trainer.v1.get("trainer_mode", "sync")
         if trainer_mode != "sync":
             raise NotImplementedError(
-                f"TDM reuses the v1 sync trainer; got trainer.v1.trainer_mode={trainer_mode!r}, expected 'sync'."
+                f"V1 distillation requires trainer.v1.trainer_mode='sync', got trainer_mode={trainer_mode!r}."
             )
         return get_diffusion_trainer_cls("sync")
     return get_diffusion_trainer_cls(config.trainer.v1.trainer_mode)

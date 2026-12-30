@@ -143,6 +143,9 @@ m: 1
 # Per-step base is ``seed + global_step - 1``. null disables rollout seeding.
 seed: 42
 
+# V1 training sessions per shared initial noise draw; null keeps independent requests.
+seed_group_size: null
+
 # Whether to enable full determinism for reproducibility.
 full_determinism: False
 

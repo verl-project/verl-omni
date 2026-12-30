@@ -271,6 +271,14 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 self._fatal_reward_error = (error_type, str(e))
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            # Clear any partial diffusion rows so failure groups never leave an
+            # incomplete m*n set for the trainer's composite group-count check.
+            diffusion_keys = [
+                f"{uid}_{composite_session_id(trace_idx, image_idx, images_per_trace)}_0"
+                for trace_idx in range(trace_count)
+                for image_idx in range(images_per_trace)
+            ]
+            tq.kv_clear(keys=diffusion_keys, partition_id=partition_id)
             if ar_written:
                 tq.kv_clear(
                     keys=composite_ar_row_keys([uid], trace_count),

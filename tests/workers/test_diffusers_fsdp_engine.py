@@ -245,8 +245,9 @@ def test_diffusers_fsdp_engine(strategy):
     try:
         visible_gpus = enabled_gpu_count()
         device_count = resolve_requested_num_gpus(default_num_gpus=max(1, visible_gpus))
-        if device_count > 1 and device_count % 2 != 0:
-            pytest.skip(f"Need even GPU count for cp=2/fsdp_size=device_count test, got {device_count}")
+        assert device_count == 1 or device_count % 2 == 0, (
+            f"Need even GPU count for cp=2/fsdp_size=device_count test, got {device_count}"
+        )
 
         sp_enabled = device_count > 1 and _diffusers_sp_supported()
         base_model_path = os.path.expanduser("~/models/tiny-random/Qwen-Image")

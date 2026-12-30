@@ -136,7 +136,6 @@ def _branching_function(branches: int) -> str:
     return f"\ndef dispatch(number):\n{body}    return -1\n"
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI check policy workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("base_source", "head_source", "expected_codes"),
     [
@@ -174,7 +173,6 @@ def test_combined_checker_compares_base_and_head(
     assert {line.split()[1] for line in result.stdout.splitlines() if CORE_PATH in line} == expected_codes
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI check policy workflow supplies pinned Ruff.")
 def test_check_without_refs_reads_the_index_not_the_worktree(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     source_path = tmp_path / CORE_PATH
@@ -191,7 +189,6 @@ def test_check_without_refs_reads_the_index_not_the_worktree(tmp_path: Path) -> 
     assert "F401" in result.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI check policy workflow supplies pinned Ruff.")
 def test_rollout_findings_are_independent_across_changed_files(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     legacy = tmp_path / QWEN_ROLLOUT.replace("qwen_image_dpo", "qwen_image_diffusion_nft")
@@ -222,7 +219,6 @@ def test_rollout_findings_are_independent_across_changed_files(tmp_path: Path) -
             target.write_text(fix, encoding="utf-8")
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI check policy workflow supplies pinned Ruff.")
 def test_ci_lint_applies_distinct_rules_to_production_and_test_files(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     smoke_path = "tests/workers/test_example_cpu.py"
@@ -243,7 +239,6 @@ def test_ci_lint_applies_distinct_rules_to_production_and_test_files(tmp_path: P
     assert "F401" not in result.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("source", "code"),
     [
@@ -273,7 +268,6 @@ def test_new_ruff_rules_reject_known_pitfalls(source: str, code: str) -> None:
     assert code in {finding.code for finding in _ruff_findings(CORE_PATH, source.encode())}
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     "source",
     [
@@ -294,7 +288,6 @@ def test_new_ruff_rules_accept_explicit_resource_and_error_handling(source: str)
     assert not list(_ruff_findings(CORE_PATH, source.encode()))
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_ruff_keeps_production_and_test_scopes_distinct() -> None:
     cache = b"state = None\ndef work():\n    global state\n    state = 1\n"
     assert "PLW0603" in {finding.code for finding in _ruff_findings("verl_omni/utils/reward_score/example.py", cache)}
@@ -304,7 +297,6 @@ def test_ruff_keeps_production_and_test_scopes_distinct() -> None:
     assert not list(_ruff_findings(SMOKE_PATH, b"def test_example():\n    assert work() == 1\n"))
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("root_import", "expected"),
     [
@@ -340,7 +332,6 @@ def test_pipeline_package_must_be_imported_from_entrypoint(
     assert {line.split()[1] for line in result.stdout.splitlines() if "VO010" in line} == expected
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_pipeline_registration_checks_deletion_and_legacy_baselines(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     pipelines = tmp_path / "verl_omni/pipelines"
@@ -359,7 +350,6 @@ def test_pipeline_registration_checks_deletion_and_legacy_baselines(tmp_path: Pa
     assert "/legacy/" not in result.stdout and "/schedulers/" not in result.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_pipeline_scan_never_imports_candidate_packages(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     (tmp_path / "base.txt").write_text("base", encoding="utf-8")
@@ -392,7 +382,6 @@ def test_staged_example_is_checked_without_executing_head_code(tmp_path: Path) -
     assert not (tmp_path / "executed").exists()
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_one_pr_reports_all_layers_and_turns_green_after_fixes(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     (tmp_path / "base.txt").write_text("base", encoding="utf-8")
@@ -456,7 +445,6 @@ def test_one_pr_reports_all_layers_and_turns_green_after_fixes(tmp_path: Path) -
     assert "No new code findings." in result.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_comment_checks_preserve_history_and_reject_new_noise_in_a_pr(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     target = tmp_path / CORE_PATH
@@ -920,8 +908,7 @@ def test_rule_matrix_covers_every_declared_code() -> None:
 def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: Path, code: str) -> None:
     bad_path, bad_bytes, good_path, good_bytes = RULE_MATRIX[code]
     if code == "VO010":
-        if shutil.which("ruff") is None:
-            pytest.skip("The CI workflow supplies pinned Ruff.")
+        assert shutil.which("ruff") is not None, "The CI workflow supplies pinned Ruff."
         _git(tmp_path, "init", "-q")
         init_file = tmp_path / good_path
         init_file.parent.mkdir(parents=True, exist_ok=True)
@@ -944,8 +931,7 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
         assert good_run.returncode == 0, good_run.stdout + good_run.stderr
         return
     if code in {"VO019", "VO031", "VO032", "VO033"}:
-        if shutil.which("ruff") is None:
-            pytest.skip("The CI workflow supplies pinned Ruff.")
+        assert shutil.which("ruff") is not None, "The CI workflow supplies pinned Ruff."
         _git(tmp_path, "init", "-q")
         init_file = tmp_path / "verl_omni/utils/misc/__init__.py"
         init_file.parent.mkdir(parents=True, exist_ok=True)
@@ -968,8 +954,6 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
         assert good_run.returncode == 0, good_run.stdout + good_run.stderr
         return
     if code in _SCOPE_PR_BASE:
-        if shutil.which("ruff") is None:
-            pytest.skip("The CI workflow supplies pinned Ruff.")
         title = {"PR_TITLE": _SCOPE_PR_TITLE[code]}
         base, head = _scope_pr(tmp_path, _SCOPE_PR_BASE[code], {**_SCOPE_PR_HEAD[code], bad_path: bad_bytes})
         bad_run = _run_checker(tmp_path, base, head, title)
@@ -984,8 +968,6 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
         assert good_run.returncode == 0, good_run.stdout + good_run.stderr
         return
     if code in _WORKER_DIFF_BASE:
-        if shutil.which("ruff") is None:
-            pytest.skip("The CI workflow supplies pinned Ruff.")
         base, head = _worker_pr(tmp_path, _WORKER_DIFF_BASE[code], bad_bytes, _WORKER_DIFF_COMPANIONS[code])
         bad_run = _run_checker(tmp_path, base, head)
         assert bad_run.returncode == 1, bad_run.stdout + bad_run.stderr
@@ -1084,7 +1066,6 @@ def test_accelerator_variant_recipes_must_wrap_existing_gpu_base(tmp_path: Path)
     assert "EX009" in missing_wrap.stdout and "run_solo_npu.sh" in missing_wrap.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_baseline_preserves_line_shifted_duplicates_subdir_cwd_latin1_unborn_and_renames(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     sub = tmp_path / "tests"
@@ -1138,7 +1119,6 @@ def test_baseline_preserves_line_shifted_duplicates_subdir_cwd_latin1_unborn_and
     assert len(lines) == 1 and "latin1_file.py" in lines[0] and "E999" in lines[0]
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_moved_decorated_skipif_is_not_masked_by_baseline(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     test_file = tmp_path / "tests/workers/test_dec_on_cpu.py"
@@ -1162,7 +1142,6 @@ def test_moved_decorated_skipif_is_not_masked_by_baseline(tmp_path: Path) -> Non
     assert "VO013" in res.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_package_init_adapter_import_and_shell_pr_ref_caught_end_to_end(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     pipelines = tmp_path / "verl_omni/pipelines"
@@ -1197,7 +1176,6 @@ def test_package_init_adapter_import_and_shell_pr_ref_caught_end_to_end(tmp_path
     assert good.returncode == 0, good.stdout + good.stderr
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_vo019_detects_unused_private_and_unexported_functions_across_repo(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     pkg = tmp_path / "verl_omni/utils/misc"
@@ -1257,7 +1235,6 @@ def test_vo019_detects_unused_private_and_unexported_functions_across_repo(tmp_p
     assert good.returncode == 0, good.stdout + good.stderr
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_vo019_baseline_rename_last_caller_removal_and_staged_mode(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     pkg = tmp_path / "verl_omni/utils/misc"
@@ -1295,7 +1272,6 @@ def test_vo019_baseline_rename_last_caller_removal_and_staged_mode(tmp_path: Pat
     assert "VO019" in staged_res.stdout and "_staged_dead" in staged_res.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("companion", "expected"),
     [
@@ -1318,7 +1294,6 @@ def test_vo023_keeps_algorithm_pipelines_out_of_shared_worker_prs(
     assert {line.split("'")[1] for line in res.stdout.splitlines() if "VO023" in line} == expected
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_vo023_and_vo026_report_every_shared_worker_and_the_largest_one(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     for name, source in ((WORKER_PATH, BASE_WORKER), (OMNI_WORKER_PATH, BASE_WORKER)):
@@ -1344,7 +1319,6 @@ def test_vo023_and_vo026_report_every_shared_worker_and_the_largest_one(tmp_path
     assert vo026 == {OMNI_WORKER_PATH}
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("changes", "expected"),
     [
@@ -1384,14 +1358,13 @@ def test_vo027_reports_every_backend_file_once_two_backends_change(
     assert _reported_codes(res.stdout, "VO027") == expected
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("companion", "expected"),
     [
         (FSDP_ENGINE_PATH, {FSDP_ENGINE_PATH}),
         (CORE_PATH, {CORE_PATH}),
         ("verl_omni/agent_loop/single_turn_agent_loop.py", {"verl_omni/agent_loop/single_turn_agent_loop.py"}),
-        ("verl_omni/workers/rollout/vllm_rollout/utils.py", {"verl_omni/workers/rollout/vllm_rollout/utils.py"}),
+        ("verl_omni/workers/rollout/vllm/utils.py", {"verl_omni/workers/rollout/vllm/utils.py"}),
         ("verl_omni/workers/config/diffusion/model.py", set()),
         ("verl_omni/trainer/config/_generated_diffusion_trainer.yaml", set()),
         ("verl_omni/trainer/diffusion/diffusion_algos.py", set()),
@@ -1413,7 +1386,6 @@ def test_vo028_keeps_adapter_packages_out_of_shared_core_prs(
     assert _reported_codes(res.stdout, "VO028") == expected
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_vo028_counts_a_deleted_core_file(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     _write_files(tmp_path, {ALGORITHM_PIPELINE: b"ADAPTER = 1\n", CORE_PATH: b"TRAINER = 1\n"})
@@ -1426,7 +1398,6 @@ def test_vo028_counts_a_deleted_core_file(tmp_path: Path) -> None:
     assert _reported_codes(res.stdout, "VO028") == {CORE_PATH}
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("title", "extra", "expected"),
     [
@@ -1452,7 +1423,6 @@ def test_scope_rules_follow_the_pr_exemptions(
     assert {line.split()[1] for line in res.stdout.splitlines() if line.startswith("'")} == expected
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("changes", "title", "expected"),
     [
@@ -1472,7 +1442,6 @@ def test_vo029_bounds_the_whole_diff_and_spares_exempt_prs(
     assert _reported_codes(res.stdout, "VO029") == expected
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_vo029_counts_a_moved_file_as_its_edit_and_a_binary_as_nothing(tmp_path: Path) -> None:
     lines = [b"x\n"] * (PR_LINE_BUDGET // 2 + 1)
     base, head = _scope_pr(
@@ -1485,7 +1454,6 @@ def test_vo029_counts_a_moved_file_as_its_edit_and_a_binary_as_nothing(tmp_path:
     assert res.returncode == 0, res.stdout + res.stderr
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("changes", "title", "expected"),
     [
@@ -1510,7 +1478,6 @@ def test_ex003_flags_binary_assets_on_every_path_but_docs_assets_even_in_exempt_
     assert _reported_codes(res.stdout, "EX003") == expected
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_ex003_ignores_a_deleted_binary(tmp_path: Path) -> None:
     base, head = _scope_pr(
         tmp_path, {"tests/fixtures/sample.npy": b"\x93NUMPY"}, {}, remove=("tests/fixtures/sample.npy",)
@@ -1519,7 +1486,6 @@ def test_ex003_ignores_a_deleted_binary(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stdout + res.stderr
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("module_source", "expected"),
     [
@@ -1546,7 +1512,6 @@ def test_vo028_exempts_a_config_module_only_while_it_defines_no_top_level_functi
     assert _reported_codes(res.stdout, "VO028") == expected
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 def test_vo028_counts_a_deleted_config_module_as_core(tmp_path: Path) -> None:
     module = "verl_omni/workers/config/omni/model.py"
     base, head = _scope_pr(
@@ -1563,7 +1528,6 @@ def test_vo028_counts_a_deleted_config_module_as_core(tmp_path: Path) -> None:
     assert _reported_codes(res.stdout, "VO028") == {module}
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("base_worker", "head_worker", "expected"),
     [
@@ -1590,7 +1554,6 @@ def test_vo025_flags_mostly_moved_shared_worker_diffs_at_the_ratio_boundary(
     )
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("head_worker", "companions"),
     [
@@ -1609,7 +1572,6 @@ def test_vo025_passes_a_standalone_refactor_and_an_in_place_re_indentation(
     assert res.returncode == 0, res.stdout + res.stderr
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize("rename_to", [None, "verl_omni/workers/renamed_engine_workers.py"])
 def test_vo023_counts_a_deleted_or_renamed_shared_worker(tmp_path: Path, rename_to: str | None) -> None:
     _git(tmp_path, "init", "-q")
@@ -1630,7 +1592,6 @@ def test_vo023_counts_a_deleted_or_renamed_shared_worker(tmp_path: Path, rename_
     assert {line.split("'")[1] for line in res.stdout.splitlines() if "VO023" in line} == {WORKER_PATH}
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize("companions", [{}, {MECHANISM_PATH: b"MECHANISM = True\n"}])
 def test_a_worker_rename_is_not_its_own_companion_change(tmp_path: Path, companions: dict[str, bytes]) -> None:
     _git(tmp_path, "init", "-q")
@@ -1649,7 +1610,6 @@ def test_a_worker_rename_is_not_its_own_companion_change(tmp_path: Path, compani
     assert ("VO026" in res.stdout) == bool(companions)
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     "title", [None, "[worker] feat: fold DPO into the NFT engine", "[BREAKING][worker] fix: rename"]
 )
@@ -1661,7 +1621,6 @@ def test_vo023_still_applies_without_a_refactor_title(tmp_path: Path, title: str
     assert "VO023" in res.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     "title",
     [
@@ -1731,7 +1690,6 @@ def test_a_new_named_dependency_entry_is_not_a_pin_bump(tmp_path: Path, header: 
     assert is_pin_bump(git_ref, git_ref_bumped, root=str(tmp_path)) is True
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize(
     ("added_lines", "companions", "expected"),
     [
@@ -1753,7 +1711,6 @@ def test_vo026_caps_the_shared_worker_diff_when_other_verl_omni_files_change(
     )
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize("code", ["VO023", "VO025", "VO026"])
 def test_pin_bump_prs_are_exempt_from_the_shared_worker_diff_rules(tmp_path: Path, code: str) -> None:
     _bad_path, bad_bytes, _good_path, _good_bytes = RULE_MATRIX[code]
@@ -1767,7 +1724,6 @@ def test_pin_bump_prs_are_exempt_from_the_shared_worker_diff_rules(tmp_path: Pat
     assert "VO023" not in res.stdout and "VO025" not in res.stdout and "VO026" not in res.stdout
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="The CI workflow supplies pinned Ruff.")
 @pytest.mark.parametrize("pyproject_change", ["lint-config", "dependency"])
 def test_pyproject_change_exempts_the_shared_worker_diff_rules_only_for_a_dependency_bump(
     tmp_path: Path, pyproject_change: str
@@ -1957,8 +1913,6 @@ def test_vo030_flags_import_time_asyncio_and_mutated_module_containers_with_scop
 
 
 def test_vo031_vo033_dead_globals_and_single_use_constants(tmp_path: Path) -> None:
-    if shutil.which("ruff") is None:
-        pytest.skip("The CI workflow supplies pinned Ruff.")
     _git(tmp_path, "init", "-q")
     for rel in ("verl_omni/__init__.py", "verl_omni/utils/misc/__init__.py"):
         p = tmp_path / rel
@@ -2025,8 +1979,6 @@ def test_vo031_vo033_dead_globals_and_single_use_constants(tmp_path: Path) -> No
 
 
 def test_vo032_vo033_config_combined_diagnostic_and_prod_consumers(tmp_path: Path) -> None:
-    if shutil.which("ruff") is None:
-        pytest.skip("The CI workflow supplies pinned Ruff.")
     _git(tmp_path, "init", "-q")
     for rel in (
         "verl_omni/__init__.py",
@@ -2192,8 +2144,6 @@ def test_vo030_respects_lexical_import_scope_and_deferred_lambda_factories() -> 
 
 
 def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matching(tmp_path: Path) -> None:
-    if shutil.which("ruff") is None:
-        pytest.skip("The CI workflow supplies pinned Ruff.")
     _git(tmp_path, "init", "-q")
     for rel in (
         "verl_omni/__init__.py",
@@ -2259,8 +2209,6 @@ def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matchi
 
 
 def test_vo031_vo033_reassignments_tables_alias_reuse_renames_and_trainer_config(tmp_path: Path) -> None:
-    if shutil.which("ruff") is None:
-        pytest.skip("The CI workflow supplies pinned Ruff.")
     _git(tmp_path, "init", "-q")
     for rel in (
         "verl_omni/__init__.py",

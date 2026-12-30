@@ -535,7 +535,8 @@ def test_bind_upgrades_processor_in_place():
 
 
 def test_bound_processor_survives_dill_roundtrip():
-    dill = pytest.importorskip("dill")
+    import dill
+
     processor = bind_minicpm_processor(_StubProcessor())
     restored = dill.loads(dill.dumps(processor))
     # datasets ships the dataset (holding the processor) into .filter workers;

@@ -684,6 +684,13 @@ and
    output with `split_diffusion_output_by_request` when the input was a
    `DiffusionRequestBatch`.
 
+Declare `uses_seed_groups = True` on a pipeline, and on a loss, that is only valid
+with `rollout.seed_group_size` (V1 sync). Groups are refused with any other pipeline or loss. Training requests share `extra_args.initial_seed`
+within a group. Use it for initial noise, derive a separate stream for any shared
+window, and reserve each request's `seed` for branch noise. Validation is ungrouped.
+Reject batches with `initial_seed` on only some requests or conflicting grouped
+SDE settings before using the first row. Seeds and sampled steps may differ.
+
 For launch knobs and measured speedups, see
 [`rollout_batching.md`](../start/rollout_batching.md).
 

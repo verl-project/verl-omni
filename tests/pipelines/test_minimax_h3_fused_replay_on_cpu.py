@@ -282,7 +282,6 @@ def test_wrapped_replay_preserves_interleaved_rows_and_velocity_sign(native_mode
 
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_native_velocities_and_cps_log_prob_match_diffusers(batch_size):
-    pytest.importorskip("veomni")
     compare_fixed_t2va_replay(torch.device("cpu"), batch_size)
 
 

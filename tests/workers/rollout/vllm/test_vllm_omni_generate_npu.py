@@ -51,8 +51,7 @@ def _tokenize_prompt(text: str) -> list[int]:
 
 @pytest.fixture
 def init_server():
-    if not hasattr(torch, "npu") or not torch.npu.is_available():
-        pytest.skip("NPU is not available")
+    assert hasattr(torch, "npu") and torch.npu.is_available(), "NPU is not available"
 
     ray.init(
         num_cpus=min(8, os.cpu_count() or 8),

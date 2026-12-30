@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/26/2026.
+Last updated: 12/29/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -23,7 +23,7 @@ into these runners:
 | 5 | core | Unseeded multi-worker rollout diversity | tests/agent_loop/test_diffusion_agent_loop_npu.py::test_rollout_without_seed_npu | 8 |
 | 6 | core | Seeded multi-worker rollout reproducibility | tests/agent_loop/test_diffusion_agent_loop_npu.py::test_rollout_seed_reproducibility_npu | 8 |
 | 7 | core | Standalone vLLM reward engine and OCR scoring | tests/reward_loop/test_reward_engine_npu.py::test_standalone_reward_engine_npu | 8 |
-| 11 | core | Reward restart determinism and JPEG rule scoring | tests/reward_loop/test_reward_engine_npu.py::test_deterministic_reward_reproducibility_single_replica_npu; ::test_deterministic_reward_reproducibility_multi_replica_npu; ::test_rule_reward_npu | 8 |
+| 11 | core | JPEG rule reward scoring | tests/reward_loop/test_reward_engine_npu.py::test_rule_reward_npu | 8 |
 | 12 | core | Request batching and step-execution output contracts | tests/workers/rollout/vllm/test_vllm_omni_generate_contracts_npu.py | 8 |
 | 13 | core | FSDP/FSDP2 engine inference and training with SP=2 | tests/workers/test_diffusers_fsdp_engine_sp_npu.py | 8 |
 | 14 | core | Ulysses SP=2/SP=4 forward and backward equivalence | tests/workers/test_diffusers_ulysses.py | 8 |

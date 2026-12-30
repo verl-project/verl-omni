@@ -124,8 +124,9 @@ The training forward chains two stages inside one call, mirroring
 2. `hidden_text_merge` conditioning — `emb_text(text[span]) +
    projector_semantic(hidden[span])`, optionally L2-normalized — followed by
    the official prefix `[conditioning, text_eos, audio_bos, codec[:-1]]`;
-3. per-codebook `head_code` logits, codec-aligned back onto the response
-   positions so the standard logprob machinery needs no shifting.
+3. per-codebook `head_code` logits, placed on the packed row preceding each
+   codec frame — the engine scores row `k` against token `k+1` — the same
+   alignment as the Qwen3-TTS adapter.
 
 The conditioning span is the text between the last `<|tts_bos|>` and the last
 `<|tts_eos|>` marker (or the sequence end), the official chat semantics.
@@ -138,8 +139,11 @@ The conditioning span is the text between the last `<|tts_bos|>` and the last
 
 ### Notes and limits
 
-- `use_remove_padding` must stay false: rmpad flattening invalidates the
-  replay span coordinates.
+- The actor runs packed (`use_remove_padding=true`; verl's FSDP engine accepts
+  packed inputs only): the frozen thinker still sees its padded per-sample
+  text batch, while every sample's talker rows are packed into one decoder
+  sequence with restarting position ids and the codec logits land on the
+  packed response rows.
 - GSPO aggregation and group sampling interact strongly on talker rollouts:
   `rollout.n=1` degenerates GRPO advantages to the raw score, and
   `rollout.n>1` with the default `loss_agg_mode=token-mean` lets the longest

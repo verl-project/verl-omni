@@ -21,22 +21,18 @@ import torch
 from safetensors.torch import load_file
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
-from verl.trainer.config import CheckpointConfig
-
-# The engine imports veomni, which the CPU CI does not install.
-pytest.importorskip("veomni")
-veomni_lora = pytest.importorskip("veomni.lora")
-
-from veomni.models.diffusers.qwen_image.qwen_image_transformer.configuration_qwen_image_transformer import (  # noqa: E402
+from veomni import lora as veomni_lora
+from veomni.models.diffusers.qwen_image.qwen_image_transformer.configuration_qwen_image_transformer import (
     QwenImageTransformer2DModelConfig,
 )
-from veomni.models.diffusers.qwen_image.qwen_image_transformer.modeling_qwen_image_transformer import (  # noqa: E402
+from veomni.models.diffusers.qwen_image.qwen_image_transformer.modeling_qwen_image_transformer import (
     QwenImageTransformer2DModel,
 )
+from verl.trainer.config import CheckpointConfig
 
-from tests.workers.veomni_lora_helpers import make_veomni_engine  # noqa: E402
-from verl_omni.model_merger import ModelMergerConfig, merge_model  # noqa: E402
-from verl_omni.workers.engine.fsdp.utils.fsdp_utils import export_fsdp_lora_adapter  # noqa: E402
+from tests.workers.veomni_lora_helpers import make_veomni_engine
+from verl_omni.model_merger import ModelMergerConfig, merge_model
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import export_fsdp_lora_adapter
 
 
 @pytest.fixture(autouse=True)

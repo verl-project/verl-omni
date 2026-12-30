@@ -274,7 +274,6 @@ def test_trainer_launchers_preserve_device_policy_paths_and_exit(shell_runtime, 
     assert f"data.train_files={data}/train.parquet" in captured["argv"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Real group runners require Linux Bash 4+")
 @pytest.mark.parametrize("group", ["core", "e2e"])
 def test_two_shards_execute_every_registered_case_exactly_once(shell_runtime, group):
     """Real group dispatch partitions IDs without losing or duplicating a workload."""
@@ -312,7 +311,6 @@ def test_invalid_shard_never_cleans_or_launches_devices(shell_runtime, shard):
     assert not (evidence / "cleanup.jsonl").exists()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Real group runners require Linux Bash 4+")
 def test_empty_shard_is_not_reported_as_a_pass(shell_runtime):
     """A selection with no executed tests must fail closed."""
     _, scripts, _, env = shell_runtime
