@@ -3045,8 +3045,8 @@ def _dmd_pair_masks(gradient_mask: Any, **inputs: Any) -> tuple[torch.Tensor | N
 
 
 def _disabled_dmd_loss(prediction: torch.Tensor) -> torch.Tensor:
-    # An empty reduction keeps a zero gradient without multiplying non-finite predictions by zero.
-    return prediction[:0].sum(dtype=torch.float32)
+    # Even a zero upstream gradient can produce 0 * inf in the disabled branch's backward pass.
+    return prediction.new_zeros((), dtype=torch.float32)
 
 
 @register_diffusion_loss("dmd2")
@@ -3082,9 +3082,9 @@ class DMDLoss(DiffusionLossFn):
                 if weight == 0:
                     zero = _disabled_dmd_loss(generated_x0[index])
                     return zero, {
-                        "dmd/loss": zero.detach(),
-                        "dmd/normalizer": zero.detach(),
-                        "dmd/gradient_norm": zero.detach(),
+                        "dmd/loss": zero,
+                        "dmd/normalizer": zero,
+                        "dmd/gradient_norm": zero,
                         "dmd/nonfinite": 0,
                         "dmd/active_elements": 0,
                     }

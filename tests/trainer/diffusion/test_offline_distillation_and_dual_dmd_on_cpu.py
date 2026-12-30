@@ -455,7 +455,7 @@ class TestDualModalityDMDLoss:
         )
         result.loss.backward()
         assert video.grad.abs().sum() > 0
-        torch.testing.assert_close(audio.grad, torch.zeros_like(audio))
+        assert audio.grad is None
 
     def test_dual_modality_fake_score_respects_weights_and_masks(self):
         pred_v = torch.ones(2, 2, requires_grad=True)
@@ -495,8 +495,10 @@ class TestDualModalityDMDLoss:
         ],
     )
     def test_disabled_modality_does_not_contribute(self, stage, disabled, masked):
-        active = torch.ones(1, 2, requires_grad=True)
-        inactive = torch.tensor([[float("nan"), float("inf")]], requires_grad=True)
+        shared = torch.nn.Parameter(torch.ones(1, 2))
+        active = shared.square()
+        inactive = shared * torch.tensor([[float("nan"), float("inf")]])
+        inactive.retain_grad()
         zero = torch.zeros_like(active)
 
         def pair(enabled, ignored):
@@ -524,8 +526,9 @@ class TestDualModalityDMDLoss:
             assert result.metrics["dmd/normalizer"] == 1
             assert result.metrics["dmd/nonfinite"] == 0
         result.loss.backward()
-        torch.testing.assert_close(active.grad, torch.full_like(active, expected_loss))
-        torch.testing.assert_close(inactive.grad, torch.zeros_like(inactive))
+        expected_grad = 1.0 if stage == "student" else 2.0
+        torch.testing.assert_close(shared.grad, torch.full_like(shared, expected_grad))
+        assert inactive.grad is None
 
         outputs["gradient_mask"] = pair(torch.zeros_like(active, dtype=torch.bool), None)
         with pytest.raises(ValueError, match="all-masked"):
