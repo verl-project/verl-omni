@@ -277,7 +277,7 @@ jobs:
          github.event.label.name == 'ci-doc')))
     concurrency:
       group: >-
-        ${{ github.workflow }}-label-gate-${{ github.event.pull_request.number }}-${{
+        ${{ github.workflow }}-label-gate-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{
         ((needs.drop_label.result == 'success' || needs.drop_label.result == 'skipped') &&
         github.event.pull_request.state == 'open' &&
         (github.event.action == 'opened' ||

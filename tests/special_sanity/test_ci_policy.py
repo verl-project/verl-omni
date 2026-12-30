@@ -820,6 +820,7 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
     ctx = {
         "github.workflow": "drop_ci_labels",
         "github.event.pull_request.number": "42",
+        "github.event.pull_request.head.sha": "abc1234",
         "github.run_id": "99999",
     }
 
@@ -936,8 +937,26 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
                 pr_state=pr_state,
                 context=eval_ctx,
             )
-            == f"drop_ci_labels-label-gate-42-{expected_suffix}"
+            == f"drop_ci_labels-label-gate-42-abc1234-{expected_suffix}"
         ), (drop_result, pr_state, action, event_label)
+
+    stale_group = _eval_gha_template(
+        status_group,
+        action="unlabeled",
+        event_label="ready-for-ci",
+        pr_state="open",
+        context={**ctx, "github.event.pull_request.head.sha": "oldsha1", "needs.drop_label.result": "success"},
+    )
+    current_group = _eval_gha_template(
+        status_group,
+        action="synchronize",
+        event_label="",
+        pr_state="open",
+        context={**ctx, "github.event.pull_request.head.sha": "newsha2", "needs.drop_label.result": "success"},
+    )
+    assert stale_group == "drop_ci_labels-label-gate-42-oldsha1-gate"
+    assert current_group == "drop_ci_labels-label-gate-42-newsha2-gate"
+    assert stale_group != current_group
 
     step1_run = job["steps"][1]["run"]
     non_labeled_pr: set[str] = set()
