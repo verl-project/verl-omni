@@ -43,7 +43,7 @@ from verl_omni.agent_loop.utils import (
     maybe_validation_seeds,
     per_rollout_seeds_or_entropy,
 )
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.utils.misc.asyncio_utils import await_owned
 
 logger = logging.getLogger(__name__)

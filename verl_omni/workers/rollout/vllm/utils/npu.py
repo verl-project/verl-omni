@@ -19,7 +19,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 import torch
 from vllm.utils.mem_utils import GiB_bytes
 
-from verl_omni.workers.rollout.vllm.utils import vLLMOmniColocateWorkerExtension
+from verl_omni.workers.rollout.vllm.utils.colocate import vLLMOmniColocateWorkerExtension
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

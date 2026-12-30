@@ -27,7 +27,9 @@ from unittest.mock import patch
 import torch
 
 HERE = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location("sd35_worker", HERE / "scripts/sd35_microbatch_worker.py")
+SPEC = importlib.util.spec_from_file_location(
+    "sd35_worker", HERE / "tools/offline_microbatch_tuner/sd35_microbatch_worker.py"
+)
 worker = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = worker
 SPEC.loader.exec_module(worker)

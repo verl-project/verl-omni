@@ -29,8 +29,6 @@ from verl.utils.distributed.device import get_device_name
 
 from verl_omni.workers.config import DiffusionModelConfig
 
-from .model_base import DiffusionI2IModelBase, DiffusionModelBase
-
 __all__ = [
     "build_scheduler",
     "forward",
@@ -92,6 +90,10 @@ def prepare_model_inputs(
         registered adapter is an I2I subclass, condition tensors are injected
         after the T2I ``prepare_model_inputs`` call.
     """
+    # Deferred import: adapters inside ``verl_omni.pipelines`` import this module, so a
+    # top-level import of the registry would re-enter that package mid-initialization.
+    from verl_omni.pipelines.model_base import DiffusionI2IModelBase, DiffusionModelBase
+
     model_cls = DiffusionModelBase.get_class(model_config)
 
     # T2I original logic (unchanged)
@@ -166,6 +168,8 @@ def build_scheduler(model_config: DiffusionModelConfig) -> SchedulerMixin:
     Args:
         model_config (DiffusionModelConfig): the configuration of the diffusion model.
     """
+    from verl_omni.pipelines.model_base import DiffusionModelBase
+
     return DiffusionModelBase.get_class(model_config).build_scheduler(model_config)
 
 
@@ -176,6 +180,8 @@ def set_timesteps(scheduler: SchedulerMixin, model_config: DiffusionModelConfig)
         scheduler (SchedulerMixin): the scheduler used for the diffusion process.
         model_config (DiffusionModelConfig): the configuration of the diffusion model.
     """
+    from verl_omni.pipelines.model_base import DiffusionModelBase
+
     DiffusionModelBase.get_class(model_config).set_timesteps(scheduler, model_config, get_device_name())
 
 
@@ -278,6 +284,8 @@ def forward_and_sample_previous_step(
             which may contain the latents and timesteps.
         step (int): the current step in the diffusion process.
     """
+    from verl_omni.pipelines.model_base import DiffusionModelBase
+
     return DiffusionModelBase.get_class(model_config).forward_and_sample_previous_step(
         module, scheduler, model_config, model_inputs, negative_model_inputs, scheduler_inputs, step
     )
@@ -290,4 +298,6 @@ def forward(
     negative_model_inputs: Optional[dict],
 ) -> torch.Tensor:
     """Forward the model for single-pass prediction-space objectives."""
+    from verl_omni.pipelines.model_base import DiffusionModelBase
+
     return DiffusionModelBase.get_class(model_config).forward(module, model_config, model_inputs, negative_model_inputs)

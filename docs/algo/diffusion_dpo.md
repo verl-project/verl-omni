@@ -84,7 +84,7 @@ VeRL-Omni runs Diffusion-DPO through the direct-preference trainer.
 | Trainer | Runs online rollout, reward scoring, best/worst pair selection, reference prediction, and actor update. | `verl_omni/trainer/diffusion/ray_diffusion_trainer.py` |
 | Actor loss | Selects online pairs and computes the pairwise DPO objective from model and reference prediction errors. | `verl_omni/trainer/diffusion/diffusion_algos.py` |
 | FSDP engine | Re-noises clean latents with shared pairwise noise/timesteps and performs a one-shot flow-matching forward pass. | `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
-| Pairwise utilities | Samples and validates shared noise/timesteps for adjacent chosen/rejected pairs. | `verl_omni/pipelines/utils.py` |
+| Pairwise utilities | Samples and validates shared noise/timesteps for adjacent chosen/rejected pairs. | `verl_omni/workers/utils/diffusion.py` |
 | Qwen-Image adapter | Builds Qwen-Image transformer inputs for DPO training and optional True-CFG inference. | `verl_omni/pipelines/qwen_image_dpo/` |
 
 The online batch layout is important. After rollout and reward scoring,

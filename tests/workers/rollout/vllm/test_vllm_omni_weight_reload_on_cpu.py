@@ -73,10 +73,10 @@ def test_full_weight_reload_restores_layout_and_owns_cross_bucket_tensors(monkey
     from verl.workers.rollout.vllm.patch import model_patch as verl_patch
     from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
-    from verl_omni.workers.rollout.vllm import npu_utils
+    from verl_omni.workers.rollout.vllm.utils import npu
 
     monkeypatch.setattr(verl_patch, "patch_vllm_moe_model_weight_loader", lambda model: None)
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: is_npu)
+    monkeypatch.setattr(npu, "_is_npu_platform", lambda: is_npu)
     model = _Model()
     record_metadata_for_reloading(model)
     model.layer.quant_method.process_weights_after_loading(model.layer)
@@ -142,10 +142,10 @@ def test_dense_omni_reload_preserves_auxiliary_buffers_and_post_load_hook(monkey
     from verl.workers.rollout.vllm.patch import model_patch as verl_patch
     from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
-    from verl_omni.workers.rollout.vllm import npu_utils
+    from verl_omni.workers.rollout.vllm.utils import npu
 
     monkeypatch.setattr(verl_patch, "patch_vllm_moe_model_weight_loader", lambda model: None)
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: is_npu)
+    monkeypatch.setattr(npu, "_is_npu_platform", lambda: is_npu)
     model = _DenseOmniModel()
     record_metadata_for_reloading(model)
     storage = {name: tensor.data_ptr() for name, tensor in model.state_dict().items()}
@@ -227,11 +227,11 @@ def test_weight_sync_drains_the_stream_before_raising_a_load_error(monkeypatch, 
     from verl.workers.rollout.vllm.patch import model_patch as verl_patch
     from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
-    from verl_omni.workers.rollout.vllm import npu_utils
-    from verl_omni.workers.rollout.vllm.delta_apply import SPEC_NAME
+    from verl_omni.workers.rollout.vllm.utils import npu
+    from verl_omni.workers.rollout.vllm.utils.delta_apply import SPEC_NAME
 
     monkeypatch.setattr(verl_patch, "patch_vllm_moe_model_weight_loader", lambda model: None)
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+    monkeypatch.setattr(npu, "_is_npu_platform", lambda: False)
     names = [f"{SPEC_NAME}#0" if mode == "sniffed_delta" else "w0", "w1", "w2"]
     delivered, loaded, buckets, alive_at_ack, finished = [], [], [], [], []
 

@@ -101,7 +101,7 @@ def _symbol_source(symbol, expected_root, expected_relative):
 
 
 def _provenance(args):
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     if _git(root, "rev-parse", "HEAD") != args.source_revision:
         raise ValueError("Actual source Git revision differs from the declared revision")
     tracked_source = [
@@ -117,7 +117,11 @@ def _provenance(args):
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    paths = ["scripts/benchmark_trainable_snapshot.py", "scripts/snapshot_benchmark_metrics.py", *tracked_source]
+    paths = [
+        "tools/trainable_snapshot_benchmark/benchmark_trainable_snapshot.py",
+        "tools/trainable_snapshot_benchmark/snapshot_benchmark_metrics.py",
+        *tracked_source,
+    ]
     digests = {path: hashlib.sha256(_regular_path(root, path).read_bytes()).hexdigest() for path in paths}
     imported = {
         "worker": _symbol_source(DiffusionDetachActorWorker, root, "verl_omni/workers/detach_actor_worker.py"),
@@ -125,7 +129,9 @@ def _provenance(args):
         "engine": _symbol_source(PPODiffusersFSDPEngine, root, "verl_omni/workers/engine/fsdp/diffusers_impl.py"),
         "lora_adapter_mixin": _symbol_source(LoRAAdapterMixin, root, "verl_omni/workers/engine/lora_adapter_mixin.py"),
         "model_config": _symbol_source(DiffusionModelConfig, root, "verl_omni/workers/config/diffusion/model.py"),
-        "metrics_helper": _symbol_source(summarize_pairs, root, "scripts/snapshot_benchmark_metrics.py"),
+        "metrics_helper": _symbol_source(
+            summarize_pairs, root, "tools/trainable_snapshot_benchmark/snapshot_benchmark_metrics.py"
+        ),
     }
     verl_package = Path(verl.__file__).resolve().parent
     verl_root = Path(_git(verl_package, "rev-parse", "--show-toplevel")).resolve()
