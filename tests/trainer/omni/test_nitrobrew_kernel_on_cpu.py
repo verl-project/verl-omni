@@ -688,6 +688,6 @@ def _check_ulysses_input_packer(rank: int, init_method: str) -> None:
             dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the CPU Gloo backend")
 def test_ulysses_input_packer_distillation(tmp_path: Path) -> None:
+    assert dist.is_gloo_available(), "requires the CPU Gloo backend"
     torch.multiprocessing.spawn(_check_ulysses_input_packer, args=(f"file://{tmp_path / 'gloo'}",), nprocs=2)

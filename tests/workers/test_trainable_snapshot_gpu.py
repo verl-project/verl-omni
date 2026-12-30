@@ -396,9 +396,7 @@ def test_trainable_snapshot_two_rank(tmp_path):
 
     available = get_torch_device().device_count() if get_device_name() == "npu" else enabled_gpu_count()
     if available < 2:
-        if os.environ.get("REQUIRE_TRAINABLE_SNAPSHOT_GPU") == "1":
-            pytest.fail("Required FSDP2 snapshot smoke needs two visible GPUs")
-        pytest.skip("Real FSDP2 shards require two GPUs")
+        pytest.fail("Real FSDP2 shards require two visible GPUs")
     output = tmp_path / "snapshots"
     subprocess.run(
         [

@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -37,15 +37,16 @@ if TYPE_CHECKING:
 class OmniStrategyBase(ABC):
     """Abstract base class for a vLLM-Omni generation *mode*.
 
-    ``vLLMOmniHttpServer`` supports two very different rollout modes -- an
-    autoregressive/thinker mode and a diffusion mode -- that require different
-    configs, engine arguments, request payloads, and output types. Rather than
-    branch on the mode throughout the server, the server selects exactly one
-    concrete subclass once in ``_init_config`` and delegates every mode-specific
-    hook to it, while shared engine lifecycle (sleep/wake/abort, LoRA cache,
-    replica management) stays on the server.
+    ``vLLMOmniHttpServer`` supports three very different rollout modes -- an
+    autoregressive/thinker mode, a diffusion mode and a session-driven duplex
+    mode -- that require different configs, engine arguments, request payloads,
+    engine clients and output types. Rather than branch on the mode throughout
+    the server, the server selects exactly one concrete subclass once in
+    ``_init_config`` and delegates every mode-specific hook to it, while shared
+    engine lifecycle (sleep/wake/abort, LoRA cache, replica management) stays on
+    the server.
 
-    The full generation flow (:meth:`generate`) lives here so both modes share
+    The full generation flow (:meth:`generate`) lives here so every mode shares
     prompt normalization, multimodal assembly, and LoRA resolution; only the
     three per-request steps -- :meth:`preprocess_input`, :meth:`run_generation`,
     and :meth:`process_output` -- differ.
@@ -63,16 +64,24 @@ class OmniStrategyBase(ABC):
       :meth:`preprocess_engine_kwargs`, :meth:`collective_rpc_stage_ids`) when
       the mode needs behavior beyond the shared defaults.
 
-    The two concrete subclasses are
+    The concrete subclasses are
     :class:`~verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy.ARStrategy`
     and
-    :class:`~verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy.DiffusionStrategy`.
+    :class:`~verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy.DiffusionStrategy`;
+    the duplex mode extends the AR strategy with a session driver
+    (:class:`~verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy.DuplexStrategy`).
     """
 
     #: Rollout-config dataclass the mode expects. Subclasses must set this.
     rollout_config_cls: type
     #: Model-config dataclass the mode expects. Subclasses must set this.
     model_config_cls: type
+    #: Zero-argument factory returning the engine-client class ``run_server``
+    #: builds; ``None`` builds the server's turn-based ``AsyncOmni`` client. A
+    #: mode serving a different client (duplex sessions instead of ``generate``)
+    #: overrides it. Looked up on the class so unconfigured stand-ins fall back
+    #: cleanly.
+    engine_client_factory: Callable[[], type] | None = None
     #: Stages carrying a vLLM LoRA manager; the server routes adapter-delta
     #: weight syncs there. ``None`` (default) when the rollout has no LoRA —
     #: diffusion LoRA rides the diffusion LoRA manager and never sets this.

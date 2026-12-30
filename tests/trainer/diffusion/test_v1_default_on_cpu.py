@@ -16,6 +16,7 @@
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -23,6 +24,15 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 import verl_omni
+from verl_omni.trainer.diffusion.diffusion_algos import (
+    DIFFUSION_ADV_ESTIMATOR_REGISTRY,
+    DIFFUSION_LOSS_REGISTRY,
+    ESTIMATOR_FIELDS_REGISTRY,
+    FlowGRPOLoss,
+    register_diffusion_adv_est,
+    register_diffusion_loss,
+)
+from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
 from verl_omni.trainer.diffusion.v1 import get_diffusion_trainer_cls, resolve_diffusion_trainer_cls
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
     DiffusionStreamingDataloaderAsync,
@@ -32,7 +42,7 @@ from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.main_diffusion import _deprecate_v0_trainer, uses_v1_trainer
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.config import validate_config, validate_seed_groups
 
 
 def compose_diffusion_config(overrides=None):
@@ -46,6 +56,133 @@ def test_diffusion_config_defaults_to_v1():
     config = compose_diffusion_config()
     assert config.trainer.use_v1 is True
     assert config.trainer.v1.trainer_mode == "sync"
+
+
+@pytest.mark.parametrize("mode", ["sync", "legacy", "colocate_async", "separate_async"])
+def test_seed_group_mode(monkeypatch, mode):
+    rollout = "actor_rollout_ref.rollout"
+    config = compose_diffusion_config(
+        [
+            f"{rollout}.n=2",
+            f"{rollout}.seed_group_size=2",
+            f"{rollout}.algo.sde_window_seed=7",
+            f"+{rollout}.pipeline.output_type=image",
+            "trainer.v1.sampler.drop_incomplete_groups=true",
+        ]
+    )
+    if mode == "sync":
+        with pytest.raises(ValueError, match="flow_grpo does not support"):
+            validate_config(config)
+        monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)
+        validate_config(config)
+        config.actor_rollout_ref.rollout.nnodes = 1
+        config.actor_rollout_ref.rollout.checkpoint_engine.backend = "nccl"
+        for name in ("colocate_async", "separate_async"):
+            with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
+                get_diffusion_trainer_cls(name)(config)
+        return
+    if mode == "legacy":
+        with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
+            PolicyGradientRayTrainer(config, None, {}, None)
+        with pytest.warns(DeprecationWarning):
+            _deprecate_v0_trainer(config)
+    else:
+        config.trainer.v1.trainer_mode = mode
+    with pytest.raises(ValueError, match="seed_group_size.*V1 sync"):
+        validate_config(config)
+
+
+@pytest.mark.parametrize("size", [0, 1, 2, 3.0, 10])
+def test_invalid_group_size(monkeypatch, size):
+    config = compose_diffusion_config(
+        ["actor_rollout_ref.rollout.n=9", "trainer.v1.sampler.drop_incomplete_groups=true"]
+    )
+    config.actor_rollout_ref.rollout.seed_group_size = size
+    monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)
+    with pytest.raises(ValueError, match="seed_group_size must be"):
+        validate_config(config)
+
+
+@pytest.mark.parametrize(
+    ("override", "field"),
+    [
+        ("actor_rollout_ref.model.algo.noise_level=0.4", "algo.noise_level"),
+        ("actor_rollout_ref.model.algo.sde_window_range=[0,6]", "algo.sde_window_range"),
+        ("actor_rollout_ref.model.pipeline.height=256", "pipeline.height"),
+        ("actor_rollout_ref.model.pipeline.guidance_scale=3.0", "pipeline.guidance_scale"),
+        ("~actor_rollout_ref.model.algo.noise_level", "algo.noise_level"),
+        ("actor_rollout_ref.model.algo=null", "algo"),
+        ("actor_rollout_ref.rollout.algo=null", "algo"),
+        ("trainer.v1.sampler.drop_incomplete_groups=false", "drop_incomplete_groups"),
+        ("actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent", "agent_loop"),
+        ("+actor_rollout_ref.rollout.agent.agent_loop_manager_class=custom.Manager", "agent_loop"),
+    ],
+)
+def test_group_settings(monkeypatch, override, field):
+    config = compose_diffusion_config(
+        ["actor_rollout_ref.rollout.n=9", "trainer.v1.sampler.drop_incomplete_groups=true", override]
+    )
+    validate_config(config)
+    config.actor_rollout_ref.rollout.seed_group_size = 3
+    monkeypatch.setattr(FlowGRPOLoss, "uses_seed_groups", True)
+    for launch in (validate_config, get_diffusion_trainer_cls("sync")):
+        with pytest.raises(ValueError, match=field):
+            launch(config)
+
+
+def test_external_loss(monkeypatch):
+    class GroupLoss(FlowGRPOLoss):
+        uses_seed_groups = True
+
+    def register_loss(library):
+        register_diffusion_loss(library)(GroupLoss)
+
+    config = compose_diffusion_config(
+        [
+            "actor_rollout_ref.rollout.n=2",
+            "trainer.v1.sampler.drop_incomplete_groups=true",
+            "actor_rollout_ref.model.external_lib=flow_grpo",
+        ]
+    )
+    monkeypatch.setattr("verl_omni.trainer.diffusion.v1.trainer_base.import_external_libs", register_loss)
+    with patch.dict(DIFFUSION_LOSS_REGISTRY), pytest.raises(ValueError, match="requires rollout.seed_group_size"):
+        get_diffusion_trainer_cls("sync")(config)
+    monkeypatch.setattr("verl.utils.misc.import_utils.import_external_libs", register_loss)
+    config.actor_rollout_ref.rollout.seed_group_size = 2
+    for trainer_type in ("policy_gradient", "direct_preference"):
+        config.algorithm.trainer_type = trainer_type
+        with patch.dict(DIFFUSION_LOSS_REGISTRY):
+            validate_seed_groups(config)
+
+
+@patch.dict(DIFFUSION_ADV_ESTIMATOR_REGISTRY)
+@patch.dict(ESTIMATOR_FIELDS_REGISTRY)
+def test_external_estimator(monkeypatch):
+    def register_estimator(library):
+        field = {"groups": "initial_seed", "timesteps": "all_timesteps"}[library]
+        register_diffusion_adv_est(f"{library}.estimator", trajectory_fields=("old_log_probs", field))(print)
+
+    config = compose_diffusion_config(["actor_rollout_ref.model.external_lib=groups"])
+    validate_config(config)
+    config.algorithm.adv_estimator = "groups.estimator"
+    for trainer_type in ("direct_preference", "distillation"):
+        config.algorithm.trainer_type = trainer_type
+        validate_seed_groups(config)
+    monkeypatch.setattr("verl.utils.misc.import_utils.import_external_libs", register_estimator)
+    checks = {"policy_gradient": validate_config, "composite_policy_gradient": validate_seed_groups}
+    for trainer_type, validate in checks.items():
+        config.algorithm.trainer_type = trainer_type
+        with pytest.raises(ValueError, match="groups.estimator requires rollout.seed_group_size"):
+            validate(config)
+    config.actor_rollout_ref.model.external_lib = "timesteps"
+    config.algorithm.adv_estimator = "timesteps.estimator"
+    config.algorithm.trainer_type = "policy_gradient"
+    config.trainer.reuse_proximal_anchor = True
+    with pytest.raises(ValueError, match="requires an algorithm.adv_estimator that reads neither"):
+        validate_config(config)
+    config.algorithm.adv_estimator = "groups.estimator"
+    config.algorithm.trainer_type = "distillation"
+    validate_seed_groups(config)
 
 
 def test_diffusion_rollout_standalone_budget_overrides_without_struct_error():

@@ -30,15 +30,11 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "special_e2e"))
 
 from build_sd3_tiny_random import get_dummy_sd3_components  # noqa: E402
+from vllm_omni.diffusion.models.sd3 import pipeline_sd3 as _vllm_omni_sd3
 
 from verl_omni.pipelines.sd3_flow_grpo.common import (  # noqa: E402
     SD3TokenIdPromptMixin,
     pad_token_id_batch,
-)
-
-_vllm_omni_sd3 = pytest.importorskip(
-    "vllm_omni.diffusion.models.sd3.pipeline_sd3",
-    reason="vllm-omni is required for the text-path reference implementation",
 )
 
 T5_MAX_SEQUENCE_LENGTH = 16

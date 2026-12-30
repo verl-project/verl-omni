@@ -28,7 +28,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-server_module = pytest.importorskip("verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server")
+import verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server as server_module
 
 
 async def _run_server_capture(monkeypatch, engine_args):

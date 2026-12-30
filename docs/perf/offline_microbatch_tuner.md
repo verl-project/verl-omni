@@ -1,6 +1,6 @@
 # Offline microbatch tuner
 
-Last updated: 12/18/2026
+Last updated: 12/29/2026
 
 `scripts/tune_microbatch.py` compares a finite list of microbatch sizes for one **offline, trusted, single-process worker**. It does not change an active trainer, choose a model, construct a batch, launch Ray or distributed jobs, or perform a warmup itself. The worker owns model setup, any warmup and restore, measured updates, and the numerical witnesses. Use the same frozen workload, initial trainable state, optimizer state and random state for every candidate.
 
@@ -75,7 +75,7 @@ Save `/tmp/sd35-plan.json` as:
 ```
 
 CPU admission may be run before GPU search with a request matching the identity and either candidate. It checks the scheduler, adapter, `TensorDict`, and `train_batch` signature without loading model weights or initializing CUDA. The standalone `admit` mode also accepts no request and then checks microbatch 1.
-Admission requires the captured `all_timesteps` to equal the configured scheduler's first two CPU fp32 timesteps in both batch rows, exactly. On a CPU host with the real local cache and captured batch, set `SD35_MICROBATCH_TEST_MODEL` and `SD35_MICROBATCH_TEST_BATCH` to those paths and run `pytest tests/utils/test_sd35_microbatch_worker_on_cpu.py -q`; the opt-in integration test checks both microbatch candidates and a mismatched timestep. Missing variables skip that test in a portable developer suite. A real-admission acceptance run must supply both variables and report zero skips.
+Admission requires the captured `all_timesteps` to equal the configured scheduler's first two CPU fp32 timesteps in both batch rows, exactly. Real admission is not a CI test: on a CPU host with the real local cache and captured batch, run the standalone `admit` command below once per microbatch candidate and require an `admitted` status in the result file; the unit tests under `tests/utils/test_sd35_microbatch_worker_on_cpu.py` cover only the contract seams.
 
 ```bash
 python scripts/sd35_microbatch_worker.py --mode admit --model /local/sd35-medium --batch /local/actor_batch.pt --result /tmp/sd35-admission.json

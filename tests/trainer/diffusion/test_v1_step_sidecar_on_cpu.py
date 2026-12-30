@@ -102,6 +102,7 @@ def _trainer(*, direct_preference=False, dp_size=1):
     trainer.use_reference_policy = False
     trainer.use_teacher_policy = False
     trainer.worker_side_trajectory = False
+    trainer.trajectory_cache_max_bytes = 0
     trainer.skip_old_log_prob = False
     trainer.reuse_proximal_anchor = False
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())

@@ -1,6 +1,6 @@
 # DiffusionNFT
 
-Last updated: 11/10/2026.
+Last updated: 12/29/2026.
 
 DiffusionNFT ([paper](https://arxiv.org/abs/2509.16117),
 [code](https://github.com/NVlabs/DiffusionNFT),
@@ -82,29 +82,38 @@ the policy-gradient loop used by Flow-GRPO.
 
 | Layer | What it does | Code |
 |---|---|---|
-| Rollout adapter | Generates images with the `old` LoRA adapter and returns clean latents plus trainable forward timesteps. | `verl_omni/pipelines/qwen_image_diffusion_nft/` |
+| Rollout adapter | Generates images with the `old` policy and returns clean latents plus trainable forward timesteps. | `verl_omni/pipelines/qwen_image_diffusion_nft/` |
 | Actor loss | Implements the implicit positive/negative forward-process objective and optional reference prediction MSE. | `verl_omni/trainer/diffusion/diffusion_algos.py` |
 | FSDP engine | Trains from clean latents by re-noising at selected forward timesteps. | `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
-| Trainer | Runs online rollout, reward evaluation, actor update, and old-policy adapter refresh. | `verl_omni/trainer/diffusion/ray_diffusion_trainer.py` |
+| Trainer | Coordinates rollout, evaluates rewards, updates the actor, and refreshes the old policy. | `verl_omni/trainer/diffusion/ray_diffusion_trainer.py` |
 
-The actor keeps two policy adapters:
+The optimizer updates the current policy (`default`). The old policy (`old`)
+generates rollout samples and supplies the predictions for both implicit
+branches in the equations above.
 
-- `default`: the trainable policy updated by actor optimization.
-- `old`: the rollout policy used for data collection and the implicit branch
-  definitions above.
+- **LoRA.** The two policies use separate adapters on the same frozen base
+  model. The engine disables the adapters to compute reference predictions.
+- **Full-DiT training (`lora_rank=0`).** The engine keeps a frozen snapshot
+  of the old policy. If the model adapter requests reference predictions,
+  the engine also keeps a frozen copy of the initial model. FSDP2 shards
+  each copy separately. This mode requires sequence parallelism to be off.
 
-After actor updates, the trainer refreshes the `old` adapter from `default`
-using `algorithm.old_policy_decay_schedule` and
-`algorithm.old_policy_update_interval`.
+The trainer refreshes the old policy by copying the current weights or
+applying an exponential moving average (EMA). The two policies can differ
+between refreshes. For example, if the trainer refreshes every two steps,
+a checkpoint at step 5 must preserve the old weights from step 4 alongside
+the current weights from step 5. Full-DiT checkpoints store the old weights
+under `old_policy/`. On restart, the engine restores both policies and
+rebuilds the optional reference model from the initial weights.
 
 DiffusionNFT and OmniNFT share `NFTDiffusersFSDPEngine`, selected by
 `model_type=diffusion_nft_model`. The engine resolves the model adapter through
 `DiffusionModelBase`'s `(architecture, algorithm)` registry. For each selected
-training timestep, the adapter prepares noisy latents and loss context; the
-engine runs the old, current and reference policies; then the adapter assembles
-the predictions and per-step reward inputs for the configured loss. The engine
-handles policy switching and backward execution, while the current-policy
-prediction retains its gradients.
+training timestep, the adapter prepares noisy latents and loss context.
+The engine computes the current and old predictions, plus the reference
+prediction when requested. Only the current prediction retains gradients.
+The adapter assembles the predictions and per-step reward inputs for the
+configured loss, and the engine runs the backward pass.
 
 The default methods in `verl_omni/pipelines/model_base.py` implement the
 single-latent path used by DiffusionNFT and DGPO. The LTX OmniNFT adapter in
@@ -148,8 +157,10 @@ actor_rollout_ref.rollout.calculate_log_probs=False
   `reward_prob`. The default recipe uses `continuous`.
 - `algorithm.old_policy_decay_schedule`: old-policy update schedule. Supported
   values include `copy`, `linear_to_0_5`, and `delayed_linear_to_0_999`.
-- `algorithm.old_policy_update_interval`: optimizer steps between `old`
-  adapter refreshes.
+- `algorithm.old_policy_decay`: fixed EMA decay that overrides the schedule
+  when set. A value of `0` copies the current weights directly.
+- `algorithm.old_policy_update_interval`: number of optimizer steps between
+  updates to the old policy.
 - `actor_rollout_ref.actor.diffusion_loss.mix_beta`: $\beta$ in the implicit
   positive/negative velocity equations.
 - `actor_rollout_ref.actor.diffusion_loss.ref_kl_coef`: coefficient for the

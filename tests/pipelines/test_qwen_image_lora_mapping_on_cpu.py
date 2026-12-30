@@ -97,7 +97,8 @@ def _export_qwen_actor(monkeypatch, backend, architecture):
         **model_kwargs,
     )
     if backend == "veomni":
-        lora = pytest.importorskip("veomni.lora")
+        from veomni import lora
+
         from tests.workers.veomni_lora_helpers import export_veomni_params, make_veomni_engine
 
         model = lora.VeOmniLoraModel(model, lora.VeOmniLoraConfig(r=4, lora_alpha=8, target_modules=targets))

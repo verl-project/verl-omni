@@ -872,6 +872,9 @@ class ModalityGroupedBatchSampler(Sampler[int]):
     modality with replacement by default. Validation can disable replacement to
     visit each row once while preserving same-modality batches.
 
+    Call ``set_epoch(epoch)`` before each epoch to generate a new
+    sampling sequence.
+
     Args:
         data_source: Dataset that provides ``get_modality(index)``.
         dataset: Alias for ``data_source`` kept for compatibility with dataset
@@ -1004,7 +1007,6 @@ class ModalityGroupedBatchSampler(Sampler[int]):
     def __iter__(self):
         for batch in self._build_batches():
             yield from batch
-        self.epoch += 1
 
     def __len__(self) -> int:
         return self._length
