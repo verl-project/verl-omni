@@ -198,6 +198,7 @@ if [[ "${VERIFY_REPORTS}" -eq 1 ]]; then
 fi
 
 mkdir -p -- "${OUTPUT_ROOT}"
+case ${OUTPUT_ROOT} in /*) ;; *) OUTPUT_ROOT="./${OUTPUT_ROOT}" ;; esac
 export OUTPUT_ROOT="$(CDPATH="" cd -P -- "${OUTPUT_ROOT}" && pwd -P)"
 ray stop --force || true
 
