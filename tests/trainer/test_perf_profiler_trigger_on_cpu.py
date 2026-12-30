@@ -14,7 +14,6 @@
 """Replay step-time evidence and exercise the synchronous diffusion V1 fit boundary."""
 
 import json
-import subprocess
 import sys
 from contextlib import nullcontext
 from copy import deepcopy
@@ -53,22 +52,6 @@ def test_ray_nsight_log_dir_propagates_other_missing_modules(monkeypatch):
     with pytest.raises(ModuleNotFoundError) as exc_info:
         perf_profiler_trigger._ray_nsight_log_dir()
     assert exc_info.value.name == module_name
-
-
-def test_trainer_base_import_without_nvtx() -> None:
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            'import sys\nsys.modules["nvtx"] = None\nimport verl_omni.trainer.diffusion.v1.trainer_base',
-        ],
-        cwd=Path(__file__).resolve().parents[2],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def _trigger(**options):

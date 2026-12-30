@@ -53,6 +53,7 @@ def make_trainer(
         }
     )
     trainer.use_reference_policy = False
+    trainer._is_composite = False
     if controller:
         trainer.config.global_profiler.tool = "nsys"
         trainer.config.global_profiler.global_tool_config = {

@@ -82,6 +82,7 @@ algo/crd.md
 algo/grpo_guard.md
 algo/mixgrpo.md
 algo/diffusion_opd.md
+algo/danceopd.md
 algo/omni_opd.md
 algo/deterministic_post_training.md
 algo/true_on_policy.md
@@ -114,11 +115,13 @@ examples/awm_trainer.md
 examples/dualgrpo_trainer.md
 examples/diffusionart_trainer.md
 examples/diffusionopd_trainer.md
+examples/danceopd_trainer.md
 examples/agenticllmgrpo_trainer.md
 examples/tdm_trainer.md
 examples/flowgrpo_trainer_sd35_drm.md
 examples/qwen_image/flowgrpo_trainer_qwen_image.md
 examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md
+examples/qwen_image_21/flowgrpo_trainer_qwen_image_21.md
 examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md
 examples/ltx2/flowgrpo_trainer_ltx2.md
 examples/ltx2/omninft_trainer_ltx2.md

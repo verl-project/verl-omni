@@ -19,16 +19,14 @@ import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
+import imageio
 import numpy as np
 import pytest
 import torch
+import wandb
 from PIL import Image
 
-pytest.importorskip("diffusers")
-wandb = pytest.importorskip("wandb")
-imageio = pytest.importorskip("imageio")
-
-from verl_omni.utils.tracking import _video_tensor_to_rgb24, wrap_val_samples_for_wandb  # noqa: E402
+from verl_omni.utils.tracking import _video_tensor_to_rgb24, wrap_val_samples_for_wandb
 
 
 def _warm_clip(t=8, h=32, w=32):

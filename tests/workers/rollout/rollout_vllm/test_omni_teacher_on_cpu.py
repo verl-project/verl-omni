@@ -190,3 +190,24 @@ def test_teacher_replica_passes_identity_to_upstream(monkeypatch):
     replica = vLLMOmniReplica(0, "rollout", "model", 2, is_teacher_model=True, name_suffix="teacher_a")
     init.assert_called_once_with(0, "rollout", "model", 2, False, True, "teacher_a")
     assert replica.server_class is module.vLLMOmniHttpServer
+
+
+def test_teacher_hidden_states_opt_in_maps_flag_and_extracts_payload():
+    from verl_omni.pipelines.rollout_request import OmniRolloutRequest
+    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import _extract_teacher_hidden_states
+
+    server = SimpleNamespace(
+        config=SimpleNamespace(max_model_len=64, prompt_length=32, response_length=8),
+        model_config=SimpleNamespace(processor=None),
+        engine=None,
+    )
+    strategy = ARStrategy(server)
+    request = OmniRolloutRequest.from_generate_kwargs(prompt_ids=[5, 6, 7])
+    _, params = strategy.preprocess_input(request, {"max_tokens": 1, "return_hidden_states": True}, None)
+
+    assert params.extra_args == {"return_hidden_states": True}
+
+    payload = SimpleNamespace(outputs=[SimpleNamespace(multimodal_output={"teacher_hidden_states": "payload"})])
+    assert _extract_teacher_hidden_states(payload) == "payload"
+    assert _extract_teacher_hidden_states(SimpleNamespace(outputs=[])) is None
+    assert _extract_teacher_hidden_states(SimpleNamespace(outputs=[SimpleNamespace()])) is None

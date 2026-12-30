@@ -61,6 +61,7 @@ from verl_omni.pipelines.rollout_media import (
 )
 from verl_omni.trainer.config import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_algos import (
+    ESTIMATOR_FIELDS_REGISTRY,
     compute_flow_grpo_outcome_advantage,
     get_diffusion_adv_estimator_fn,
     get_diffusion_loss_fn,
@@ -87,7 +88,7 @@ from verl_omni.trainer.diffusion.rollout_correction import (
     rollout_correction_enabled,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.config import resolve_lora_config, validate_seed_groups
 from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.nsight import ControllerNsightProfiler
@@ -124,6 +125,7 @@ def compute_advantage(
     norm_adv_by_std_in_grpo: bool = True,
     global_std: bool = True,
     config: Optional[DiffusionAlgoConfig] = None,
+    has_trajectory: bool = True,
 ) -> DataProto:
     """Compute advantage estimates for diffusion policy optimization.
 
@@ -140,6 +142,8 @@ def compute_advantage(
             Defaults to True.
         config (DiffusionAlgoConfig, optional): Configuration object for algorithm settings.
             Defaults to None.
+        has_trajectory (bool, optional): Whether the rows carry a DiT trajectory. AR rows do not, so their
+            estimator call gets no ``trajectory_fields``. Defaults to True.
 
     Returns:
         DataProto: The updated data with computed ``advantages`` and ``returns`` in its batch.
@@ -161,6 +165,12 @@ def compute_advantage(
     if adv_estimator_fn is compute_flow_grpo_outcome_advantage:
         adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
         adv_kwargs["global_std"] = global_std
+    for key in ESTIMATOR_FIELDS_REGISTRY.get(adv_estimator, ()) if has_trajectory else ():
+        if key not in data.batch and key not in data.non_tensor_batch:
+            raise ValueError(f"Advantage estimator {adv_estimator} requires trajectory field {key!r}.")
+        if key in adv_kwargs:
+            raise ValueError(f"Trajectory field {key!r} would replace a built-in estimator argument.")
+        adv_kwargs[key] = data.batch[key] if key in data.batch else data.non_tensor_batch[key]
     advantages, returns = adv_estimator_fn(**adv_kwargs)
 
     data.batch["advantages"] = advantages
@@ -386,6 +396,8 @@ class BaseRayDiffusionTrainer(ABC):
             train_sampler (Optional[Sampler], optional): Sampler for the training dataset. Defaults to None.
             device_name (str, optional): Device name for training (e.g., "cuda", "cpu"). Defaults to None.
         """
+
+        validate_seed_groups(config, supported=False)
 
         # Store the tokenizer for text processing
         self.tokenizer = tokenizer
@@ -2574,6 +2586,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
                 norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                 global_std=self.config.algorithm.global_std,
                 config=self.config.algorithm,
+                has_trajectory=False,
             )
             response_length = ar_batch.batch["old_log_probs"].shape[1]
             ar_batch.batch["advantages"] = ar_batch.batch["advantages"].expand(-1, response_length).contiguous()

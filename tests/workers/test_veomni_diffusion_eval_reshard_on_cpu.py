@@ -22,12 +22,10 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+from veomni.distributed.parallel_state import use_parallel_state
 
-pytest.importorskip("veomni")
-from veomni.distributed.parallel_state import use_parallel_state  # noqa: E402
-
-import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl  # noqa: E402
-from verl_omni.workers.config import VeOmniDiffusionEngineConfig  # noqa: E402
+import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl
+from verl_omni.workers.config import VeOmniDiffusionEngineConfig
 
 
 def _make_engine(
@@ -228,6 +226,5 @@ def test_eval_mode_reshards_and_offloads_on_body_error(monkeypatch: pytest.Monke
     }
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires the CPU Gloo backend")
 def test_eval_mode_reshards_real_fsdp2_submodules_and_keeps_body_errors(tmp_path) -> None:
     mp.spawn(_run_two_rank_fsdp2_eval_worker, args=(2, (tmp_path / "gloo").as_uri()), nprocs=2)

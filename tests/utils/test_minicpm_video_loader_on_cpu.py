@@ -18,10 +18,9 @@ from __future__ import annotations
 import importlib.util
 import unittest
 
+import av
 import numpy as np
 import pytest
-
-pytest.importorskip("av")
 
 _STACK_MISSING = importlib.util.find_spec("verl") is None or importlib.util.find_spec("vllm_omni") is None
 
@@ -43,8 +42,6 @@ load_minicpm_video = _dataset_module.load_minicpm_video
 @pytest.fixture(scope="module")
 def synthetic_clip(tmp_path_factory):
     """A 4-second, 8-fps clip (32 frames) where every frame carries its index."""
-    import av
-
     root = tmp_path_factory.mktemp("clips")
     path = root / "clip.mp4"
     frame = np.zeros((8, 8, 3), dtype=np.uint8)

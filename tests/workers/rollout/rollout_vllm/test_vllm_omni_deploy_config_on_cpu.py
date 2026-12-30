@@ -526,6 +526,179 @@ def test_deploy_config_single_stage_declares_no_edge(monkeypatch):
     assert all("input_connectors" not in stage for stage in deploy["stages"])
 
 
+class _OneStageAdapter(OmniRolloutPipelineBase):
+    """A one-stage AR pipeline that declares nothing beyond its topology."""
+
+    @classmethod
+    def build_stage_configs(cls, pipeline_mode="thinker_only"):
+        return [
+            types.SimpleNamespace(
+                stage_id=0,
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+                sampling_constraints={},
+            )
+        ]
+
+    @classmethod
+    def get_pipeline_id(cls, pipeline_mode="thinker_only"):
+        return "fixture_ar"
+
+
+class _OverridingAdapter(_OneStageAdapter):
+    @classmethod
+    def get_pipeline_id(cls, pipeline_mode="thinker_only"):
+        return "fixture_duplex"
+
+    @classmethod
+    def deploy_config_overrides(cls, pipeline_mode="thinker_only"):
+        return {"session_mode": "duplex", "model_runner": "v2"}
+
+
+class _AsyncChunkAdapter(_OneStageAdapter):
+    @classmethod
+    def deploy_config_overrides(cls, pipeline_mode="thinker_only"):
+        return {"async_chunk": True}
+
+
+def _run_adapter_write_deploy_config(
+    monkeypatch, adapter_cls, *, engine_kwargs=None, num_workers=None, model_config=None
+):
+    """Generate the deploy config ``adapter_cls`` declares, through the AR strategy's writer.
+
+    Returns the parsed deploy config and the engine-kwargs mapping after the write.
+    """
+    config = types.SimpleNamespace(tensor_model_parallel_size=2)
+    if num_workers is not None:
+        config.agent = types.SimpleNamespace(num_workers=num_workers)
+    fake_self = types.SimpleNamespace(
+        config=config,
+        # No trainable LoRA unless a test brings one.
+        model_config=model_config or types.SimpleNamespace(lora={}, lora_rank=0, true_on_policy=False),
+    )
+    monkeypatch.setenv(get_visible_devices_keyword(), "0,1")
+    engine_kwargs = dict(engine_kwargs or {})
+    pipeline_name = adapter_cls.get_pipeline_id()
+    ARStrategy(fake_self)._write_deploy_config(engine_kwargs, pipeline_name, adapter_cls, "thinker_only")
+    with open(engine_kwargs["deploy_config"]) as f:
+        return yaml.safe_load(f), engine_kwargs
+
+
+def test_deploy_config_merges_the_adapter_s_overrides(monkeypatch):
+    deploy, _ = _run_adapter_write_deploy_config(monkeypatch, _OverridingAdapter)
+    assert deploy["session_mode"] == "duplex" and deploy["model_runner"] == "v2"
+    assert deploy["pipeline"] == "fixture_duplex"
+    assert deploy["async_chunk"] is False
+
+
+def test_deploy_config_without_overrides_carries_only_the_driver_s_fields(monkeypatch):
+    deploy, _ = _run_adapter_write_deploy_config(monkeypatch, _OneStageAdapter)
+    assert set(deploy) == {"pipeline", "async_chunk", "stages"}
+    assert deploy["pipeline"] == "fixture_ar" and deploy["async_chunk"] is False
+    assert set(deploy["stages"][0]) == {"stage_id", "devices", "tensor_parallel_size", "engine_extras"}
+
+
+def test_deploy_config_adapter_cannot_override_the_driver_s_async_chunk_default(monkeypatch):
+    # The merge precedes the driver's async-chunk default, so the default wins.
+    assert _run_adapter_write_deploy_config(monkeypatch, _AsyncChunkAdapter)[0]["async_chunk"] is False
+
+
+class _DuplexAdapter(_OneStageAdapter):
+    """A one-stage duplex pipeline whose overrides carry an engine-side session budget."""
+
+    @classmethod
+    def get_pipeline_id(cls, pipeline_mode="thinker_only"):
+        return "fixture_duplex"
+
+    @classmethod
+    def deploy_config_overrides(cls, pipeline_mode="thinker_only"):
+        return {
+            "session_mode": "duplex",
+            "model_runner": "v2",
+            "duplex_session": {"max_sessions": 16, "max_pending_output_events_per_session": 512},
+        }
+
+
+class _DuplexAdapterWithStageTable(_DuplexAdapter):
+    @classmethod
+    def get_stage_engine_extras(cls, stage_id, pipeline_mode="thinker_only", *, model_config):
+        return {"max_num_seqs": 8}
+
+
+_CAPACITY_KWARGS = {"duplex_session": {"max_sessions_per_worker": 4}, "max_num_seqs": 16}
+
+
+def test_duplex_capacity_overwrites_max_sessions_and_sizes_the_policy_stage_table(monkeypatch):
+    # The adapter's own cap (16, a standalone default) is overwritten by the training
+    # capacity; the policy stage's runner table holds the same count, and the global
+    # max_num_seqs is nulled so it no longer binds every stage.
+    deploy, engine_kwargs = _run_adapter_write_deploy_config(
+        monkeypatch, _DuplexAdapter, engine_kwargs=_CAPACITY_KWARGS, num_workers=16
+    )
+    assert deploy["duplex_session"] == {"max_sessions": 64, "max_pending_output_events_per_session": 512}
+    assert deploy["stages"][0]["engine_extras"]["max_num_seqs"] == 64
+    assert engine_kwargs["max_num_seqs"] is None
+    assert engine_kwargs["duplex_session"] == {"max_sessions_per_worker": 4}  # the knob itself is not written
+
+
+def test_duplex_capacity_is_left_alone_without_the_knob(monkeypatch):
+    deploy, engine_kwargs = _run_adapter_write_deploy_config(
+        monkeypatch, _DuplexAdapter, engine_kwargs={"max_num_seqs": 16}, num_workers=16
+    )
+    assert deploy["duplex_session"]["max_sessions"] == 16
+    assert "max_num_seqs" not in deploy["stages"][0]["engine_extras"]
+    assert engine_kwargs["max_num_seqs"] == 16
+
+
+def test_duplex_capacity_setdefaults_the_stage_table(monkeypatch):
+    # An adapter that already sizes its policy stage's table keeps it; only the
+    # session cap is the training capacity's to set.
+    deploy, engine_kwargs = _run_adapter_write_deploy_config(
+        monkeypatch, _DuplexAdapterWithStageTable, engine_kwargs=_CAPACITY_KWARGS, num_workers=16
+    )
+    assert deploy["stages"][0]["engine_extras"]["max_num_seqs"] == 8
+    assert deploy["duplex_session"]["max_sessions"] == 64
+    assert engine_kwargs["max_num_seqs"] is None
+
+
+@pytest.mark.parametrize(
+    ("engine_kwargs", "num_workers"),
+    [
+        pytest.param({"duplex_session": {"max_sessions_per_worker": 0}}, 16, id="zero-per-worker"),
+        pytest.param({"duplex_session": {"max_sessions_per_worker": True}}, 16, id="bool"),
+        pytest.param({"duplex_session": {"max_sessions_per_worker": 4}}, 0, id="zero-workers"),
+    ],
+)
+def test_duplex_capacity_refuses_non_positive_or_missing_factors(monkeypatch, engine_kwargs, num_workers):
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        _run_adapter_write_deploy_config(
+            monkeypatch, _DuplexAdapter, engine_kwargs=engine_kwargs, num_workers=num_workers
+        )
+
+
+def test_duplex_deploy_refuses_a_trainable_unmerged_lora(monkeypatch):
+    # The pinned duplex engine reads no LoRA selector from the session config: a synced
+    # unmerged adapter would never be selected and every session would run the base weights
+    # while the actor trains the adapter. Refused at deploy time, before any session opens.
+    unmerged = types.SimpleNamespace(lora={}, lora_rank=16, true_on_policy=False)
+    with pytest.raises(ValueError, match=r"duplex engine takes LoRA only as merged weights.*lora\.merge=True"):
+        _run_adapter_write_deploy_config(monkeypatch, _DuplexAdapter, model_config=unmerged)
+    # Merged LoRA rides in the base weights: the duplex deploy goes through without engine LoRA args.
+    merged = types.SimpleNamespace(lora={"merge": True}, lora_rank=16, true_on_policy=False)
+    deploy, _ = _run_adapter_write_deploy_config(monkeypatch, _DuplexAdapter, model_config=merged)
+    assert deploy["session_mode"] == "duplex" and "enable_lora" not in deploy["stages"][0]["engine_extras"]
+    # The turn-based AR deploy keeps its unmerged LoRA engine args.
+    deploy, _ = _run_adapter_write_deploy_config(monkeypatch, _OneStageAdapter, model_config=unmerged)
+    assert deploy["stages"][0]["engine_extras"]["enable_lora"] is True
+
+
+@pytest.mark.parametrize("value", ["4", 4, [1]])
+def test_duplex_capacity_refuses_a_non_mapping_duplex_session(monkeypatch, value):
+    with pytest.raises(ValueError, match="duplex_session must be a mapping"):
+        _run_adapter_write_deploy_config(monkeypatch, _DuplexAdapter, engine_kwargs={"duplex_session": value})
+
+
 @pytest.mark.parametrize("full_determinism", [False, True])
 async def test_manager_preserves_configured_routing_behavior(monkeypatch, full_determinism):
     from verl.workers.rollout import router as router_module
