@@ -53,7 +53,7 @@ export VLLM_USE_FLASHINFER_SAMPLER=0
 # Use exit-code checks only — importing verl/vllm may print INFO lines on stdout.
 ATTN_BACKEND=_flash_3_varlen_hub
 ROLLOUT_ATTN_BACKEND=FLASH_ATTN
-if ! python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
+if ! python3 -c 'from verl_omni.trainer.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
     ATTN_BACKEND=native
     ROLLOUT_ATTN_BACKEND=TORCH_SDPA
 fi
@@ -90,8 +90,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.path="${MODEL_PATH}" \
     actor_rollout_ref.model.tokenizer_path="${TOKENIZER_PATH}" \
     actor_rollout_ref.model.algorithm=dual_grpo \
-    algorithm.trainer_type=composite_policy_gradient \
-    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
     actor_rollout_ref.rollout.rollout_attn_backend=${ROLLOUT_ATTN_BACKEND} \
@@ -100,6 +98,8 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.exclude_modules=".*visual.*" \
     actor_rollout_ref.model.lora.merge=True \
     actor_rollout_ref.actor.optim.lr=1e-4 \
+    algorithm.trainer_type=composite_policy_gradient \
+    actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${mini_bsz} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \

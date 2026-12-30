@@ -160,7 +160,7 @@ python -m pytest -q --asyncio-mode=auto \
   tests/tools/test_agentic_tools_on_cpu.py \
   tests/utils/dataset/test_build_unicot_agentic_rl_on_cpu.py \
   tests/utils/reward_score/test_agentic_multidim_reward_on_cpu.py \
-  tests/utils/test_metrics_utils_on_cpu.py \
+  tests/utils/misc/test_metrics_utils_on_cpu.py \
   tests/utils/test_plan_protocol_on_cpu.py \
   tests/utils/test_text_clip_on_cpu.py \
   tests/utils/agentic/test_artifacts_on_cpu.py \

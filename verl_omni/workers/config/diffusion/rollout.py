@@ -141,6 +141,8 @@ class DiffusionRolloutConfig(BaseConfig):
     # Base seed for deterministic training rollout RNG. Per-step base is
     # ``seed + global_step - 1``. null disables rollout seeding.
     seed: Optional[int] = 42
+    # V1 sessions per shared initial noise draw; null keeps independent requests.
+    seed_group_size: Optional[int] = field(default=None, kw_only=True)
     full_determinism: bool = False
 
     prompt_length: int = 512
@@ -260,8 +262,35 @@ class DiffusionRolloutConfig(BaseConfig):
         """Convert the rollout backend to vLLM-Omni's canonical config form."""
         return {"default": {"backend": self.rollout_attn_backend}}
 
+    def _validate_seed_group(self) -> None:
+        size = self.seed_group_size
+        if size is not None and (type(size) is not int or not 2 <= size <= self.n or self.n % size):
+            raise ValueError("seed_group_size must be an integer of at least 2 and divide rollout.n.")
+
+    def _validate_cps_window(self) -> None:
+        algo = self.algo
+        if algo is None or algo.sde_type != "cps" or algo.sde_window_size is None:
+            return
+        steps = self.pipeline.num_inference_steps
+        window = algo.sde_window_range
+        # Deterministic replay consumes the clean endpoint without optimizing its log probability.
+        if (
+            algo.noise_level == 0
+            and not self.calculate_log_probs
+            and algo.sde_window_size == steps
+            and tuple(window or ()) == (0, steps)
+        ):
+            return
+        if not window or window[1] >= steps:
+            raise ValueError(
+                "The final CPS denoising step adds no noise and cannot be a training timestep. "
+                "Use a window ending below pipeline.num_inference_steps, or capture the entire "
+                f"trajectory with noise_level=0 and calculate_log_probs=false. Got {window=} and {steps=}."
+            )
+
     def __post_init__(self):
         """Validate the diffusion rollout config"""
+        self._validate_seed_group()
         if self.max_prompt_embed_length is not None and self.max_prompt_embed_length <= 0:
             raise ValueError(f"max_prompt_embed_length must be positive when set, got {self.max_prompt_embed_length}.")
         if self.mode == "sync":
@@ -277,17 +306,7 @@ class DiffusionRolloutConfig(BaseConfig):
         if self.prompt_embed_cache_size <= 0:
             raise ValueError(f"prompt_embed_cache_size must be positive, got {self.prompt_embed_cache_size}.")
 
-        algo = self.algo
-        if algo is not None and algo.sde_type == "cps" and algo.sde_window_size is not None:
-            num_inference_steps = self.pipeline.num_inference_steps
-            window_range = algo.sde_window_range
-            if not window_range or window_range[1] >= num_inference_steps:
-                raise ValueError(
-                    "The final CPS denoising step adds no noise and cannot be a training timestep: when "
-                    "algo.sde_type is 'cps' and algo.sde_window_size is set, algo.sde_window_range must be set "
-                    f"with an end below pipeline.num_inference_steps ({num_inference_steps}), "
-                    f"got sde_window_range={None if window_range is None else list(window_range)}."
-                )
+        self._validate_cps_window()
 
         if self.pipeline_model_parallel_size > 1:
             if self.name == "vllm_omni":

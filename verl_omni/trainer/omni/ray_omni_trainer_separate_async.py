@@ -40,10 +40,10 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.py_functional import rename_dict
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
 
+from verl_omni.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
 from verl_omni.pipelines.model_base import OmniModelBase
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
-from verl_omni.trainer.rollout_consistency import compute_rollout_corr_metrics_from_batch
-from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
+from verl_omni.trainer.utils.rollout_consistency import compute_rollout_corr_metrics_from_batch
 from verl_omni.workers.config import OmniModelConfig
 from verl_omni.workers.omni_engine_workers import OmniDetachActorWorker
 from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager

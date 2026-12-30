@@ -99,6 +99,17 @@ def test_true_on_policy_files_select_the_groups_that_run_their_gpu_tests():
         assert "ci-e2e-omni" in selector.select_group_names([path]), path
 
 
+def test_boogu_gpu_stack_files_select_the_ci_core_group():
+    selector = _load_selector()
+    for path in (
+        "tests/model_merger/test_boogu_image_merger.py",
+        "tests/model_merger/test_boogu_image_lora_fusion.py",
+        "tests/utils/test_boogu_image_flops_counter.py",
+        "tests/utils/test_fsdp_lora_collection_gpu.py",
+    ):
+        assert selector.select_group_names([path]) == ["ci-core"], path
+
+
 def test_omni_e2e_runner_forwards_trainer_args_to_every_run_test():
     # A run_test that drops the trainer args silently loses the configured
     # rendezvous port range, so every launched command must forward them.
@@ -131,7 +142,8 @@ def test_worker_surfaces_every_trainer_runs_select_full_suite():
     selector = _load_selector()
     for path in (
         "verl_omni/workers/engine_workers.py",
-        "verl_omni/workers/checkpoint_engine.py",
+        "verl_omni/checkpoint_engine/omni.py",
+        "verl_omni/workers/engine/fsdp/utils/fsdp_utils.py",
         "verl_omni/workers/rollout/replica.py",
         "verl_omni/workers/utils/losses.py",
     ):

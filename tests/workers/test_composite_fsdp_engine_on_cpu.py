@@ -728,7 +728,7 @@ class TestConfigureArModuleDispatch:
         with (
             patch.object(DiffusionModelARBase, "peek_class", return_value=ar_cls),
             patch.object(FSDPEngineWithLMHead, "_build_fsdp_module", fake_super_build),
-            patch("verl_omni.utils.fsdp_utils.apply_fsdp2", fake_apply),
+            patch("verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2", fake_apply),
         ):
             out = engine._build_fsdp_module(module)
 
@@ -762,7 +762,7 @@ class TestConfigureArModuleDispatch:
         with (
             patch.object(DiffusionModelARBase, "peek_class", return_value=None),
             patch.object(FSDPEngineWithLMHead, "_build_fsdp_module", fake_super_build),
-            patch("verl_omni.utils.fsdp_utils.apply_fsdp2", fake_apply),
+            patch("verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2", fake_apply),
         ):
             out = engine._build_fsdp_module(module)
 

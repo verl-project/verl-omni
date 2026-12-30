@@ -22,7 +22,11 @@ from verl.utils.distributed.device import get_device_name
 from tests.utils.gpu_test_topology import enabled_gpu_count
 from verl_omni.models.transformers import qwen3_omni
 
-pytestmark = pytest.mark.skipif(not enabled_gpu_count(), reason="requires a GPU")
+
+@pytest.fixture(autouse=True)
+def _require_gpu() -> None:
+    assert enabled_gpu_count(), "requires a GPU"
+
 
 HIDDEN, INTERMEDIATE, NUM_EXPERTS, TOP_K, TOKENS = 2048, 768, 128, 8, 512
 DEVICE = get_device_name()

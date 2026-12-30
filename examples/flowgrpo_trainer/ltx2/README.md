@@ -26,6 +26,7 @@ Reproduce the data selection and split from the downloaded
 `video_prompts.txt` file with:
 
 ```python
+import os
 import random
 
 with open("video_prompts.txt") as f:
@@ -36,6 +37,12 @@ random.shuffle(prompts)
 
 test = prompts[:1024]
 train = prompts[1024:]
+
+os.makedirs("dataset/vid_prompt", exist_ok=True)
+with open("dataset/vid_prompt/test.txt", "w") as f:
+    f.write("\n".join(test) + "\n")
+with open("dataset/vid_prompt/train.txt", "w") as f:
+    f.write("\n".join(train) + "\n")
 ```
 
 Use `dataset/vid_prompt/train.txt` and `test.txt`:

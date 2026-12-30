@@ -154,8 +154,7 @@ jobs:
         shell: bash
         run: |
           bash tests/npu_smoke/sync_npu_stack.sh
-      # The shared A2 pool mounts the home cache read-only. Give the job a writable home instead:
-      # the image's home is linked in, and the tiny checkpoints are rebuilt under the new cache.
+      # Keep model links outside RUNNER_TEMP because the runner copies it back from the pod.
       - name: Give the job a writable home cache
         shell: bash
         run: |
@@ -165,13 +164,7 @@ jobs:
               ln -s "${entry}" "${JOB_HOME}/$(basename "${entry}")"
             fi
           done
-          # Only the pre-baked Hub repos are read in place; every other cache is regenerated.
-          mkdir -p "${JOB_HOME}/.cache/huggingface/hub"
-          for repo in "${HOME}/.cache/huggingface/hub"/models--*; do
-            if [ -e "${repo}" ]; then
-              ln -s "${repo}" "${JOB_HOME}/.cache/huggingface/hub/$(basename "${repo}")"
-            fi
-          done
+          python3 tests/npu_smoke/prepare_model_caches.py "${JOB_HOME}"
           echo "HOME=${JOB_HOME}" >> "${GITHUB_ENV}"
       - name: Prepare NPU image-edit dependency
         if: matrix.group != 'core'
@@ -183,8 +176,9 @@ jobs:
         shell: bash
         run: |
           MODEL_PATH="${HOME}/.cache/modelscope/hub/models/tiny-random/Qwen-Image"
+          # A preloaded checkpoint can have the completion marker but lack weight files.
           python tests/special_e2e/build_qwen_image_tiny_random.py \
-            --output-dir "${MODEL_PATH}"
+            --output-dir "${MODEL_PATH}" --force
       # Remove the fallback once the CI image ships the pinned SDK, audio packages and SoX.
       - name: Ensure Qwen3-TTS prerequisites and cache the tiny source
         if: matrix.group == 'e2e' || matrix.group == 'shard-1'

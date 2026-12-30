@@ -31,6 +31,7 @@ on:
       - .github/verl_pin.txt
       - .github/actions/gpu-smoke-prepare/**
       - .github/actions/l4-convergence-upload-artifacts/**
+      - .github/actions/run-with-retry/**
 
 concurrency:
   # Include the trigger name (PR label or ref) so PR-triggered NPU runs and
@@ -51,12 +52,13 @@ env:
 jobs:
   setup_runner:
     # GPU cases run via workflow_dispatch only; pull requests trigger the NPU job via L4-npu-ci instead.
-    if: github.repository_owner == 'verl-project'
+    if: github.repository_owner == 'verl-project' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       mode: ${{ steps.resolve-mode.outputs.mode }}
-      runner-label: ${{ steps.create-runner.outputs.runner-label }}
-      mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id }}
+      runner-label: ${{ steps.create-runner.outputs.runner-label || steps.create-runner-retry.outputs.runner-label }}
+      mlp-task-id: ${{ steps.create-runner.outputs.mlp-task-id || steps.create-runner-retry.outputs.mlp-task-id }}
     steps:
       - id: resolve-mode
         run: |
@@ -68,6 +70,19 @@ jobs:
 
       - id: create-runner
         if: steps.resolve-mode.outputs.mode != 'none'
+        continue-on-error: true
+        uses: volcengine/vemlp-github-runner@v1
+        with:
+          mode: "create"
+          faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
+          mlp-image: "${{ env.IMAGE }}"
+
+      - name: Wait before retrying runner creation
+        if: steps.resolve-mode.outputs.mode != 'none' && steps.create-runner.outcome == 'failure'
+        run: sleep 15
+
+      - id: create-runner-retry
+        if: steps.resolve-mode.outputs.mode != 'none' && steps.create-runner.outcome == 'failure'
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "create"
@@ -76,7 +91,9 @@ jobs:
 
   l4_convergence:
     needs: setup_runner
-    if: needs.setup_runner.outputs.mode != 'none'
+    if: >-
+      !cancelled() && needs.setup_runner.result == 'success' &&
+      needs.setup_runner.outputs.mode == 'dispatch'
     runs-on: ["${{ needs.setup_runner.outputs.runner-label || 'L20x8' }}"]
     timeout-minutes: 720
     env:
@@ -353,14 +370,33 @@ jobs:
 
   cleanup:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs:
       - setup_runner
       - l4_convergence
     if: always() && needs.setup_runner.outputs.mlp-task-id != ''
     steps:
       - id: destroy-runner
+        continue-on-error: true
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "destroy"
           faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
           mlp-task-id: "${{ needs.setup_runner.outputs.mlp-task-id }}"
+      - name: Wait before retrying runner cleanup
+        if: steps.destroy-runner.outcome == 'failure'
+        run: sleep 15
+      - id: destroy-runner-retry
+        if: steps.destroy-runner.outcome == 'failure'
+        continue-on-error: true
+        uses: volcengine/vemlp-github-runner@v1
+        with:
+          mode: "destroy"
+          faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
+          mlp-task-id: "${{ needs.setup_runner.outputs.mlp-task-id }}"
+      - name: Warn if runner cleanup failed
+        if: steps.destroy-runner-retry.outcome == 'failure'
+        env:
+          MLP_TASK_ID: ${{ needs.setup_runner.outputs.mlp-task-id }}
+        run: |
+          echo "::warning::Failed to destroy dynamic runner ${MLP_TASK_ID} after retry; check the Volcengine runner endpoint."

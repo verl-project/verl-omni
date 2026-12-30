@@ -52,6 +52,12 @@ from verl_omni.tools.trajectory import (
 )
 from verl_omni.tools.trajectory.episode_context import get_active_trajectory_relpath, get_active_user_prompt
 from verl_omni.utils.agentic import artifacts as traj_paths
+from verl_omni.utils.agentic.agentic_image_judge_parse import (
+    build_judge_prompt,
+    format_judge_observation,
+    format_judge_parse_error,
+    parse_judge_json,
+)
 from verl_omni.utils.agentic.artifacts import build_artifact_id, resolve_rollout_images_root
 from verl_omni.utils.agentic.config import (
     agentic_get,
@@ -63,12 +69,6 @@ from verl_omni.utils.agentic.config import (
 from verl_omni.utils.agentic.locking import traj_dir_exclusive, write_json_atomic
 from verl_omni.utils.agentic.max_passes import max_generate_passes
 from verl_omni.utils.agentic.vllm_chat import post_vllm_chat
-from verl_omni.utils.agentic_image_judge_parse import (
-    build_judge_prompt,
-    format_judge_observation,
-    format_judge_parse_error,
-    parse_judge_json,
-)
 
 logger = logging.getLogger(__file__)
 

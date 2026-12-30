@@ -44,9 +44,9 @@ from verl.utils.misc.import_utils import load_class_from_fqn
 from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ, wait_for_agent_rpcs
+from verl_omni.trainer.utils.skip.manager import upstream_skip_config
 from verl_omni.utils.dataset.rl_dataset import create_rl_dataset, create_rl_sampler, get_collate_fn
-from verl_omni.utils.determinism import determinism_generator
-from verl_omni.utils.skip.manager import upstream_skip_config
+from verl_omni.utils.distributed.determinism import determinism_generator
 from verl_omni.workers.config.reward import named_streaming_enabled
 from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEOUT_S
 
@@ -422,9 +422,33 @@ class DiffusionStreamingDataloaderAsync(_DiffusionDataloaderMixin, StreamingData
             filter_groups_metric=filter_groups_metric,
         )
 
+    def _init_replay_state(self, **kwargs) -> None:
+        super()._init_replay_state(**kwargs)
+        self._refresh_after_eviction = False
+
     def _init_refill_policy(self) -> None:
         super()._init_refill_policy()
         self._validate_drop_incomplete_groups()
+
+    async def sample_after_reclaim(
+        self, global_steps: int, batch_size: int, prompts: tu.TensorDict | None = None
+    ) -> tuple[tq.KVBatchMeta, dict, int]:
+        """Sample the first training batch after a verified hybrid switch."""
+        self._refresh_after_eviction = True
+        try:
+            return await self.sample(global_steps, batch_size, "train", prompts)
+        finally:
+            self._refresh_after_eviction = False
+
+    def poll_once(self, global_steps: int, partition_id: str, target_count: int) -> tuple[set[str], dict, bool]:
+        keys, metrics, ready = super().poll_once(global_steps, partition_id, target_count)
+        if self._refresh_after_eviction and target_count > 0:
+            self._refresh_after_eviction = False
+            if metrics and ready:
+                # A separate count would have removed evictions before selecting among equal-age groups.
+                keys, extra, ready = super().poll_once(global_steps, partition_id, target_count)
+                _accumulate_eviction_metrics(metrics, extra)
+        return keys, metrics, ready
 
     async def _submit_request(self, kind, global_steps, partition_id, **kwargs):
         if self.trainer_mode == "colocate_async" and kind is _RequestKind.SAMPLE and partition_id == "train":

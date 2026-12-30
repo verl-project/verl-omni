@@ -7,9 +7,10 @@ paths:
 
 # Testing Rules
 
-`docs/contributing/testing_guide.md` covers scope, naming, placement, coverage, and
-the commands. Step-by-step: [run-cpu-tests](../skills/run-cpu-tests/SKILL.md). Two
-things here are enforcement facts rather than guidance.
+`docs/contributing/testing_guide.md` is authoritative for scope, naming, placement,
+coverage, quality/runtime standards, and local commands. Step-by-step idioms:
+[run-cpu-tests](../skills/run-cpu-tests/SKILL.md). The first two sections below are
+automated gates; the third lists review-enforced CPU test invariants.
 
 ## Placement and CPU-test naming are commit gates
 
@@ -34,6 +35,19 @@ scripts that invoke GPU tests living in the ordinary module directories
 (`tests/workers/test_diffusers_fsdp_engine.py`, …) plus non-pytest argparse
 helpers (`tests/gpu_smoke/select_gpu_smoke_groups.py`, `check_gpu_smoke_log.py`),
 because `validate-structure` forbids `test_*.py` under those directories. No file gates on bare
-`skipif(not torch.cuda.is_available())` — GPU-dependent tests skip via helpers
-(e.g. `enabled_gpu_count()` from `tests/utils/gpu_test_topology.py`). Keep GPU tests beside the CPU tests and let
+`skipif(not torch.cuda.is_available())` — a GPU test fails fast instead of
+skipping. New GPU tests take an autouse fixture over `enabled_gpu_count()`
+from `tests/utils/gpu_test_topology.py`, so importing the module for its
+helpers never fails on another device; older ones check the count in other
+ways. Keep GPU tests beside the CPU tests and let
 the filename keep them out of the CPU job.
+
+## CPU test quality and runtime budget (review conventions)
+
+These are review conventions rather than automated hooks; apply them whenever
+writing or editing `*_on_cpu.py`. Follow the authoritative policy and runtime
+thresholds in
+[`docs/contributing/testing_guide.md#test-quality-and-runtime-budget`](../../docs/contributing/testing_guide.md#test-quality-and-runtime-budget)
+— contract-focused assertions without boilerplate or Cartesian matrices, the
+per-test latency budget, in-process Hydra composition without parametrized
+subprocess cold starts, and reusing existing `*_on_cpu.py` files and fixtures.
