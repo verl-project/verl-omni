@@ -1,7 +1,7 @@
 (integrating_a_non_diffusers_model)=
 # How to Integrate a Non-Diffusers Model for FlowGRPO Training
 
-Last updated: 12/29/2026.
+Last updated: 12/30/2026.
 
 This guide walks you through integrating a **non-diffusers model** — a
 standalone `nn.Module` that does **not** inherit from `diffusers.ModelMixin`
@@ -278,7 +278,9 @@ If a full checkpoint cannot fit on one host, override
 `FSDP2LoadPlan` from `verl_omni.tools.fsdp2_shard_loading`.
 The engine calls `build_module(dtype)` on the meta device. Construct each
 parameter and buffer in its intended dtype, including any FP32 layers.
-The plan preserves those dtypes through FSDP2. Leave `mixed_precision.param_dtype`
+The plan preserves those dtypes through FSDP2. Within each FSDP2 group,
+trainable parameters must share one dtype. Frozen weights can use a
+different dtype from the LoRA factors. Leave `mixed_precision.param_dtype`
 unset or set it to the same dtype as `model_dtype`.
 The engine attaches adapters, shards the module and allocates local storage.
 
@@ -291,8 +293,12 @@ ranks before continuing.
 
 This path requires a 1D FSDP2 training mesh with `offload_policy=false`.
 Parameter offload between phases is supported. Resume adapters through the
-training checkpoint manager. The default `None` plan keeps the standard
-loader.
+training checkpoint manager.
+
+For NFT training with a separate old policy, use LoRA with the load plan.
+Full-weight snapshots build frozen policies with the standard loader, so
+the engine rejects a load plan before loading the current policy. Return
+`None` to use the standard loader for all policies.
 
 ### 3.2 (Optional) `configure_trainable_params`
 

@@ -1642,6 +1642,10 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             raise ValueError("Full-weight policy snapshots require FSDP2 without sequence parallelism.")
         if self.engine_config.param_offload and not self.engine_config.offload_policy:
             raise ValueError("Use FSDP2 offload_policy for full-weight policy snapshots.")
+        if adapter_class.fsdp2_load_plan(self.model_config) is not None:
+            raise ValueError(
+                "Full-weight policy snapshots do not support FSDP2 load plans. Use LoRA or the standard loader."
+            )
 
         super().initialize()
         # The trainer copies current into old before restoring any saved policy state.
