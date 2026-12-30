@@ -24,12 +24,14 @@ logger = logging.getLogger(__name__)
 ACTOR_FA2_BACKEND = "flash_varlen_hub"
 ACTOR_FA3_BACKEND = "_flash_3_varlen_hub"
 ACTOR_NATIVE_BACKEND = "native"
+ACTOR_CUDNN_BACKEND = "_native_cudnn"
 ROLLOUT_SDPA_BACKEND = "TORCH_SDPA"
+ROLLOUT_CUDNN_BACKEND = "CUDNN_ATTN"
 
 # Keep in sync with vllm-omni diffusion attention backends for FA train/rollout pairs.
 FA_ROLLOUT_BACKENDS = ("FLASH_ATTN", "FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB")
-ACTOR_BACKENDS = (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND, ACTOR_NATIVE_BACKEND, "_native_npu")
-ROLLOUT_BACKENDS = FA_ROLLOUT_BACKENDS + (ROLLOUT_SDPA_BACKEND,)
+ACTOR_BACKENDS = (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND, ACTOR_NATIVE_BACKEND, ACTOR_CUDNN_BACKEND, "_native_npu")
+ROLLOUT_BACKENDS = FA_ROLLOUT_BACKENDS + (ROLLOUT_SDPA_BACKEND, ROLLOUT_CUDNN_BACKEND)
 
 
 def actor_fa_available() -> bool:
@@ -73,6 +75,7 @@ def validate_attention_consistency(config: Any) -> None:
           ``FLASH_ATTN_3_HUB`` for kernels FA3 train/rollout consistency).
         - If ``attn_backend`` is ``native`` or ``_native_npu``, rollout must be
           ``TORCH_SDPA``.
+        - If ``attn_backend`` is ``_native_cudnn``, rollout must be ``CUDNN_ATTN``.
 
     Raises:
         ValueError: If the rollout attention backend does not match the training
@@ -101,6 +104,8 @@ def validate_attention_consistency(config: Any) -> None:
         expected = ", ".join(FA_ROLLOUT_BACKENDS)
     elif attn_backend in (ACTOR_NATIVE_BACKEND, "_native_npu"):
         expected = ROLLOUT_SDPA_BACKEND
+    elif attn_backend == ACTOR_CUDNN_BACKEND:
+        expected = ROLLOUT_CUDNN_BACKEND
     if rollout_backend != expected:
         raise ValueError(
             f"Attention backend mismatch: attn_backend={attn_backend!r} requires "
