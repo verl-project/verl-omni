@@ -265,15 +265,22 @@ def test_train_end_cancels_unfinished_capture(trainer: OmniPPOTrainerSync) -> No
     assert controller.trigger.triggers_emitted == 0
 
 
-def test_trigger_rejects_step_scoped_controller_capture() -> None:
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ("controller_nsight_options", "step-scoped Nsight controller capture"),
+        ("gpu_metrics_nsight_options", "GPU metrics capture"),
+    ],
+)
+def test_trigger_rejects_fixed_nsight_windows(options, message) -> None:
     config = _config(
         "global_profiler.tool=nsys",
         "global_profiler.steps=[1,2]",
-        "+global_profiler.global_tool_config.nsys.controller_nsight_options.capture-range=cudaProfilerApi",
+        f"+global_profiler.global_tool_config.nsys.{options}.capture-range=cudaProfilerApi",
         "global_profiler.perf_profiler_trigger.enabled=true",
         "actor_rollout_ref.actor.profiler.enable=true",
     )
-    with pytest.raises(ValueError, match="does not yet support step-scoped Nsight controller capture"):
+    with pytest.raises(ValueError, match=f"does not yet support {message}"):
         OmniPPOTrainerSync(config)
 
 

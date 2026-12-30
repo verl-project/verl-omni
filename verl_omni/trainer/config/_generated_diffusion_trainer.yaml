@@ -837,6 +837,7 @@ global_profiler:
         trace: cuda,nvtx,cublas,ucx
         cuda-memory-usage: 'true'
         cuda-graph-trace: graph
+      gpu_metrics_nsight_options: {}
       worker_nsight_options:
         trace: cuda,nvtx,cublas,ucx
         cuda-memory-usage: 'true'

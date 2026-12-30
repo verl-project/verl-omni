@@ -223,6 +223,11 @@ distillation:
 # Profiler settings inherited from verl.
 global_profiler:
 
+  global_tool_config:
+    nsys:
+      # Optional device counters collected on the controller node during V1 profiling windows.
+      gpu_metrics_nsight_options: {}
+
   # Optional step-time regression trigger for Omni V1 sync.
   perf_profiler_trigger:
 

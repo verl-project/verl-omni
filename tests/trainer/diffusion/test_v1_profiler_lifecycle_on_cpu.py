@@ -24,10 +24,19 @@ from verl_omni.trainer.diffusion.v1 import trainer_base, trainer_colocate_async,
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+from verl_omni.utils.nsight import GpuMetricsProfiler
 
 
 def make_trainer(
-    monkeypatch, *, mode="sync", continuous=False, fail_at=None, resumed_step=0, val_only=False, controller=False
+    monkeypatch,
+    *,
+    mode="sync",
+    continuous=False,
+    fail_at=None,
+    resumed_step=0,
+    val_only=False,
+    controller=False,
+    gpu_metrics=False,
 ):
     events = []
     cls = {
@@ -54,21 +63,25 @@ def make_trainer(
     )
     trainer.use_reference_policy = False
     trainer._is_composite = False
-    if controller:
-        trainer.config.global_profiler.tool = "nsys"
-        trainer.config.global_profiler.global_tool_config = {
-            "nsys": {"controller_nsight_options": {"capture-range": "cudaProfilerApi"}}
-        }
+    if controller or gpu_metrics:
+        profiler = trainer.config.global_profiler
+        profiler.tool = "nsys"
+        profiler.global_tool_config = {"nsys": {}}
         platform = SimpleNamespace(
+            ray_noset_envvars=lambda: [],
             profiler_start=lambda: events.append(("controller", "start", trainer.global_steps)),
             profiler_stop=lambda: events.append(("controller", "stop", trainer.global_steps)),
         )
         monkeypatch.setattr("verl_omni.utils.nsight.get_platform", lambda: platform)
+        if controller:
+            profiler.global_tool_config.nsys.controller_nsight_options = {"capture-range": "cudaProfilerApi"}
+        if gpu_metrics:
+            mock_gpu_metrics_actor(monkeypatch, trainer, events)
+            trainer._gpu_metrics_profiler = GpuMetricsProfiler.from_config(profiler)
     trainer._init_profile_state()
     trainer.use_teacher_policy = False
     trainer.ref_policy_wg = None
     trainer.reward_loop_manager = None
-    trainer.gpu_metrics_profiler = None
     trainer.sync_compatible = False
     trainer._training_watchdog = None
     trainer.global_steps = resumed_step
@@ -143,14 +156,40 @@ def make_trainer(
     return trainer, events
 
 
-def assert_controller_wraps_actor(events, windows):
-    profiling = [event for event in events if event[0] in ("controller", "actor")]
-    expected = []
+def mock_gpu_metrics_actor(monkeypatch, trainer, events):
+    profiler = trainer.config.global_profiler
+    profiler.save_path = "outputs/profile"
+    profiler.relocate_results = True
+    profiler.global_tool_config.nsys.gpu_metrics_nsight_options = {
+        "capture-range": "cudaProfilerApi",
+        "o": "metrics_%p",
+    }
+
+    def create_actor(**kwargs):
+        events.append(("metrics", "create"))
+        actor = Mock()
+        actor.start.remote.side_effect = lambda: events.append(("metrics", "start", trainer.global_steps))
+        actor.stop.remote.side_effect = lambda **kwargs: events.append(("metrics", "stop", trainer.global_steps))
+        return actor
+
+    remote = Mock()
+    remote.return_value.options.return_value.remote.side_effect = create_actor
+    monkeypatch.setattr(trainer_base.ray, "remote", remote)
+    monkeypatch.setattr(trainer_base.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "a" * 56))
+
+
+def assert_profile_windows(events, windows):
+    profiling = [event for event in events if event[0] in ("controller", "actor", "metrics")]
+    created = ("metrics", "create")
+    assert events.index(created) < events.index(("warmup", 1))
+    expected = [created]
     for start, end in windows:
         expected.extend(
             [
                 ("controller", "start", start),
                 ("actor", "start", {"role": "train", "profile_step": start}),
+                ("metrics", "start", start),
+                ("metrics", "stop", end),
                 ("actor", "stop"),
                 ("controller", "stop", end),
             ]
@@ -160,9 +199,9 @@ def assert_controller_wraps_actor(events, windows):
 
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
 def test_fit_selected_steps_and_mode_hooks(monkeypatch, mode):
-    trainer, events = make_trainer(monkeypatch, mode=mode, controller=True)
+    trainer, events = make_trainer(monkeypatch, mode=mode, controller=True, gpu_metrics=True)
     trainer.fit(trainer.streaming_dataloader)
-    assert_controller_wraps_actor(events, [(1, 1), (2, 2), (4, 4)])
+    assert_profile_windows(events, [(1, 1), (2, 2), (4, 4)])
     role = "rollout"
     assert events.count((role, "start", {})) == 3
     assert events.count((role, "stop")) == 3
@@ -247,9 +286,9 @@ def test_async_profiles_the_one_rollout_manager(monkeypatch):
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
 def test_continuous_profile_windows(monkeypatch, mode):
     """Check window scheduling independently of the mocked profiler backend."""
-    trainer, events = make_trainer(monkeypatch, mode=mode, continuous=True, controller=True)
+    trainer, events = make_trainer(monkeypatch, mode=mode, continuous=True, controller=True, gpu_metrics=True)
     trainer.fit(trainer.streaming_dataloader)
-    assert_controller_wraps_actor(events, [(1, 2), (4, 4)])
+    assert_profile_windows(events, [(1, 2), (4, 4)])
     role = "rollout"
     assert events.count((role, "start", {})) == 2
     assert events.count((role, "stop")) == 2

@@ -224,7 +224,25 @@ after them.
 
 `*.nsys-rep` files are written by Ray under
 `/tmp/ray/session_latest/logs/nsight/` on each node (this path is fixed by
-Ray). Open them with `nsys-ui`.
+Ray). Open them with `nsys-ui`. With `relocate_results=True`, the pinned verl
+collector looks for `worker_process_<pid>.*` for both training workers and
+the GPU metrics actor. Reports with other names remain in the Ray log directory.
+
+For device-level counters on the V1 controller node, configure a dedicated
+Nsight session alongside the selected profiling steps:
+
+```bash
++global_profiler.global_tool_config.nsys.gpu_metrics_nsight_options.capture-range=cudaProfilerApi \
++global_profiler.global_tool_config.nsys.gpu_metrics_nsight_options.trace=cuda-sw \
++global_profiler.global_tool_config.nsys.gpu_metrics_nsight_options.gpu-metrics-devices=0 \
++global_profiler.global_tool_config.nsys.gpu_metrics_nsight_options.gpu-metrics-frequency=10
+```
+
+One Ray actor samples GPU 0 at 10 Hz in this example. Set device counters
+only on this session so concurrent worker and controller sessions can share
+the GPU. The actor is reused across fixed-step windows; an empty options
+mapping disables it. Slow-step triggers are currently unsupported with GPU
+metrics.
 
 ### 4a. Continuous `old_log_prob` and `update_actor` timeline
 

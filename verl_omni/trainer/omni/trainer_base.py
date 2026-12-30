@@ -85,6 +85,7 @@ from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training
 from verl_omni.utils.agentic.image_gen_rollout_parse import last_user_prompt
 from verl_omni.utils.config import resolve_lora_config
 from verl_omni.utils.net_utils import worker_group_port_ranges
+from verl_omni.utils.nsight import GpuMetricsProfiler
 from verl_omni.utils.tracking import ValidationAudio, export_validation_audio, log_validation_audio
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
@@ -808,6 +809,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
 
         # 8. initialize teacher loop manager
         self._init_teacher_loop_manager()
+        self._gpu_metrics_profiler = GpuMetricsProfiler.from_config(self.config.global_profiler)
 
         # 9. start the pools that need neither the hybrid pool nor the checkpoint, then the
         # hybrid pool and the checkpoint manager over it

@@ -28,7 +28,12 @@ import ray
 from omegaconf import DictConfig, OmegaConf
 
 from verl_omni.trainer.training_watchdog import nonnegative_int
-from verl_omni.utils.nsight import ControllerNsightProfiler, is_controller_capture_enabled
+from verl_omni.utils.nsight import (
+    ControllerNsightProfiler,
+    GpuMetricsProfiler,
+    get_gpu_metrics_options,
+    is_controller_capture_enabled,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -455,6 +460,8 @@ def build_perf_profiler_controller(
         raise ValueError("perf_profiler_trigger with nsys requires nonempty global_profiler.steps")
     if is_controller_capture_enabled(config):
         raise ValueError("perf_profiler_trigger does not yet support step-scoped Nsight controller capture")
+    if get_gpu_metrics_options(profiler) is not None:
+        raise ValueError("perf_profiler_trigger does not yet support GPU metrics capture")
     trigger = PerfProfilerTrigger(**options)
     targets = select_target_configs(role_profilers, tool=tool)
     if not targets:
@@ -765,6 +772,9 @@ class PerfProfilerTriggerController:
 class ProfileWindowMixin:
     """Track V1 worker and rollout targets from partial startup through window cleanup."""
 
+    _controller_profiler: ControllerNsightProfiler
+    _gpu_metrics_profiler: GpuMetricsProfiler | None = None
+
     def _init_profile_state(self) -> None:
         """Initialize state for worker and rollout profiling targets."""
         self._controller_profiler = ControllerNsightProfiler(self.config)
@@ -828,6 +838,9 @@ class ProfileWindowMixin:
 
             if roles is None or "rollout" in roles:
                 self._start_rollout_profiling()
+
+            if self._gpu_metrics_profiler is not None:
+                self._start_profile_target(self._gpu_metrics_profiler)
 
             self._profile_window_active = roles is None or self._has_active_profile_targets()
             if self._perf_profiler_controller is not None:

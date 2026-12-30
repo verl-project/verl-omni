@@ -19,7 +19,7 @@ from omegaconf import OmegaConf
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
 from verl_omni.utils.nsight import (
     ControllerNsightProfiler,
-    _count_controller_capture_ranges,
+    _count_capture_ranges,
     resolve_controller_nsight_options,
 )
 
@@ -87,10 +87,10 @@ def _make_config(steps, *, continuous, capture_range_end=None):
     )
 
 
-def test_count_controller_capture_ranges():
-    assert _count_controller_capture_ranges([1, 2, 5], profile_continuous_steps=False) == 3
-    assert _count_controller_capture_ranges([1, 2, 5], profile_continuous_steps=True) == 2
-    assert _count_controller_capture_ranges([5, 2, 1, 2], profile_continuous_steps=True) == 2
+def test_count_capture_ranges():
+    assert _count_capture_ranges([1, 2, 5], profile_continuous_steps=False) == 3
+    assert _count_capture_ranges([1, 2, 5], profile_continuous_steps=True) == 2
+    assert _count_capture_ranges([5, 2, 1, 2], profile_continuous_steps=True) == 2
 
 
 def test_resolve_controller_capture_range_end():

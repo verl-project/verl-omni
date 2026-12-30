@@ -113,6 +113,7 @@ from verl_omni.trainer.training_watchdog import build_training_watchdog, report_
 from verl_omni.utils.config import resolve_lora_config, validate_composite_v1_config, validate_seed_groups
 from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
+from verl_omni.utils.nsight import GpuMetricsProfiler
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
 from verl_omni.workers.config import DiffusionTDMConfig
@@ -1067,6 +1068,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
         actor_rollout_resource_pool = self._init_colocated_workers()
         self._init_online_rollout_stack(actor_rollout_resource_pool)
+        self._gpu_metrics_profiler = GpuMetricsProfiler.from_config(self.config.global_profiler)
         self.checkpoint_manager.sleep_replicas()
         self._initialize_policy_adapters()
         self._load_checkpoint()
