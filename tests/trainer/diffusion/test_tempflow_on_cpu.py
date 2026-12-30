@@ -77,10 +77,7 @@ def test_recipe_batches(tmp_path, smoke):
 def test_missing_groups(key):
     directory = Path(__file__).resolve().parents[3] / "verl_omni/trainer/config"
     with initialize_config_dir(config_dir=str(directory), version_base=None):
-        settings = compose(config_name="diffusion_trainer")
-    settings.algorithm.adv_estimator = "flow_grpo"
-    settings.actor_rollout_ref.actor.diffusion_loss.loss_mode = "flow_grpo"
-    OmegaConf.update(settings, key, "tempflow_grpo")
+        settings = compose("diffusion_trainer", overrides=[f"{key}=tempflow_grpo"])
     with pytest.raises(ValueError, match="seed_group_size"):
         validate_config(settings)
 
