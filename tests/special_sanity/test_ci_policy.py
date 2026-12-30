@@ -1488,7 +1488,10 @@ def test_remaining_workflows_and_npu_sync_retry_transient_network_failures(tmp_p
     (worktree_dir / ".git").write_text("gitdir: /tmp/worktree\n", encoding="utf-8")
     existing_file = src_root / "existing_file"
     existing_file.write_text("keep\n", encoding="utf-8")
-    for existing_dest in (worktree_dir, existing_file):
+    newline_dir = src_root / "newline_dir"
+    newline_dir.mkdir()
+    (newline_dir / "\n").write_text("keep\n", encoding="utf-8")
+    for existing_dest in (worktree_dir, existing_file, newline_dir):
         existing_harness = (
             f'set -euo pipefail\nSRC_ROOT="{src_root}"\nRETRY_HELPER="{helper_copy}"\n{clone_fn}\n'
             f'git_clone_fresh "{existing_dest}" https://example.invalid/verl.git "{existing_dest}"\n'
@@ -1498,3 +1501,25 @@ def test_remaining_workflows_and_npu_sync_retry_transient_network_failures(tmp_p
         assert "Refusing to replace existing clone destination" in existing_res.stderr
     assert (worktree_dir / ".git").read_text(encoding="utf-8") == "gitdir: /tmp/worktree\n"
     assert existing_file.read_text(encoding="utf-8") == "keep\n"
+    assert (newline_dir / "\n").read_text(encoding="utf-8") == "keep\n"
+
+    fail_find_bin = tmp_path / "fail_find_bin"
+    fail_find_bin.mkdir()
+    fake_find = fail_find_bin / "find"
+    fake_find.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    fake_find.chmod(0o755)
+    unreadable_dir = src_root / "unreadable_dir"
+    unreadable_dir.mkdir()
+    fail_find_harness = (
+        f'set -euo pipefail\nSRC_ROOT="{src_root}"\nRETRY_HELPER="{helper_copy}"\n{clone_fn}\n'
+        f'git_clone_fresh "{unreadable_dir}" https://example.invalid/verl.git "{unreadable_dir}"\n'
+    )
+    fail_find_res = subprocess.run(
+        ["bash", "-c", fail_find_harness],
+        env={**base_env, "PATH": f"{fail_find_bin}:{base_env['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    assert fail_find_res.returncode == 2
+    assert "Refusing to replace existing clone destination" in fail_find_res.stderr
+    assert unreadable_dir.is_dir()

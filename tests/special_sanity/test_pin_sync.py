@@ -141,9 +141,10 @@ def test_vllm_cpu_install_retries_transient_failures(
         if attempts < 2:
             raise subprocess.CalledProcessError(1, cmd)
 
-    with patch("subprocess.run", side_effect=flaky_run):
+    with patch("subprocess.run", side_effect=flaky_run), patch("time.sleep") as sleep:
         runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
     assert attempts == 2
+    assert [call.args for call in sleep.call_args_list] == [(0,)]
     assert "::warning::" in capsys.readouterr().err
 
     persistent_attempts = 0
@@ -153,15 +154,28 @@ def test_vllm_cpu_install_retries_transient_failures(
         persistent_attempts += 1
         raise subprocess.CalledProcessError(2, cmd)
 
-    with patch("subprocess.run", side_effect=always_fail), pytest.raises(subprocess.CalledProcessError):
+    monkeypatch.setenv("RETRY_DELAY_SECONDS", "5")
+    with (
+        patch("subprocess.run", side_effect=always_fail),
+        patch("time.sleep") as sleep,
+        pytest.raises(subprocess.CalledProcessError),
+    ):
         runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
     assert persistent_attempts == 3
+    assert [call.args for call in sleep.call_args_list] == [(5,), (10,)]
+    assert capsys.readouterr().err.count("::warning::") == 2
 
     monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "")
     monkeypatch.setenv("RETRY_DELAY_SECONDS", "0")
-    with patch("subprocess.run", side_effect=always_fail), pytest.raises(subprocess.CalledProcessError):
+    with (
+        patch("subprocess.run", side_effect=always_fail),
+        patch("time.sleep") as sleep,
+        pytest.raises(subprocess.CalledProcessError),
+    ):
         runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
     assert persistent_attempts == 6
+    assert [call.args for call in sleep.call_args_list] == [(0,), (0,)]
+    assert capsys.readouterr().err.count("::warning::") == 2
 
     for bad_key, bad_val in (("RETRY_MAX_ATTEMPTS", "0"), ("RETRY_DELAY_SECONDS", "08")):
         monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "3")

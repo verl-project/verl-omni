@@ -87,6 +87,7 @@ pip_install() {
 
 git_clone_fresh() {
     local dest="$1"
+    local entries
     shift
     local rel="${dest#"${SRC_ROOT}/"}"
     [[ -n "${SRC_ROOT}" && "${SRC_ROOT}" != "/" && -n "${dest}" && "${dest}" != "/" \
@@ -96,7 +97,9 @@ git_clone_fresh() {
         return 2
     }
     if [[ -e "${dest}" || -L "${dest}" ]] && {
-        [[ -L "${dest}" || ! -d "${dest}" ]] || [[ -n "$(ls -A -- "${dest}")" ]]
+        [[ -L "${dest}" || ! -d "${dest}" ]] \
+            || ! entries="$(find "${dest}" -mindepth 1 -maxdepth 1 -printf x -quit)" \
+            || [[ -n "${entries}" ]]
     }; then
         echo "Refusing to replace existing clone destination: ${dest}" >&2
         return 2
