@@ -167,6 +167,9 @@ engine_kwargs:
     # Stage start-up budget in seconds; vLLM 0.35.0's FlashInfer JIT compiles on first use.
     stage_init_timeout: 1800
 
+# Per-worker byte limit for one GPU-resident trajectory publication. Zero disables it.
+trajectory_gpu_publish_max_bytes: 0
+
 # Reuse text-encoder outputs for repeated diffusion prompts.
 enable_prompt_embed_cache: false
 
