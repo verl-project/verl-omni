@@ -1,16 +1,16 @@
 # Experimental FSDP2 reward model design
 
-Last updated: 12/21/2026.
+Last updated: 12/24/2026.
 
 This design document is for developers maintaining reward execution, placement and lifecycle management.
 FSDP2 reward-model support is experimental; its current scope and lifecycle guarantees are described below.
-It explains how a frozen reward model spans two GPUs within the existing named native reward interface.
+It explains how a frozen reward model spans two ranks within the existing named native reward interface.
 For scorer configuration and the inference/scoring contract, see [Named Reward Models](../algo/named_reward_models.md).
 
 ## Supported deployment
 
-The adapters support frozen PickScore and CLIPScore with float32 inference, one node and one dedicated GPU
-reward pool. It requires synchronous V1 diffusion training, one scoring facade per replica and required reward terms.
+Frozen PickScore and CLIPScore use float32 inference with synchronous V1 diffusion training,
+one scoring facade per replica and required reward terms. GPU ranks require a dedicated single-node reward pool.
 Streaming, shared-GPU phase scheduling and trainable reward parameters are separate integrations.
 
 `placement.replica_groups: [[0, 1]]` selects one logical replica with two ordered ranks in the parent reward pool.
@@ -60,6 +60,17 @@ For CLIPScore, use the CLIP checkpoint as `model_path` and set `executor.model` 
 The processor defaults to the checkpoint directory. The existing scorer batches requests and applies
 `scale_factor * max(cosine, 0)`, with a default scale of 2.5.
 
+For CPU reward inference, set `placement.resource: cpu`, keep `replica_groups` and omit `num_replicas`.
+Each pair starts two Gloo ranks on the controller node. The integers label ranks and do not pin CPU cores.
+Each CPU replica reserves `cpus_per_worker` logical CPUs per rank (default 1) and one CPU for preprocessing and
+scoring on the controller node. Two replicas with `cpus_per_worker: 2` need ten Ray CPUs for rewards.
+The V1 controller reserves one more CPU on that node. Also budget for the CPUs reserved there by
+TransferQueue and the actor and rollout placement groups. Ray CPUs reserved by a placement group are
+unavailable to reward workers even while the group is idle. Startup checks the CPUs currently available
+on the controller node before launching any reward worker. For mixed rewards, shared scoring workers must
+become ready within the FSDP startup timeout. Startup failure also releases any shared workers already created.
+No reward GPU pool is needed.
+
 The checkpoint must remain immutable across load/unload cycles. Both deadlines must be finite and positive.
 The diffusion entrypoint rejects unsupported placement, executor and trainer settings before selecting the V1 or
 legacy trainer and before allocating actors.
@@ -91,7 +102,10 @@ If any replica fails to start, the owner shuts down all facades and ranks create
 
 ## Failure and shutdown contract
 
-A rank error, timeout, partial submission or facade failure invalidates the whole deployment. Cleanup attempts every
+Typed request errors, such as PickScore rejecting a multi-frame video or CLIPScore rejecting a non-text
+prompt, fail the batch and leave the deployment open for later requests. A rank error, timeout, partial
+submission or facade failure invalidates the whole deployment. When another replica rejects a request in the
+same batch, dispatch surfaces the deployment failure and any associated cleanup error. Cleanup attempts every
 facade and rank even if one termination fails. A definite actor-death response is required for success;
 temporary unavailability and timeout remain cleanup failures. Primary and cleanup errors are preserved together.
 Rank termination probes use Ray's built-in readiness RPC, which remains valid after process-group teardown.
@@ -104,7 +118,12 @@ Trainer finalization closes reward resources and the transfer queue on both succ
 ## Validation
 
 The CPU regressions in `tests/reward_loop/test_native_fsdp_integration_on_cpu.py` cover configuration,
-construction rollback, cancellation and shutdown without starting Ray or loading model weights.
+construction rollback, cancellation and shutdown. Run the Ray startup test separately without model weights.
+
+```bash
+python -m pytest -q tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py -k cpu_rank_startup
+```
+
 GPU parity, fault-injection and end-to-end training evidence are recorded in
 [PR #855](https://github.com/verl-project/verl-omni/pull/855).
 
