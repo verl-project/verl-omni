@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 from typing import Any
 
 from verl.workers.rollout.llm_server import LLMServerClient
@@ -25,6 +27,8 @@ from verl_omni.pipelines.bagel_flow_grpo.agentic_und_gen.serving import (
     fill_und_ar_sampling_params,
 )
 from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEOUT_S
+
+logger = logging.getLogger(__name__)
 
 _GEN_SAMPLING_KEYS = frozenset(
     {
@@ -92,6 +96,7 @@ class BagelDualRoleLLMServerClient(LLMServerClient):
         self.gen_client = gen_client
         self.und_client = und_client
         self.request_timeout_s = request_timeout_s
+        self.abort_timeout_s = float(os.getenv("VERL_OMNI_ABORT_ACK_TIMEOUT_S", "120")) + 10
         self.max_retries = max_retries
 
     def route(self, sampling_params):
@@ -102,10 +107,22 @@ class BagelDualRoleLLMServerClient(LLMServerClient):
         if is_gen:
             rollout = self.config.actor_rollout_ref.rollout
             return self.gen_client or self, build_gen_sampling_params(rollout, base=sampling_params)
-        return self.und_client, fill_und_ar_sampling_params(sampling_params, self.config)
+        params = fill_und_ar_sampling_params(sampling_params, self.config)
+        for key in ("validate", "do_sample", "ar_logprobs"):
+            params.pop(key, None)
+        return self.und_client, params
+
+    async def _abort_decode(self, server, engine_id: str) -> bool:
+        try:
+            async with asyncio.timeout(self.abort_timeout_s):
+                ack = await server.abort_request.remote(engine_id)
+            return isinstance(ack, dict) and ack.get("aborted") is True
+        except Exception:
+            logger.warning("Failed to abort decode %s", engine_id, exc_info=True)
+            return False
 
     async def generate(self, request_id, *, prompt_ids, sampling_params, **kwargs):
-        """Retry a stalled decode only after the previous request has been aborted and released."""
+        """Retry only after the replica acknowledges the abort and release has been submitted."""
         client, params = self.route(dict(sampling_params))
         kwargs.pop("mm_processor_output", None)
         for attempt in range(self.max_retries + 1):
@@ -117,14 +134,11 @@ class BagelDualRoleLLMServerClient(LLMServerClient):
                     async with asyncio.timeout(self.request_timeout_s):
                         output = await server.generate.remote(request_id=engine_id, session_id=request_id, **args)
                 except (TimeoutError, asyncio.CancelledError) as exc:
-                    ack = await server.abort_request.remote(engine_id)
-                    if isinstance(exc, asyncio.CancelledError) or attempt == self.max_retries:
+                    aborted = await self._abort_decode(server, engine_id)
+                    if not aborted or isinstance(exc, asyncio.CancelledError) or attempt == self.max_retries:
                         raise
-                    if not ack or ack.get("aborted") is not True:
-                        raise RuntimeError("Replica did not acknowledge decode abort") from exc
                     continue
                 _record_provenance(output.extra_fields, server_id)
                 return output
             finally:
-                fields = {"request_id": request_id} if "request_id" in client._lb_require_release_fields else {}
-                await client._load_balancer.release_server.remote(server_id=server_id, **fields)
+                client._release_server(server_id, request_id=request_id)

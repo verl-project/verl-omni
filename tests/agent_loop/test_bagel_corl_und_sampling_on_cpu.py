@@ -168,7 +168,7 @@ def pools():
         lb.require_acquire_fields.remote = AsyncMock(return_value=[])
         lb.require_release_fields.remote = AsyncMock(return_value=["request_id"])
         lb.acquire_server.remote = AsyncMock(return_value=(name, server))
-        lb.release_server.remote = AsyncMock()
+        lb.release_server.remote = Mock()
         return lb, server
 
     gen, image = pool("gen")
@@ -189,12 +189,12 @@ async def test_manager_routes_and_observes_versions(pools):
     assert output.extra_fields["rollout_replica_id"] == "gen"
     assert output.extra_fields["rollout_policy_version"] == 7
     assert output.extra_fields["serving_provenance_verified"] is True
-    gen.release_server.remote.assert_awaited_once()
+    gen.release_server.remote.assert_called_once()
     text.generate.remote.return_value.extra_fields["max_global_steps"] = 8
     with pytest.raises(ValueError, match="version"):
         await client.generate("text", prompt_ids=[1], sampling_params={})
     assert text.generate.remote.await_args.kwargs["sampling_params"] == UND_AR_SAMPLING_FALLBACK
-    und.release_server.remote.assert_awaited_once()
+    und.release_server.remote.assert_called_once_with(server_id="und", request_id="text")
 
 
 @pytest.mark.asyncio
@@ -205,7 +205,7 @@ async def test_abort_and_release_before_retry(pools, cancel):
 
     async def decode(**kwargs):
         if started.is_set():
-            und.release_server.remote.assert_awaited_once()
+            und.release_server.remote.assert_called_once_with(server_id="und", request_id="text")
             return SimpleNamespace(extra_fields={"global_steps": 8})
         started.set()
         await asyncio.Event().wait()
@@ -222,4 +222,37 @@ async def test_abort_and_release_before_retry(pools, cancel):
     else:
         await task
     server.abort_request.remote.assert_awaited_once_with(server.generate.remote.await_args_list[0].kwargs["request_id"])
-    assert und.release_server.remote.await_count == server.generate.remote.await_count == (1 if cancel else 2)
+    assert und.release_server.remote.call_count == server.generate.remote.await_count == (1 if cancel else 2)
+
+
+@pytest.mark.asyncio
+async def test_und_consumes_validation_flags(pools):
+    client, _, _, _, server = pools
+    params = dict(validate=True, do_sample=False, ar_logprobs=False, top_k=-1, top_p=1.0, logprobs=True)
+    await client.generate("text", prompt_ids=[1], sampling_params=params)
+    sent = server.generate.remote.await_args.kwargs["sampling_params"]
+    assert not {"validate", "do_sample", "ar_logprobs"}.intersection(sent)
+    assert sent["logprobs"] is True and sent["top_k"] == -1 and sent["top_p"] == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [TimeoutError, asyncio.CancelledError])
+@pytest.mark.parametrize("abort", ["error", "stall", "rejected"])
+async def test_failed_abort_preserves_decode_error(pools, failure, abort):
+    client, _, _, und, server = pools
+    client.abort_timeout_s = 0.02
+    server.generate.remote.side_effect = failure("decode")
+
+    async def abort_request(request_id):
+        if abort == "error":
+            raise RuntimeError("unreachable")
+        if abort == "stall":
+            await asyncio.Event().wait()
+        return {"aborted": False}
+
+    server.abort_request.remote.side_effect = abort_request
+    with pytest.raises(failure, match="decode"):
+        await asyncio.wait_for(client.generate("text", prompt_ids=[1], sampling_params={}), timeout=2)
+    server.generate.remote.assert_awaited_once()
+    server.abort_request.remote.assert_awaited_once()
+    und.release_server.remote.assert_called_once_with(server_id="und", request_id="text")
