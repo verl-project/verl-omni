@@ -12,13 +12,3 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compatibility command for the deterministic diffusion consistency checker."""
-
-import runpy
-from pathlib import Path
-
-if __name__ == "__main__":
-    runpy.run_path(
-        str(Path(__file__).resolve().parents[1] / "tools/consistency_checking/check_diffusion_consistency.py"),
-        run_name="__main__",
-    )

@@ -39,9 +39,9 @@ from verl_omni.pipelines.diffusion_rollout_output import (
     with_batched_media_artifacts,
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 from .common import LTX_NEUTRAL_GUIDANCE, normalize_ltx_output_type
 from .rollout_prompt import LTX2PromptMixin

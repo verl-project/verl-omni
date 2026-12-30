@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from verl.workers.rollout.replica import TokenOutput
 
     from verl_omni.workers.rollout.replica import DiffusionOutput
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniHttpServer
+    from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
 
 
 class OmniStrategyBase(ABC):
@@ -65,11 +65,11 @@ class OmniStrategyBase(ABC):
       the mode needs behavior beyond the shared defaults.
 
     The concrete subclasses are
-    :class:`~verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy.ARStrategy`
+    :class:`~verl_omni.workers.rollout.vllm.ar_strategy.ARStrategy`
     and
-    :class:`~verl_omni.workers.rollout.vllm.vllm_omni_diffusion_strategy.DiffusionStrategy`;
+    :class:`~verl_omni.workers.rollout.vllm.diffusion_strategy.DiffusionStrategy`;
     the duplex mode extends the AR strategy with a session driver
-    (:class:`~verl_omni.workers.rollout.vllm.vllm_omni_duplex_strategy.DuplexStrategy`).
+    (:class:`~verl_omni.workers.rollout.vllm.duplex_strategy.DuplexStrategy`).
     """
 
     #: Rollout-config dataclass the mode expects. Subclasses must set this.

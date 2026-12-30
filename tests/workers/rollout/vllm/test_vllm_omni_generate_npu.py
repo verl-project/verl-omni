@@ -28,7 +28,7 @@ from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.rollout.replica import RolloutMode
 
 from verl_omni.workers.rollout.replica import DiffusionOutput
-from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniHttpServer
+from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
 
 MODEL_PATH = Path(os.path.expanduser(os.getenv("MODEL_PATH", "~/.cache/modelscope/hub/models/tiny-random/Qwen-Image")))
 

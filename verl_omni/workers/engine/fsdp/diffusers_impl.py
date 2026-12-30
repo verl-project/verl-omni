@@ -67,13 +67,6 @@ from verl.workers.engine.spec import ShardSpec
 from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase
-from verl_omni.pipelines.utils import (
-    build_scheduler,
-    forward,
-    forward_and_sample_previous_step,
-    prepare_model_inputs,
-    prepare_noisy_latents,
-)
 from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
@@ -81,6 +74,13 @@ from verl_omni.workers.engine.fsdp.diffusion_compile import _maybe_compile_repea
 from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
+from verl_omni.workers.utils.diffusion import (
+    build_scheduler,
+    forward,
+    forward_and_sample_previous_step,
+    prepare_model_inputs,
+    prepare_noisy_latents,
+)
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

@@ -28,7 +28,7 @@ from verl.utils.tensor import tensordict_utils as tu
 import verl_omni.trainer.data_actor_runtime_env as runtime_env_module
 import verl_omni.trainer.diffusion.v1.streaming_dataloader as sd
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
     DiffusionStreamingDataloader,
     DiffusionStreamingDataloaderActor,

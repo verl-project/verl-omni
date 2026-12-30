@@ -57,8 +57,8 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
 )
 from verl_omni.pipelines.minimax_h3_diffusion_nft.rollout_prompt import MiniMaxH3PromptMixin
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 from .common import (
     H3_AUDIO_SHIFT,

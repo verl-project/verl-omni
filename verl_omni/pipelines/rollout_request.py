@@ -32,7 +32,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Optional, TypedDict, get_args
 
-from verl_omni.pipelines.rollout_media import Modality
+from verl_omni.protocol.rollout_media import Modality
 
 #: Payload keys inspected, in priority order, when locating condition images in
 #: a rollout request payload (verl-omni's ``custom_prompt`` dict). This mirrors
@@ -67,7 +67,7 @@ def prompt_ids_from_payload(payload: Mapping[str, Any], default: Any = None) -> 
     """
     canonical = payload.get("prompt_ids")
     tokens = payload.get("prompt_token_ids")
-    if canonical is not None and tokens is not None and not _alias_values_match(canonical, tokens):
+    if canonical is not None and tokens is not None and not alias_values_match(canonical, tokens):
         raise ValueError("Conflicting prompt_ids and AR-stage prompt_token_ids")
     if canonical is not None:
         return canonical
@@ -219,14 +219,14 @@ def _normalize_condition_images(images: Any) -> list[Any]:
     return [images]
 
 
-def _alias_values_match(left: Any, right: Any) -> bool:
+def alias_values_match(left: Any, right: Any) -> bool:
     """Compare alias payloads without assuming tensor/array equality is scalar."""
     if left is right:
         return True
     if isinstance(left, Mapping) and isinstance(right, Mapping):
-        return left.keys() == right.keys() and all(_alias_values_match(left[key], right[key]) for key in left)
+        return left.keys() == right.keys() and all(alias_values_match(left[key], right[key]) for key in left)
     if isinstance(left, list | tuple) and isinstance(right, list | tuple):
-        return len(left) == len(right) and all(_alias_values_match(a, b) for a, b in zip(left, right, strict=True))
+        return len(left) == len(right) and all(alias_values_match(a, b) for a, b in zip(left, right, strict=True))
     import numpy as np
     import torch
 
@@ -280,7 +280,7 @@ def condition_images_from_payload(payload: Mapping[str, Any]) -> list[Any]:
         return []
 
     selected_key, selected_images = present[0]
-    conflicting_keys = [key for key, images in present[1:] if not _alias_values_match(selected_images, images)]
+    conflicting_keys = [key for key, images in present[1:] if not alias_values_match(selected_images, images)]
     if conflicting_keys:
         fields = ", ".join((selected_key, *conflicting_keys))
         raise ValueError(

@@ -49,10 +49,10 @@ from verl_omni.pipelines.request_batch import (
 from verl_omni.pipelines.request_batch import (
     split_diffusion_output_by_request as _split_diffusion_output_by_request,
 )
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
-from verl_omni.pipelines.utils import seeded_or_entropy_generator
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.workers.utils.diffusion import seeded_or_entropy_generator
 
 from .common import QwenImageLoRAMixin, QwenImageTokenIdPromptMixin, apply_true_cfg, build_img_shapes, coalesce_not_none
 
@@ -647,7 +647,7 @@ class QwenImagePipelineWithLogProb(QwenImageLoRAMixin, QwenImageTokenIdPromptMix
         receiving process does not initialise a stray CUDA context on GPU 0,
         and (b) populate native ``trajectory_*`` / metadata fields that
         :meth:`forward` produces, so downstream consumers
-        (``vllm_omni_async_server.generate`` ->
+        (``async_server.generate`` ->
         ``embeds_padding_2_no_padding``) receive real tensors rather than
         ``None`` (which becomes a non-tensor ``LinkedList`` in the
         ``TensorDict`` and breaks ``mask.shape[0]``).
