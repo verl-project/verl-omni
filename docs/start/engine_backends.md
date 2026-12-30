@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 12/25/2026
+Last updated: 12/30/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many

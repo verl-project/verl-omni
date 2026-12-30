@@ -435,7 +435,8 @@ Run both checks from the repository root through normal package initialization
 with the installed VeOmni and pinned verl/vLLM-Omni stack. They need two GPUs
 and use tiny random checkpoints without downloading the 30B model. Both use
 FA2 and fused Triton MoE. The EP check keeps the pinned engine's defaults for
-other VeOmni selectors and compares verl's torch fused LM output with logits.
+other VeOmni selectors. It sets `impl_backend="auto"` for verl's fused LM head
+and compares its output with a reference computed from logits.
 The two-step GSPO smoke exercises the launcher's explicit actor/ref Liger settings.
 
 ```bash

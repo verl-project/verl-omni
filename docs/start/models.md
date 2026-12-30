@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/28/2026.
+Last updated: 12/30/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
