@@ -23,7 +23,7 @@ from hydra import compose, initialize_config_dir
 import verl_omni
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.config.diffusion import DiffusionDistillationTeacherModelConfig, DiffusionPipelineConfig
 from verl_omni.workers.engine_workers import build_teacher_training_config

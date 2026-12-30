@@ -54,6 +54,9 @@ dependencies = [
     "verl @ git+https://github.com/verl-project/verl.git@eb5e6920883b9936ad2eaacc03b95feb47e3ab5d",
 ]
 
+[project.entry-points."vllm.general_plugins"]
+verl_omni_register_models = "verl_omni.models.vllm_omni:register_models"
+
 [project.optional-dependencies]
 audio = [
     "qwen-omni-utils>=0.0.9",

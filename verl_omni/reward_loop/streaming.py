@@ -26,7 +26,7 @@ from ray.exceptions import RayActorError
 from verl.protocol import DataProto
 
 from verl_omni.pipelines.rollout_media import ARTIFACT_PREFIX, ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
-from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.misc.asyncio_utils import await_owned
 from verl_omni.workers.config.reward import StreamingRewardConfig
 
 from .replica_dispatch import dispatch_reward_groups

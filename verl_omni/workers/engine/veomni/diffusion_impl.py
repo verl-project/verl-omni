@@ -49,7 +49,7 @@ from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.utils import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import (
     DiffusionModelConfig,
     VeOmniDiffusionEngineConfig,

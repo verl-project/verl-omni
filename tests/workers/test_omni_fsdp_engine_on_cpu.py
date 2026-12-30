@@ -113,7 +113,6 @@ def _get_omni_impl_module():
     # Pre-mock verl_omni sub-packages whose ``__init__.py`` triggers CUDA.
     for modname in (
         "verl_omni.pipelines",
-        "verl_omni.models",
         "verl_omni.reward_loop",
         "verl_omni.trainer",
         "verl_omni.workers.rollout",
@@ -132,6 +131,13 @@ def _get_omni_impl_module():
         engine_mod = types.ModuleType("verl_omni.workers.engine")
         engine_mod.__path__ = [os.path.join(_VERL_OMNI_DIR, "workers", "engine")]
         sys.modules["verl_omni.workers.engine"] = engine_mod
+    # Same for ``verl_omni.workers.engine.fsdp``: ``omni_impl`` imports ``fsdp.utils.fsdp_utils``, and the
+    # real ``fsdp/__init__.py`` would import ``omni_impl`` back while it is still executing.
+    fsdp_mod = sys.modules.get("verl_omni.workers.engine.fsdp")
+    if fsdp_mod is None or not hasattr(fsdp_mod, "__path__"):
+        fsdp_mod = types.ModuleType("verl_omni.workers.engine.fsdp")
+        fsdp_mod.__path__ = [os.path.join(_VERL_OMNI_DIR, "workers", "engine", "fsdp")]
+        sys.modules["verl_omni.workers.engine.fsdp"] = fsdp_mod
 
     # Mock ``vllm_omni`` (CUDA-only, pulled in transitively).
     if "vllm_omni" not in sys.modules:
@@ -358,9 +364,9 @@ def test_weight_sync_uses_actor_compute_dtype(mixed_precision, expected_dtype):
 
 
 def test_uses_verl_omni_collect_lora_params():
-    """The shared export uses ``verl_omni.utils.fsdp_utils`` collect (not verl's)."""
+    """The shared export uses ``verl_omni.workers.engine.fsdp.utils.fsdp_utils`` collect (not verl's)."""
     import verl_omni.workers.engine.lora_export as lora_export
-    from verl_omni.utils.fsdp_utils import collect_lora_params as expected_func
+    from verl_omni.workers.engine.fsdp.utils.fsdp_utils import collect_lora_params as expected_func
 
     assert lora_export.collect_lora_params is expected_func, "lora_export.collect_lora_params is not the verl_omni copy"
 
@@ -373,7 +379,7 @@ def test_collect_lora_params_import_not_from_verl():
             for alias in node.names:
                 assert alias.name != "collect_lora_params", (
                     "omni_impl imports collect_lora_params from verl.workers.engine.fsdp.utils.fsdp_utils "
-                    "(should be verl_omni.utils.fsdp_utils)"
+                    "(should be verl_omni.workers.engine.fsdp.utils.fsdp_utils)"
                 )
 
 
@@ -1169,7 +1175,7 @@ def test_build_fsdp_module_skips_wrap_targets_under_ignored_subtrees(monkeypatch
     assert module.tower.conv1.weight in root_ignored
 
     # Identity when nothing is ignored, so adapters declaring nothing wrap every target.
-    from verl_omni.utils.fsdp_utils import _filter_ignored_wrap_targets
+    from verl_omni.workers.engine.fsdp.utils.fsdp_utils import _filter_ignored_wrap_targets
 
     targets = [module.llm.layer, module.tower.embed_positions]
     assert _filter_ignored_wrap_targets(targets, module, []) == targets

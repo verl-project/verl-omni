@@ -39,7 +39,7 @@ from verl_omni.trainer.omni.streaming_dataloader import (
     create_omni_streaming_dataloader_actor_cls,
 )
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 from verl_omni.workers.config import OmniModelConfig
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 

@@ -21,7 +21,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 
-from verl_omni.utils.determinism import prepare_determinism
+from verl_omni.utils.distributed.determinism import prepare_determinism
 from verl_omni.workers import engine_workers
 
 

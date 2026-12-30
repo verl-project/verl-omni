@@ -65,7 +65,6 @@ gh pr list --repo verl-project/verl-omni --state open --search "<short area keyw
 | `verl_omni/workers/rollout/`           | `rollout`     |
 | `verl_omni/workers/`                   | `worker`      |
 | `verl_omni/models/`                    | `model`       |
-| `verl_omni/utils/vllm_omni/`           | `vllm_omni`   |
 | `docs/`                                | `doc`         |
 | `tests/`                               | `tests`       |
 | `.github/`, CI                         | `ci`          |
