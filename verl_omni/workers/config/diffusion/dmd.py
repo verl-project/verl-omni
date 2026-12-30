@@ -15,6 +15,7 @@
 import math
 from dataclasses import dataclass, field
 from functools import partial
+from typing import Optional
 
 from verl.base_config import BaseConfig
 from verl.workers.config.optimizer import FSDPOptimizerConfig
@@ -46,6 +47,14 @@ class DiffusionDMDConfig(BaseConfig):
     normalization_epsilon: float = 1e-6
     # Fixed rational shift applied once to the inference sigma grid.
     rollout_timestep_shift: float = 3.0
+    # Optional video-stream sigma shift override for dual-modality models; null uses rollout_timestep_shift.
+    video_timestep_shift: Optional[float] = None
+    # Optional audio-stream sigma shift override for dual-modality models; null uses rollout_timestep_shift.
+    audio_timestep_shift: Optional[float] = None
+    # Score timestep sampling mode: "discrete", "teacher_grid", or "shifted_continuous".
+    score_timestep_mode: str = "discrete"
+    # Teacher step count used when score_timestep_mode="teacher_grid".
+    teacher_num_inference_steps: int = 16
     # Discrete score grid size; zero selects continuous uniform sampling.
     score_discrete_steps: int = 1000
     # Lower score sigma bound.
@@ -54,6 +63,14 @@ class DiffusionDMDConfig(BaseConfig):
     score_sigma_max: float = 0.98
     # Rational shift for discrete score sampling only.
     score_timestep_shift: float = 3.0
+    # Backward-simulation denoising steps in actor-only DMD2/PDMD distillation.
+    backward_sim_steps: int = 4
+    # Backward-simulation step selection: "fixed_last" or "uniform".
+    backward_sim_step_sampling: str = "fixed_last"
+    # Optional student learning rate override propagated to actor.optim.lr; null keeps actor.optim.lr.
+    student_lr: Optional[float] = None
+    # Maximum gradient norm for student and fake-score updates.
+    max_grad_norm: float = 1.0
     # EMA decay, applied only after successful student updates.
     ema_decay: float = 0.999
     # Successful student update count at which EMA starts.
@@ -61,15 +78,30 @@ class DiffusionDMDConfig(BaseConfig):
     # Default inference artifact; EMA is an explicit alternative.
     export_role: str = "student"
 
-    def __post_init__(self):
-        for name in ("fake_update_ratio", "student_micro_batch_size_per_gpu", "fake_score_micro_batch_size_per_gpu"):
+    def _validate_integer_fields(self) -> None:
+        for name in (
+            "fake_update_ratio",
+            "student_micro_batch_size_per_gpu",
+            "fake_score_micro_batch_size_per_gpu",
+            "backward_sim_steps",
+        ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        if (
+            isinstance(self.teacher_num_inference_steps, bool)
+            or not isinstance(self.teacher_num_inference_steps, int)
+            or self.teacher_num_inference_steps < 2
+        ):
+            raise ValueError(
+                f"teacher_num_inference_steps must be an integer >= 2, got {self.teacher_num_inference_steps!r}"
+            )
         for name in ("score_discrete_steps", "ema_start_step"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+
+    def _validate_float_fields(self) -> None:
         for name in (
             "teacher_guidance_scale",
             "normalization_epsilon",
@@ -77,11 +109,45 @@ class DiffusionDMDConfig(BaseConfig):
             "score_sigma_min",
             "score_sigma_max",
             "score_timestep_shift",
+            "max_grad_norm",
             "ema_decay",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
                 raise ValueError(f"{name} must be finite, got {value!r}")
+        for name in ("video_timestep_shift", "audio_timestep_shift"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+                raise ValueError(f"{name} must be finite, got {value!r}")
+            if value < 1:
+                raise ValueError(f"{name} must be at least 1, got {value!r}")
+        if self.student_lr is not None and (
+            isinstance(self.student_lr, bool)
+            or not isinstance(self.student_lr, int | float)
+            or not math.isfinite(self.student_lr)
+            or self.student_lr <= 0
+        ):
+            raise ValueError(f"student_lr must be finite and positive, got {self.student_lr!r}")
+
+    def _validate_modes(self) -> None:
+        mode_choices = {
+            "score_timestep_mode": {"discrete", "teacher_grid", "shifted_continuous"},
+            "backward_sim_step_sampling": {"fixed_last", "uniform"},
+            "cfg_norm": {"none", "layer_norm", "scalar"},
+            "export_role": {"student", "student_ema"},
+        }
+        for name, valid in mode_choices.items():
+            value = getattr(self, name)
+            if value not in valid:
+                raise ValueError(f"Invalid {name}: {value}. Must be one of {sorted(valid)}")
+
+    def __post_init__(self):
+        self._validate_integer_fields()
+        self._validate_float_fields()
+        if self.max_grad_norm <= 0:
+            raise ValueError("max_grad_norm must be positive")
         if self.teacher_guidance_scale <= 0:
             raise ValueError("teacher_guidance_scale must be positive")
         if not isinstance(self.negative_prompt, str):
@@ -94,9 +160,4 @@ class DiffusionDMDConfig(BaseConfig):
             raise ValueError("score sigma bounds must satisfy 0 < score_sigma_min < score_sigma_max <= 1")
         if not 0 <= self.ema_decay <= 1:
             raise ValueError("ema_decay must be between 0 and 1")
-        valid_cfg_norms = {"none", "layer_norm", "scalar"}
-        if self.cfg_norm not in valid_cfg_norms:
-            raise ValueError(f"Invalid cfg_norm: {self.cfg_norm}. Must be one of {sorted(valid_cfg_norms)}")
-        valid_export_roles = {"student", "student_ema"}
-        if self.export_role not in valid_export_roles:
-            raise ValueError(f"Invalid export_role: {self.export_role}. Must be one of {sorted(valid_export_roles)}")
+        self._validate_modes()

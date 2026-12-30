@@ -398,8 +398,10 @@ actor_rollout_ref:
   model:
     _target_: verl_omni.workers.config.diffusion.DiffusionModelConfig
     path: ~/models/Qwen/Qwen-Image
+    architecture: null
     algorithm: flow_grpo
     tokenizer_path: null
+    load_tokenizer: true
     extra_tokenizers: null
     use_shm: false
     trust_remote_code: false
@@ -682,10 +684,18 @@ dmd:
   negative_prompt: ' '
   normalization_epsilon: 1.0e-06
   rollout_timestep_shift: 3.0
+  video_timestep_shift: null
+  audio_timestep_shift: null
+  score_timestep_mode: discrete
+  teacher_num_inference_steps: 16
   score_discrete_steps: 1000
   score_sigma_min: 0.02
   score_sigma_max: 0.98
   score_timestep_shift: 3.0
+  backward_sim_steps: 4
+  backward_sim_step_sampling: fixed_last
+  student_lr: null
+  max_grad_norm: 1.0
   ema_decay: 0.999
   ema_start_step: 0
   export_role: student

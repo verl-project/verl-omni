@@ -114,6 +114,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
     """
 
     def __init__(self, config: DictConfig):
+        super().__init__(config)
         train_batch_size = config.data.train_batch_size
         ppo_mini_batch_size = config.actor_rollout_ref.actor.ppo_mini_batch_size
         parameter_sync_step = config.trainer.v1.separate_async.parameter_sync_step
@@ -138,7 +139,6 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             or separate_async_config.get("num_warmup_batches", 0) == 0
         ), "sync_compatible=True requires num_warmup_batches=0"
 
-        super().__init__(config)
         self.hybrid_rollout_config: HybridRolloutSwitchConfig = omega_conf_to_dataclass(
             self.config.trainer.v1.separate_async.hybrid_rollout
         )

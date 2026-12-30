@@ -226,7 +226,8 @@ class DiffusionTaskRunnerV1:
             trainer_cls = resolve_diffusion_trainer_cls(config)
             self.trainer = trainer_cls(config=config)
             self.trainer.init_tokenizer()
-            self.init_streaming_dataloader()
+            if not getattr(self.trainer, "_is_offline_distillation", False):
+                self.init_streaming_dataloader()
             self.trainer.init(streaming_dataloader=self.streaming_dataloader)
             self.trainer.fit(streaming_dataloader=self.streaming_dataloader)
         except BaseException as exc:

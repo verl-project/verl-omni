@@ -20,6 +20,9 @@ import numpy as np
 import torch
 from verl import DataProto
 from verl.trainer.distillation import is_distillation_enabled
+from verl.utils.misc.config import omega_conf_to_dataclass
+
+from verl_omni.workers.config import DiffusionDMDConfig, DiffusionLossConfig
 
 # ``rollout_media`` artifact field names, spelled literally to keep this core
 # trainer module free of the pipeline package's import graph.
@@ -239,13 +242,86 @@ def _validate_trajectory_distillation(config, enabled: bool, method: str) -> Non
         )
 
 
+def validate_offline_distillation_mode(config: Any) -> None:
+    """Reject trainers that require a rollout server before allocating workers."""
+    if not config.trainer.get("use_v1", False) or config.trainer.v1.trainer_mode != "sync":
+        raise ValueError("Offline distillation requires trainer.use_v1=true and trainer.v1.trainer_mode=sync.")
+
+
+def _validate_offline_distillation(config, enabled: bool, method: str) -> None:
+    """Validate actor-only offline distillation that synthesizes trajectories inside the actor."""
+    validate_offline_distillation_mode(config)
+    if enabled:
+        raise ValueError(
+            f"{method.upper()} uses the frozen base checkpoint as its teacher; set distillation.enabled=false."
+        )
+    if config.trainer.get("rollout_data_dir"):
+        raise ValueError("Offline distillation has no rollouts to dump; set trainer.rollout_data_dir=null.")
+    if bool(config.trainer.get("val_only", False)):
+        raise ValueError(
+            "Offline actor-only distillation has no online rollout server; "
+            "run evaluation offline on exported checkpoints."
+        )
+    actor = config.actor_rollout_ref.actor
+    if int(actor.ppo_epochs) != 1:
+        raise ValueError(
+            f"{method.upper()} requires actor_rollout_ref.actor.ppo_epochs=1 so each step performs one actor update."
+        )
+    train_batch_size = int(config.data.train_batch_size)
+    mini_batch_size = int(actor.ppo_mini_batch_size)
+    if train_batch_size != mini_batch_size:
+        raise ValueError(
+            f"{method.upper()} performs one optimizer update per step; set data.train_batch_size equal to "
+            f"actor_rollout_ref.actor.ppo_mini_batch_size ({mini_batch_size}), got {train_batch_size}."
+        )
+    model = config.actor_rollout_ref.model
+    if model.get("algorithm") != method:
+        raise ValueError(f"{method.upper()} requires actor_rollout_ref.model.algorithm={method}.")
+    DiffusionLossConfig.validate_dmd2_weights(actor.diffusion_loss.video_weight, actor.diffusion_loss.audio_weight)
+    dmd = omega_conf_to_dataclass(config.dmd, DiffusionDMDConfig)
+    adapters = set(model.get("policy_state_adapters", ()))
+    required_adapters = {"fake"}
+    if dmd.ema_decay > 0 or dmd.export_role == "student_ema":
+        required_adapters.add("ema")
+    if not required_adapters <= adapters:
+        raise ValueError(
+            f"{method.upper()} requires actor_rollout_ref.model.policy_state_adapters to include "
+            f"{sorted(required_adapters)}, got {sorted(adapters)}."
+        )
+    if bool(config.trainer.v1.get("worker_side_trajectory", False)):
+        raise ValueError(f"{method.upper()} requires trainer.v1.worker_side_trajectory=false.")
+    if _rollout_correction_requested(config):
+        raise ValueError(
+            f"{method.upper()} does not consume rollout_correction weights. Set bypass_mode=false, "
+            "rollout_is=null and rollout_rs=null under algorithm.rollout_correction and "
+            "actor_rollout_ref.actor.rollout_correction."
+        )
+    if actor.use_kl_loss or actor.use_distill_loss:
+        raise ValueError(f"{method.upper()} requires use_kl_loss=false and use_distill_loss=false.")
+    if actor.strategy != "fsdp2" or model.lora_rank <= 0:
+        raise ValueError(f"Offline {method.upper()} requires LoRA with strategy=fsdp2.")
+
+
 def _validate_local_distillation(config, enabled: bool, trainer_type: str, loss_mode: str) -> None:
     if trainer_type != "distillation":
         raise ValueError(f"loss_mode={loss_mode} requires algorithm.trainer_type=distillation.")
     actor = config.actor_rollout_ref.actor
     method = config.algorithm.get("distillation_method", "tdm")
-    if method not in {"tdm", "pdmd"} or loss_mode != method:
+    if method not in {"tdm", "pdmd", "dmd2"} or loss_mode != method:
         raise ValueError(f"algorithm.trainer_type=distillation requires loss_mode={method}, got {loss_mode!r}.")
+    sample_source = config.algorithm.get("sample_source", "online")
+    if sample_source == "offline":
+        if method != "dmd2":
+            raise ValueError(f"Offline actor-only distillation supports distillation_method='dmd2', got {method!r}.")
+        _validate_offline_distillation(config, enabled, method)
+        return
+    if sample_source != "online":
+        raise ValueError(f"Invalid algorithm.sample_source={sample_source!r}; expected 'online' or 'offline'.")
+    if method == "dmd2":
+        raise NotImplementedError(
+            "Online trajectory-replay DMD2 is not wired in V1 yet; use algorithm.sample_source=offline "
+            "for actor-only DMD2 distillation."
+        )
     _validate_trajectory_distillation(config, enabled, method)
     if method == "pdmd":
         if _rollout_correction_requested(config):
@@ -270,7 +346,7 @@ def validate_distillation_config(config) -> None:
     trainer_type = config.algorithm.get("trainer_type", "policy_gradient")
     loss_mode = actor.diffusion_loss.get("loss_mode", "flow_grpo")
     enabled = is_distillation_enabled(config.get("distillation"))
-    if trainer_type == "distillation" or loss_mode in {"tdm", "pdmd"}:
+    if trainer_type == "distillation" or loss_mode in {"tdm", "pdmd", "dmd2"}:
         _validate_local_distillation(config, enabled, trainer_type, loss_mode)
         return
     distill_active = loss_mode in ("distill_kl", "distill_fm_mse") or actor.use_distill_loss

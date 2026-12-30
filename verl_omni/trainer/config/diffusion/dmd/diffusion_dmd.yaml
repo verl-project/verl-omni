@@ -37,6 +37,18 @@ normalization_epsilon: 1.0e-6
 # Fixed inference sigma shift.
 rollout_timestep_shift: 3.0
 
+# Optional video-stream sigma shift override for dual-modality models; null uses rollout_timestep_shift.
+video_timestep_shift: null
+
+# Optional audio-stream sigma shift override for dual-modality models; null uses rollout_timestep_shift.
+audio_timestep_shift: null
+
+# Score timestep sampling mode: discrete, teacher_grid, or shifted_continuous.
+score_timestep_mode: discrete
+
+# Teacher inference step count used when score_timestep_mode is teacher_grid.
+teacher_num_inference_steps: 16
+
 # Discrete score grid size; zero selects continuous uniform sampling.
 score_discrete_steps: 1000
 
@@ -48,6 +60,18 @@ score_sigma_max: 0.98
 
 # Discrete score timestep shift.
 score_timestep_shift: 3.0
+
+# Backward-simulation denoising steps in actor-only DMD2/PDMD distillation.
+backward_sim_steps: 4
+
+# Backward-simulation step selection: fixed_last or uniform.
+backward_sim_step_sampling: fixed_last
+
+# Optional student learning rate override propagated to actor.optim.lr; null keeps actor.optim.lr.
+student_lr: null
+
+# Maximum gradient norm for student and fake-score updates.
+max_grad_norm: 1.0
 
 # EMA after successful student updates.
 ema_decay: 0.999
