@@ -1,6 +1,6 @@
 # Wan replay storage precision
 
-Last updated: 12/20/2026
+Last updated: 12/30/2026
 
 Run a matched DanceGRPO replay to check how rounding stored latent endpoints affects the clipped objective. The benchmark uses the Wan training adapter, its shifted DanceGRPO scheduler, and the registered FlowGRPO loss. It samples the FP32 endpoint chain once per seed, then holds the current policy, old log-probabilities, timesteps and conditioning fixed across storage dtypes. The decoded endpoints return to FP32 for the scheduler and the DiT runs with BF16 weights.
 
@@ -30,7 +30,7 @@ with torch.inference_mode():
 
 ```bash
 for noise in 1.2 0.1; do
-    python scripts/benchmark_wan_replay_precision.py \
+    python tools/wan_replay_precision/benchmark_wan_replay_precision.py \
         --model Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
         --revision 0fad780a534b6463e45facd96134c9f345acfa5b \
         --prompt-embeds wan_prompt_embeds.pt \
