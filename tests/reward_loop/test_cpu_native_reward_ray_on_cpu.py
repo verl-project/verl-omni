@@ -19,6 +19,7 @@ and cannot share a pytest process with other files).
 """
 
 import asyncio
+import dataclasses
 import os
 import time
 from threading import Event
@@ -30,13 +31,17 @@ import ray
 import torch
 import transfer_queue as tq
 from hydra import compose, initialize_config_dir
+from ray.util.placement_group import placement_group
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 from verl import DataProto
 from verl.utils.tensor import tensordict_utils as tu
 
+from tests.reward_loop.test_native_fsdp_integration_on_cpu import config as fsdp_config
+from verl_omni.reward_loop import native_fsdp, reward_loop
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager, OmniRewardLoopWorker
+from verl_omni.reward_loop.reward_model import MultiRewardModelManager
 from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor
 from verl_omni.trainer.diffusion.diffusion_metric_utils import compute_reward_extra_metrics_diffusion
 from verl_omni.trainer.diffusion.v1 import tq_utils
@@ -606,3 +611,99 @@ def test_cpu_phase_cancellation_drains_accepted_samples_before_sleep(tmp_path, m
         torch.testing.assert_close(recovered.batch["rm_scores"], torch.tensor([[1.25], [1.75], [2.25]]))
     finally:
         ray.shutdown()
+
+
+def test_cpu_rank_startup_rollback_and_replica_budget(monkeypatch):
+    class Worker:
+        def __init__(self, *args):
+            if args[0] == "broken" and os.environ.get("RANK") == "1":
+                raise RuntimeError("rank initialization failed")
+
+        def status(self):
+            return ray.get_runtime_context().get_assigned_resources()["CPU"]
+
+        def ready(self):
+            return self.status()
+
+    monkeypatch.setattr(native_fsdp, "PickScoreFSDPRank", Worker)
+    monkeypatch.setattr(reward_loop, "OmniFSDPRewardLoopWorker", Worker)
+    cfg = fsdp_config()
+    cfg.reward.reward_model.enable_resource_pool = False
+    cfg.reward.models.pickscore.placement = {
+        "resource": "cpu",
+        "replica_groups": [[3, 1], [0, 2]],
+        "cpus_per_worker": 2,
+    }
+
+    def make_manager():
+        manager = object.__new__(reward_loop.OmniRewardLoopManager)
+        manager.multi_reward_model_manager = MultiRewardModelManager(cfg)
+        return manager
+
+    manager = make_manager()
+    model = parse_reward_model_config("pickscore", cfg.reward.models.pickscore)
+    spec = manager.multi_reward_model_manager.reward_model_specs["pickscore"]
+
+    @ray.remote(num_cpus=1)
+    class Controller:
+        def check_capacity(self):
+            blocked = make_manager()
+            with pytest.raises(ValueError, match="requires 10 CPUs.*only 9 CPUs are currently available"):
+                blocked._create_fsdp_workers(cfg, spec, model)
+            assert not blocked.multi_reward_model_manager.models["pickscore"].rank_workers
+
+    def wait_for_cpus(expected):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if ray.available_resources().get("CPU", 0) == expected:
+                return
+            time.sleep(0.1)
+        pytest.fail(f"Expected {expected} available CPUs, got {ray.available_resources()}")
+
+    ray.init(address="local", num_cpus=11, num_gpus=0, include_dashboard=False, object_store_memory=128 * 1024**2)
+    try:
+        broken = make_manager()
+        with pytest.raises(ExceptionGroup) as failure:
+            broken._create_fsdp_workers(cfg, spec, dataclasses.replace(model, model_path="broken"))
+        assert isinstance(failure.value.exceptions[0], ray.exceptions.RayActorError)
+        assert "rank initialization failed" in str(failure.value.exceptions[0])
+        failed_ranks = broken.multi_reward_model_manager.models["pickscore"].rank_workers
+        assert len(failed_ranks) == 2
+        for rank in failed_ranks:
+            with pytest.raises(ray.exceptions.ActorDiedError):
+                ray.get(rank.__ray_ready__.remote(), timeout=10)
+        group = placement_group([{"CPU": 1}])
+        ray.get(group.ready(), timeout=30)
+        controller = Controller.remote()
+        ray.get(controller.__ray_ready__.remote(), timeout=30)
+        wait_for_cpus(9)
+        ray.get(controller.check_capacity.remote(), timeout=model.fsdp.timeout)
+        ray.kill(controller)
+        wait_for_cpus(10)
+        facades = manager._create_fsdp_workers(cfg, spec, model)
+        ranks = manager.multi_reward_model_manager.models["pickscore"].rank_workers
+        assert ray.get([actor.status.remote() for actor in ranks], timeout=10) == [2, 2, 2, 2]
+        assert ray.get([actor.ready.remote() for actor in facades], timeout=10) == [1, 1]
+    finally:
+        ray.shutdown()
+
+
+def test_mixed_cpu_fsdp_rejects_before_starting_shared_workers(monkeypatch):
+    cfg = fsdp_config()
+    cfg.reward.reward_model.enable_resource_pool = False
+    cfg.reward.models.pickscore.placement.resource = "cpu"
+    cfg.reward.reward_functions.rule = {"path": "rule", "name": "score"}
+    manager = object.__new__(OmniRewardLoopManager)
+    manager.config = cfg
+    manager.multi_reward_model_manager = MultiRewardModelManager(cfg)
+
+    def unexpected(*args):
+        pytest.fail("Shared reward workers were submitted before checking CPU capacity")
+
+    monkeypatch.setattr(manager, "_create_node_affinity_workers", unexpected)
+    ray.init(address="local", num_cpus=3, num_gpus=0, include_dashboard=False, object_store_memory=128 * 1024**2)
+    group = placement_group([{"CPU": 3}])
+    ray.get(group.ready(), timeout=30)
+
+    with pytest.raises(ValueError, match="requires 3 CPUs.*only 0 CPUs are currently available"):
+        manager._init_reward_loop_workers()

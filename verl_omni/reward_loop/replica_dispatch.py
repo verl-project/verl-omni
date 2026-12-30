@@ -33,7 +33,8 @@ async def dispatch_reward_groups(
     Groups absent from ``batch_sizes`` retain static padded splitting. Other
     groups dispatch at most one microbatch per replica, replenishing on completion.
     Failure or caller cancellation stops new dispatch, but does not cancel an RPC.
-    Media contract errors take precedence over other scoring errors. With
+    Media contract errors take precedence over other scoring errors. An FSDP
+    request rejection takes precedence only if no other scoring error occurred. With
     ``preserve_scoring_error_on_cancel``, group the selected error with caller
     cancellation after all accepted RPCs settle.
     """
@@ -100,6 +101,10 @@ async def dispatch_reward_groups(
             # Remote work can outlive a cancelled await; keep its ownership until completion.
             stopped = True
             cancellation = exc
+    if rpc_owners:
+        from .native_fsdp import NativeFSDPRequestError
+
+        results.sort(key=lambda result: isinstance(result, NativeFSDPRequestError))
     _raise_dispatch_error(results, cancellation, preserve_scoring_error_on_cancel=preserve_scoring_error_on_cancel)
     return {name: values[: len(data)] for name, values in outputs.items()}
 

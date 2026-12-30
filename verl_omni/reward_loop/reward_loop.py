@@ -20,6 +20,7 @@ import numpy as np
 import ray
 import torch
 from omegaconf import open_dict
+from ray._private.state import available_resources_per_node
 from tensordict import TensorDict
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.reward_loop.reward_loop import RewardLoopWorker
@@ -50,6 +51,8 @@ from .reward_model_executor import (
 from .streaming import merge_reward_outputs
 
 logger = logging.getLogger(__name__)
+
+_FSDP_FACADE_CPUS = 1
 
 
 def _validate_named_reward_manager_cls(reward_manager_cls) -> None:
@@ -160,6 +163,20 @@ class OmniFSDPRewardLoopWorker(OmniRewardLoopWorker):
         name = next(iter(specs))
         self.native_reward_executors = {name: NativeFSDPExecutor(self._replica, specs[name].executor_config["model"])}
         self.reward_manager.set_reward_executors({}, self.native_reward_executors)
+
+    async def compute_score_batch(self, data: DataProto) -> list[dict]:
+        from verl_omni.utils.reward_score.image_preference_utils import SingleImageRequiredError
+
+        from .native_fsdp import NativeFSDPRequestError
+
+        try:
+            return await super().compute_score_batch(data)
+        except RuntimeError as error:
+            if not self._replica._closed and isinstance(
+                error.__cause__, NativeFSDPRequestError | SingleImageRequiredError
+            ):
+                raise NativeFSDPRequestError(str(error)) from error
+            raise
 
     def ready(self):
         """Acknowledge successful facade construction."""
@@ -276,19 +293,44 @@ class OmniRewardLoopManager(RewardLoopManager):
                 else:
                     shared_terms[term_name] = term
 
-            if shared_terms:
-                group_config = self._copy_reward_config(shared_terms)
-                workers = self._create_node_affinity_workers(
-                    group_config,
-                    {name: spec for name, spec in specs.items() if spec.backend == "engine"},
-                    "engine_reward_loop_worker",
-                )
-                self._register_worker_group("shared", workers, group_config)
-                if any(specs[name].device_type == "cpu" for name in terms_by_group):
-                    # Start shared actors before native replicas reserve the available CPUs.
-                    ray.get([worker.__ray_ready__.remote() for worker in workers])
+            shared_workers = []
+            cpu_fsdp = None
+            try:
+                if shared_terms:
+                    for name in terms_by_group:
+                        owner = self.multi_reward_model_manager.models[name]
+                        if owner.placement.is_cpu and owner.placement.replica_groups:
+                            self._check_cpu_fsdp_capacity(owner)
+                            cpu_fsdp = owner
+                            break
+                    group_config = self._copy_reward_config(shared_terms)
+                    shared_workers.extend(
+                        self._create_node_affinity_workers(
+                            group_config,
+                            {name: spec for name, spec in specs.items() if spec.backend == "engine"},
+                            "engine_reward_loop_worker",
+                        )
+                    )
+                    self._register_worker_group("shared", shared_workers, group_config)
+                    if any(specs[name].device_type == "cpu" for name in terms_by_group):
+                        # Start shared actors before native replicas reserve the available CPUs.
+                        ray.get(
+                            [worker.__ray_ready__.remote() for worker in shared_workers],
+                            timeout=cpu_fsdp.timeout if cpu_fsdp is not None else None,
+                        )
 
-            self._register_native_worker_groups(terms_by_group, models, specs)
+                self._register_native_worker_groups(terms_by_group, models, specs)
+            except BaseException as startup:
+                if cpu_fsdp is not None and shared_workers:
+                    from .native_fsdp import terminate_ranks
+
+                    try:
+                        terminate_ranks(shared_workers, min(cpu_fsdp.timeout, 10))
+                    except BaseException as cleanup:
+                        raise BaseExceptionGroup(
+                            "FSDP startup and shared worker cleanup failed", [startup, cleanup]
+                        ) from None
+                raise
 
             if not self._reward_worker_groups:
                 raise ValueError("reward.models produced no reward worker groups")
@@ -298,7 +340,7 @@ class OmniRewardLoopManager(RewardLoopManager):
         if specs:
             self._register_worker_group(
                 "shared",
-                self._create_node_affinity_workers(self.config, specs, "reward_loop_worker"),
+                list(self._create_node_affinity_workers(self.config, specs, "reward_loop_worker")),
                 self.config,
             )
             self.reward_loop_workers = self._reward_worker_groups["shared"]
@@ -340,15 +382,13 @@ class OmniRewardLoopManager(RewardLoopManager):
         node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]
         if not node_ids:
             raise ValueError("No alive Ray node with CPU resources is available for reward workers")
-        return [
-            self.reward_loop_workers_class.options(
+        for index in range(config.reward.num_workers):
+            yield self.reward_loop_workers_class.options(
                 name=f"{name_prefix}_{index}",
                 scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                     node_id=node_ids[index % len(node_ids)], soft=True
                 ),
             ).remote(config, self.reward_router_address, specs)
-            for index in range(config.reward.num_workers)
-        ]
 
     def _register_native_worker_groups(self, terms_by_model, models, specs):
         groups = {}
@@ -414,28 +454,48 @@ class OmniRewardLoopManager(RewardLoopManager):
             worker_name_prefix=name_prefix,
         )
 
+    def _check_cpu_fsdp_capacity(self, owner):
+        node_id = ray.get_runtime_context().get_node_id()
+        capacity = available_resources_per_node().get(node_id, {}).get("CPU", 0)
+        placement = owner.placement
+        required = sum(len(group) * placement.cpus_per_worker + _FSDP_FACADE_CPUS for group in placement.replica_groups)
+        if required > capacity:
+            raise ValueError(
+                f"FSDP reward model {owner.name!r} requires {required} CPUs on the controller node "
+                f"for ranks and scoring workers, but only {capacity:g} CPUs are currently available"
+            )
+        return node_id
+
     def _create_fsdp_workers(self, config, spec, model):
         from .native_fsdp import build_replica, resolve_processor_path, validate_executor_config
 
         validate_executor_config(model.executor)
         processor_path = resolve_processor_path(model)
         owner = self.multi_reward_model_manager.models[model.name]
+        facade = ray.remote(OmniFSDPRewardLoopWorker)
+        placement = model.placement
+        if placement.is_cpu:
+            node_id = self._check_cpu_fsdp_capacity(owner)
+            strategy = ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
+            facade = facade.options(num_cpus=_FSDP_FACADE_CPUS, scheduling_strategy=strategy)
         workers = []
         try:
-            for indices in model.placement.replica_groups:
-                replica = build_replica(
-                    self.multi_reward_model_manager.resource_pool,
-                    model.model_path,
-                    processor_path,
-                    timeout=model.fsdp.timeout,
-                    collective_timeout=model.fsdp.collective_timeout,
-                    bundle_indices=indices,
-                    executor_model=model.executor.model,
-                )
-                owner.bind_rank_workers(replica.worker_group.workers)
-                worker = ray.remote(OmniFSDPRewardLoopWorker).remote(
-                    config, {model.name: spec}, replica.worker_group.workers, processor_path, model.fsdp.timeout
-                )
+            for indices in placement.replica_groups:
+                if placement.is_cpu:
+                    ranks = owner.build_cpu_ranks(model, strategy)
+                else:
+                    replica = build_replica(
+                        self.multi_reward_model_manager.resource_pool,
+                        model.model_path,
+                        processor_path,
+                        timeout=model.fsdp.timeout,
+                        collective_timeout=model.fsdp.collective_timeout,
+                        bundle_indices=indices,
+                        executor_model=model.executor.model,
+                    )
+                    ranks = replica.worker_group.workers
+                    owner.bind_rank_workers(ranks)
+                worker = facade.remote(config, {model.name: spec}, ranks, processor_path, model.fsdp.timeout)
                 workers.append(worker)
                 owner.bind_workers(workers)
                 ray.get(worker.ready.remote(), timeout=model.fsdp.timeout)
