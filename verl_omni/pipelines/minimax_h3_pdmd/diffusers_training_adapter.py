@@ -14,6 +14,7 @@
 
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -154,10 +155,13 @@ class MiniMaxH3PDMD(MiniMaxH3FlowGRPO):
             metadata, sp_size=engine.ulysses_sequence_parallel_size, gradient_accumulation_steps=len(batches)
         )
         metrics = defaultdict(list)
+        defer_sync = tu.get_non_tensor_data(data, "use_no_sync_for_gradient_accumulation", default=False)
 
         def backward_batch(forward: Callable) -> None:
             for i, sample in enumerate(prepared):
-                with engine._gradient_sync_context(is_last_micro_batch=i == len(prepared) - 1):
+                is_last = i == len(prepared) - 1
+                sync_ctx = engine._gradient_sync_context(is_last_micro_batch=is_last) if defer_sync else nullcontext()
+                with sync_ctx:
                     loss, stats = loss_function(model_output=forward(engine, sample), data=metadata, dp_group=group)
                     ensure_finite_loss(loss, engine, "Non-finite PDMD loss.")
                     loss.backward()

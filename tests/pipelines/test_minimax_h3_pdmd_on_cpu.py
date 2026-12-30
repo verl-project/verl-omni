@@ -214,16 +214,21 @@ def test_two_critic_updates_then_student_with_frozen_scores(monkeypatch):
     assert len(result["loss"]) == 1
 
 
-def test_multiple_microbatches_report_the_mean_student_loss(monkeypatch):
+@pytest.mark.parametrize("defer_sync", [None, False, True])
+def test_multiple_microbatches_respect_actor_sync_and_report_mean_loss(monkeypatch, defer_sync):
     monkeypatch.setattr(adapter, "get_device_id", lambda: "cpu")
     engine = _Engine()
     config = FSDPDiffusionActorConfig(
         strategy="fsdp2", rollout_n=1, diffusion_loss=DiffusionLossConfig(loss_mode="pdmd")
     )
-    result = MiniMaxH3PDMD.forward_backward_batch(
-        engine, _batch(engine.scheduler, samples=2), partial(diffusion_loss, config)
-    )
-    assert engine.sync == [("fake", False), ("fake", True)] * 2 + [("default", False), ("default", True)]
+    data = _batch(engine.scheduler, samples=2)
+    if defer_sync is not None:
+        tu.assign_non_tensor(data, use_no_sync_for_gradient_accumulation=defer_sync)
+    result = MiniMaxH3PDMD.forward_backward_batch(engine, data, partial(diffusion_loss, config))
+    if defer_sync:
+        assert engine.sync == [("fake", False), ("fake", True)] * 2 + [("default", False), ("default", True)]
+    else:
+        assert engine.sync == []
     metrics = result["metrics"]
     assert len(metrics["pdmd/fake_grad_norm"]) == 2
     assert len(metrics["pdmd/fake_score_loss"]) == 4
