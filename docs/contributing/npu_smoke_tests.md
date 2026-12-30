@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/29/2026.
+Last updated: 12/30/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -312,30 +312,17 @@ Each job requests eight NPUs from the shared `linux-aarch64-a2-8` pool.
 It has a 120-minute timeout, 16 GiB of shared memory, and uses this image:
 
 ```text
-swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-verl-omni-a2:v010-vllm030-omni030
+swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-verl-omni-a2:v012-vllm035-omni035
 ```
 
-The image carries the previous generation of the pinned stack (CANN, torch,
-torch-npu, triton-ascend, editable vllm / vllm-ascend / vllm-omni / verl).
-After checkout, `tests/npu_smoke/sync_npu_stack.sh` reinstalls the pinned
-generation — `.github/*_pin.txt`, the `pyproject.toml` vllm pin, and
-torch-npu/triton-ascend/fla-npu mirroring `docker/Dockerfile.npu` — on top of
-it, so the jobs run the pinned stack even when the registry image for that
-generation has not been rebuilt yet. The sync installs vllm-ascend pure-python
-(`COMPILE_CUSTOM_KERNELS=0`) because the smoke suite runs tiny models through
-the native op path and the full aclnn ops build would cost most of the job
-timeout; the `vllm_ascend_C` module (rollout sleep/wake_up) and the
-`add_rms_norm_bias` aclnn op (the reward-model engine) are still built
-in-job.
-Native builds default to at most eight parallel jobs per CMake invocation,
-bounded by available CPUs and independent of model OpenMP settings.
-Set `CMAKE_BUILD_PARALLEL_LEVEL` to override this build limit.
+The image includes the vLLM stack and compiled Ascend operators. Each job
+checks the installed vLLM version against `pyproject.toml` and the vLLM-Ascend
+and vLLM-Omni source revisions against their pins in `.github/`. When changing
+any of these pins, update the image tag in the same PR.
 
-When the registry image at the current generation exists, the workflow pins
-its tag directly and the sync step is dropped.
-
-The workflow prints CANN details, npu-smi output, relevant Ascend variables,
-and the synced vLLM component versions.
+The workflow installs the pinned verl and TransferQueue, then installs the
+verl-omni checkout in editable mode with `--no-deps` to register its vLLM plugin.
+Model caches remain external to the image.
 
 The FlowGRPO and DanceGRPO end-to-end launchers source CANN and ATB before
 starting the workload:

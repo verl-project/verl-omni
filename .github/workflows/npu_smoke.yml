@@ -123,11 +123,7 @@ jobs:
     runs-on: linux-aarch64-a2-8
     timeout-minutes: 120
     container:
-      # Previous-generation image that exists in the registry; the pinned
-      # stack is synced onto it by tests/npu_smoke/sync_npu_stack.sh.
-      # TODO (mike): flip to the v011-vllm033-omni033 tag once the registry
-      # image is rebuilt from docker/Dockerfile.npu, and drop the sync step.
-      image: swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-verl-omni-a2:v010-vllm030-omni030
+      image: swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-verl-omni-a2:v012-vllm035-omni035
       options: >-
         --shm-size 16g
     env:
@@ -140,8 +136,6 @@ jobs:
         shell: bash
         run: |
           pip install --no-deps --force-reinstall "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
-          # The image ships an older TransferQueue than the pyproject.toml pin (0.1.12),
-          # and --no-deps above skips it.
           pip install "TransferQueue==0.1.12"
       - name: Check NPU and CANN info
         shell: bash
@@ -150,10 +144,33 @@ jobs:
           npu-smi info
           echo "===== Ascend/NPU environment ====="
           env | LC_ALL=C sort | grep -E "(/usr/local/Ascend/|^(ASCEND|ATB|HCCL|NPU|DEVICE_|RANK_TABLE|RAY_EXPERIMENTAL_NOSET_ASCEND))" || true
-      - name: Sync pinned NPU stack onto the base image
+      - name: Check the NPU image pins and install the checkout
         shell: bash
         run: |
-          bash tests/npu_smoke/sync_npu_stack.sh
+          python3 - <<'PY'
+          import subprocess
+          import tomllib
+          from importlib.metadata import version
+          from pathlib import Path
+
+          from packaging.requirements import Requirement
+
+          deps = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+          vllm = next(req for req in map(Requirement, deps) if req.name == "vllm")
+          actual = version("vllm")
+          print(f"vllm {actual}")
+          if actual not in vllm.specifier:
+              raise SystemExit(f"NPU image has vllm {actual}, expected {vllm}")
+
+          for name in ("vllm-ascend", "vllm-omni"):
+              expected = Path(f".github/{name.replace('-', '_')}_pin.txt").read_text().strip()
+              repo = f"/workspace/src/{name}"
+              head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+              print(f"{name} {head}")
+              if head != expected:
+                  raise SystemExit(f"NPU image has {name} {head}, expected {expected}")
+          PY
+          python3 -m pip install --no-deps --no-build-isolation -e .
       # Keep model links outside RUNNER_TEMP because the runner copies it back from the pod.
       - name: Give the job a writable home cache
         shell: bash
