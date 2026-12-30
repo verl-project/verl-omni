@@ -1,6 +1,6 @@
 # True On-Policy for the Qwen3-Omni Thinker
 
-Last updated: 12/24/2026.
+Last updated: 12/29/2026.
 
 With `actor_rollout_ref.model.true_on_policy=true`, the log-probs the vLLM-Omni rollout reports for the Qwen3-Omni thinker are bitwise equal to the log-probs the FSDP actor recomputes for the same tokens with the same weights. PPO's old policy and the sampling policy are then the same distribution, with no numerical gap to correct for.
 
@@ -94,23 +94,23 @@ Not supported:
 
 The cost is on the rollout. vLLM's batch-invariant mode, which `fsdp_config.batch_invariant` turns on for the rollout as well, replaces the cuBLAS GEMMs with a Triton matmul and pads the rows of every expert to 64 in the fused MoE kernel, and the HF-order RMSNorm, rope and routing run as many small unfused kernels. In `thinker_only` mode verl-omni's thinker class runs the projections on cuBLAS again and batches of at most 256 tokens on smaller expert tiles; the other pipeline modes run vLLM-Omni's class.
 
-The numbers below are from the 48-layer thinker on H20 with vLLM 0.33.0, rollout TP=1 and CUDA graphs. Rollout alone on one GPU, 512 tokens per request:
+The numbers below are from the 48-layer thinker on H20 with vLLM 0.35.0, rollout TP=1 and CUDA graphs. With the mode off the rollout runs vLLM's `triton` MoE backend. Rollout alone on one GPU, 512 tokens per request:
 
 | Rollout, tok/s | 32 requests | 128 requests |
 |---|---|---|
-| mode off | 2132 | 5013 |
-| true on-policy, vLLM-Omni's thinker class | 1024 | 3028 |
-| true on-policy, verl-omni's thinker class | 1552 | 4041 |
+| mode off | 2095 | 5111 |
+| true on-policy, vLLM-Omni's thinker class | 1004 | 3094 |
+| true on-policy, verl-omni's thinker class | 1556 | 4150 |
 
-Whole training step on two GPUs, full-parameter with frozen experts, 32 responses per step, `trainer.v1.sampler.poll_interval=0.05`, an actor budget of 8192 tokens per GPU (mode off does not fit next to the rollout at the recipe's 20480), mean of steps 2 to 7. Mode off is `true_on_policy=false` and `batch_invariant=false` with the actor kept on `hub_fa3`. The first and last rows are the mean of two runs, the middle row is one run:
+Whole training step on two GPUs, full-parameter with frozen experts, 32 responses per step, `trainer.v1.sampler.poll_interval=0.05`, mean of steps 2 to 7. Mode off is `true_on_policy=false` and `batch_invariant=false` with the actor kept on `hub_fa3`. The first and last rows are the mean of two runs, the middle row is one run:
 
 | Step, s | 1,024-token responses | natural length, about 105 tokens |
 |---|---|---|
-| mode off | 35.3 | 10.1 |
-| true on-policy, vLLM-Omni's thinker class | 45.9 | 13.7 |
-| true on-policy, verl-omni's thinker class | 36.2 | 10.4 |
+| mode off | 31.1 | 10.6 |
+| true on-policy, vLLM-Omni's thinker class | 40.7 | 12.2 |
+| true on-policy, verl-omni's thinker class | 30.4 | 10.3 |
 
-Generation is still slower than with the mode off, 17.4 s against 12.7 s at 1,024 tokens. The step comes out close because the old log-prob recompute and the update are faster with the mode on, 14.8 s against 18.1 s. Two runs of the same setting differed by up to 2.8 s at 1,024 tokens, so these runs do not separate mode off from verl-omni's class in that column.
+Generation is still slower than with the mode off, 17.4 s against 13.0 s at 1,024 tokens. The old log-prob recompute and the update are faster with the mode on, 9.1 s against 12.9 s. Two runs of the same setting differed by up to 1.5 s, so these runs do not separate mode off from verl-omni's class in either column.
 
 The actor runs the experts twice per MoE layer when it needs gradients, once through `fused_experts` for the output and once through `grouped_mm` for the gradient.
 

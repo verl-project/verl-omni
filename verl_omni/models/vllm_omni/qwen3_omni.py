@@ -65,8 +65,13 @@ def hf_moe_decode_tiles(
     if hidden_states.shape[0] > 256:
         return hf_moe(hidden_states, gate_weight, w13, w2, top_k, norm_topk_prob)
     decode_tiles = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
-    with override_config(decode_tiles):
+    # vLLM's override_config puts the previous tiles back only when its body returns.
+    tiles = override_config(decode_tiles)
+    tiles.__enter__()
+    try:
         return hf_moe(hidden_states, gate_weight, w13, w2, top_k, norm_topk_prob)
+    finally:
+        tiles.__exit__(None, None, None)
 
 
 @hf_moe_decode_tiles.register_fake
@@ -137,5 +142,7 @@ class TrueOnPolicyQwen3OmniMoeThinker(Qwen3OmniMoeThinkerForConditionalGeneratio
         for layer in self.language_model.model.layers:
             use_hf_linear(layer.self_attn.qkv_proj)
             use_hf_linear(layer.self_attn.o_proj)
+            if not isinstance(layer.mlp, HFNumericsSparseMoeBlock):
+                raise ValueError(f"true on-policy needs the hf_numerics MoE block, got {type(layer.mlp).__name__}")
             layer.mlp.__class__ = DecodeTileSparseMoeBlock
         use_hf_linear(self.language_model.lm_head)

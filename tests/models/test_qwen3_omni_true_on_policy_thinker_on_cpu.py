@@ -109,6 +109,22 @@ def test_only_decode_batches_run_the_experts_on_the_decode_tiles(monkeypatch):
     assert get_config() is None
 
 
+def test_the_tiles_are_restored_when_the_experts_raise(monkeypatch):
+    def failing_fused_experts(*args):
+        raise RuntimeError("experts failed")
+
+    monkeypatch.setattr(hf_numerics, "fused_experts", failing_fused_experts)
+    block = _moe_block()
+    experts = block.experts.routed_experts
+
+    with pytest.raises(RuntimeError, match="experts failed"):
+        qwen3_omni.hf_moe_decode_tiles(
+            torch.randn(4, HIDDEN), block.gate.weight, experts.w13_weight, experts.w2_weight, TOP_K, True
+        )
+
+    assert get_config() is None
+
+
 def test_decode_tile_block_computes_what_the_vllm_omni_block_computes(monkeypatch):
     calls = []
 
@@ -147,13 +163,13 @@ def test_decode_tile_block_adds_the_tensor_parallel_partials(monkeypatch):
     assert torch.equal(out, hidden_states * 2 + 1)
 
 
-def test_thinker_swaps_the_projections_and_the_moe_block_of_every_layer(monkeypatch):
+def _stub_stock_thinker(monkeypatch, moe_block) -> None:
     def layer() -> SimpleNamespace:
         return SimpleNamespace(
             self_attn=SimpleNamespace(
                 qkv_proj=_Projection(UnquantizedLinearMethod()), o_proj=_Projection(UnquantizedLinearMethod())
             ),
-            mlp=_moe_block(),
+            mlp=moe_block(),
         )
 
     def stock_init(self, *, vllm_config, prefix=""):
@@ -164,6 +180,10 @@ def test_thinker_swaps_the_projections_and_the_moe_block_of_every_layer(monkeypa
 
     monkeypatch.setattr(Qwen3OmniMoeThinkerForConditionalGeneration, "__init__", stock_init)
 
+
+def test_thinker_swaps_the_projections_and_the_moe_block_of_every_layer(monkeypatch):
+    _stub_stock_thinker(monkeypatch, _moe_block)
+
     thinker = qwen3_omni.TrueOnPolicyQwen3OmniMoeThinker(vllm_config=None)
 
     language_model = thinker.language_model
@@ -172,6 +192,13 @@ def test_thinker_swaps_the_projections_and_the_moe_block_of_every_layer(monkeypa
         assert isinstance(decoder_layer.self_attn.o_proj.quant_method, qwen3_omni.HFLinearMethod)
         assert type(decoder_layer.mlp) is qwen3_omni.DecodeTileSparseMoeBlock
     assert isinstance(language_model.lm_head.quant_method, qwen3_omni.HFEmbeddingMethod)
+
+
+def test_thinker_rejects_a_moe_block_without_hf_numerics(monkeypatch):
+    _stub_stock_thinker(monkeypatch, nn.Identity)
+
+    with pytest.raises(ValueError, match="hf_numerics"):
+        qwen3_omni.TrueOnPolicyQwen3OmniMoeThinker(vllm_config=None)
 
 
 def test_the_arch_the_rollout_adapter_selects_resolves_to_the_thinker():

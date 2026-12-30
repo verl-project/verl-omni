@@ -22,7 +22,7 @@ import sys
 
 import pytest
 import torch
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 from vllm.model_executor.layers.fused_moe import fused_moe
 from vllm_omni.model_executor.models.qwen3_omni.hf_numerics import hf_moe
 
