@@ -14,6 +14,7 @@ This guide explains the test hierarchy for `verl_omni`, starting with L1 CPU tes
   - [Placement](#placement)
   - [CI-Test Tier](#ci-test-tier)
   - [Coverage](#coverage)
+  - [Test Quality and Runtime Budget](#test-quality-and-runtime-budget)
   - [Local Commands](#local-commands)
   - [Adding a New L1 Test](#adding-a-new-l1-test)
 - [Higher Layers](#higher-layers)
@@ -47,7 +48,7 @@ L1 is the current primary CI test layer. Use it for lightweight CPU coverage tha
 
 Use L1 for lightweight coverage of:
 
-- Config defaults, validation, and Hydra composition.
+- Config validation, override precedence, and Hydra composition.
 - Dataset parsing, tensor conversion, collation helpers, and data-source metadata.
 - Reward-score functions and reward managers that run without model inference.
 - Loss functions, advantage computation, registries, and metric utilities.
@@ -107,9 +108,18 @@ L1 reports line and branch coverage for `verl_omni`. The workflow produces:
 - `coverage.xml` for tooling and artifact download.
 - `pytest-coverage.txt` for the GitHub summary and artifact download.
 
-Coverage should help identify untested API surfaces, but avoid adding brittle tests just to raise a number. Prefer tests that describe stable behavior and would catch a real regression.
+Use coverage to spot untested public API surfaces, not to justify low-signal tests (see [Test Quality and Runtime Budget](#test-quality-and-runtime-budget)).
 
 Diff coverage thresholds should be introduced only after the baseline and exception policy are agreed by maintainers. Until then, contributors should use the report to inspect their changed modules.
+
+### Test Quality and Runtime Budget
+
+CPU tests run on matching PRs and pushes (see [ci_cd.md](ci_cd.md) for label, branch, and path triggers), so keep each test high-signal and fast:
+
+- **Public contracts and key branches only:** Test observable behavior, invariants, and meaningful branches that would catch a real regression. Do not add tests for plain dataclass default values, exhaustive per-field invalid-type or boundary matrices (e.g., repeating `None`/`""`/`0`/`-1` across every field), mock-to-mock glue assertions that only verify mock wiring, or high-dimensional Cartesian-product `@pytest.mark.parametrize` grids (use representative combinations or pairwise cases instead).
+- **Per-test latency budget:** Target **< 0.5 s** per CPU test case. Any test exceeding **3 s** should be refactored (smaller inputs, shared fixture, or in-process call) or carry an explicit justification in the test and PR. `--timeout=300` is a hang kill-switch, not a per-test budget; inspect `--durations` before opening a PR.
+- **In-process over cold-start subprocesses:** Do not spawn cold-start Python or real trainer subprocesses (`subprocess`, `Popen`, `bash`) in `*_on_cpu.py` to validate configs or recipes — compose configs in-process with Hydra `compose`. For shell recipes, fast `bash -n` checks or a lightweight stub-trainer `bash` run that captures `argv` and hands overrides to in-process Hydra `compose` are preferred over invoking the real Python trainer. Never stack `@pytest.mark.parametrize` on top of cold-start subprocesses; reserve rare non-parametrized cold-start subprocesses strictly for genuine CLI entrypoints or process/import-isolation checks.
+- **Reuse files and lightweight fixtures:** Extend an existing `tests/<module>/test_*_on_cpu.py` and share lightweight or tiny-model fixtures (module-scoped when read-only) instead of creating duplicate test files or rebuilding synthetic models for small changes.
 
 ### Local Commands
 
@@ -148,12 +158,10 @@ Delete the temporary `pytest.ini` if it is not part of your intended change.
 
 ### Adding a New L1 Test
 
-1. Confirm the behavior can run fully on CPU.
-2. Place the file under the matching `tests/<module>/` directory.
-3. Name the file `test_<behavior>_on_cpu.py`.
-4. Keep fixtures small and deterministic.
-5. Mock model loading and external services.
-6. Run the L1 command above before opening a PR.
+1. Confirm the behavior runs on CPU and fits [Test Quality and Runtime Budget](#test-quality-and-runtime-budget).
+2. Extend an existing `tests/<module>/test_*_on_cpu.py` covering the same surface; otherwise create `tests/<module>/test_<behavior>_on_cpu.py`.
+3. Reuse shared lightweight/tiny fixtures (module-scoped when read-only) and mock model loading and external services.
+4. Run the L1 command above (and check `--durations` on touched files) before opening a PR.
 
 ## Higher Layers
 
