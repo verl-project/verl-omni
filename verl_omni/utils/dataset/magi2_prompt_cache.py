@@ -405,11 +405,25 @@ def _try_pil_image_record(value: Any) -> dict[str, Any] | None:
     image_cls = getattr(pil_image_mod, "Image", None)
     if image_cls is None or not isinstance(value, image_cls):
         return None
+    info = getattr(value, "info", None)
+    has_transparency = isinstance(info, Mapping) and "transparency" in info
+    needs_rgba = value.mode in ("P", "PA") or getattr(value, "palette", None) is not None or has_transparency
+    try:
+        if needs_rgba:
+            decoded = value.convert("RGBA")
+            decoded_mode = decoded.mode
+            pixel_bytes = decoded.tobytes()
+        else:
+            decoded_mode = value.mode
+            pixel_bytes = value.tobytes()
+    except (ValueError, OSError) as exc:
+        raise PromptCacheError(f"Failed to read PIL image pixels: {exc}") from exc
     return {
         "__pil_image__": {
             "mode": value.mode,
+            "decoded_mode": decoded_mode,
             "size": list(value.size),
-            "sha256": _sha256_bytes(value.tobytes()),
+            "sha256": _sha256_bytes(pixel_bytes),
         }
     }
 
@@ -444,11 +458,17 @@ def _normalize_reference_value(value: Any, *, key: str | None = None) -> Any:
 
 def compute_reference_digest(groups: Sequence[Mapping[str, Any]] | None) -> str:
     """Compute a deterministic SHA-256 digest for reference-media group descriptors."""
+    if groups is None:
+        return _sha256_bytes(b"[]")
+    if not isinstance(groups, Sequence) or isinstance(groups, str | bytes | bytearray | memoryview):
+        raise PromptCacheError(f"groups must be a sequence of mappings, got {type(groups).__name__}")
     if not groups:
         return _sha256_bytes(b"[]")
-    if not isinstance(groups, Sequence) or isinstance(groups, str | bytes):
-        raise PromptCacheError(f"groups must be a sequence of mappings, got {type(groups).__name__}")
-    normalized = [_normalize_reference_value(group) for group in groups]
+    normalized: list[dict[str, Any]] = []
+    for idx, group in enumerate(groups):
+        if not isinstance(group, Mapping):
+            raise PromptCacheError(f"groups[{idx}] must be a mapping, got {type(group).__name__}")
+        normalized.append(_normalize_reference_mapping(group))
     try:
         encoded = _canonical_json(normalized).encode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -1073,6 +1093,22 @@ def _is_reclaimable_shard(
     return candidate
 
 
+def _cache_dir_has_existing_content(cache_dir: Path) -> bool:
+    children = list(cache_dir.iterdir())
+    if not children:
+        return False
+    if len(children) == 1:
+        only_child = children[0]
+        if (
+            only_child.name == ENTRIES_DIRNAME
+            and not only_child.is_symlink()
+            and only_child.is_dir()
+            and not any(only_child.iterdir())
+        ):
+            return False
+    return True
+
+
 class PromptEmbeddingCacheWriter:
     """Atomic writer for MAGI-2 offline prompt-embedding caches."""
 
@@ -1095,18 +1131,21 @@ class PromptEmbeddingCacheWriter:
         self._superseded_intra_build: set[str] = set()
         self._entries: dict[str, dict[str, Any]] = {}
         self._finalized = False
+        self._aborted = False
 
-        if self.cache_dir.exists():
-            if any(self.cache_dir.iterdir()) and not overwrite:
-                raise PromptCacheError(
-                    f"Cache directory {self.cache_dir} already exists and is non-empty; pass overwrite=True to replace"
-                )
+        if not overwrite and self.cache_dir.exists() and _cache_dir_has_existing_content(self.cache_dir):
+            raise PromptCacheError(
+                f"Cache directory {self.cache_dir} already exists and is non-empty; pass overwrite=True to replace"
+            )
         (self.cache_dir / ENTRIES_DIRNAME).mkdir(parents=True, exist_ok=True)
 
     def __enter__(self) -> PromptEmbeddingCacheWriter:
         return self
 
     def _cleanup_staged_files(self) -> None:
+        self._aborted = True
+        self._entries.clear()
+        self._superseded_intra_build.clear()
         _unlink_paths_best_effort(self._staged_files)
         self._staged_files.clear()
 
@@ -1131,6 +1170,8 @@ class PromptEmbeddingCacheWriter:
         allow_overwrite_entry: bool = False,
     ) -> dict[str, Any]:
         """Validate and atomically write a single sample shard."""
+        if self._aborted:
+            raise PromptCacheError("Cannot write entries after cache build has been aborted")
         if self._finalized:
             raise PromptCacheError("Cannot write entries after cache has been finalized")
         _validate_non_empty_str(sample_id, "sample_id")
@@ -1244,6 +1285,8 @@ class PromptEmbeddingCacheWriter:
         cache directories.
         """
         manifest_path = self.cache_dir / MANIFEST_FILENAME
+        if self._aborted:
+            raise PromptCacheError("Cannot finalize cache build after it has been aborted")
         if self._finalized:
             return manifest_path
         old_files = _read_referenced_entry_files(manifest_path)

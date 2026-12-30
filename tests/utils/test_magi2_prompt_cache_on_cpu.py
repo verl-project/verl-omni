@@ -1184,3 +1184,168 @@ def test_reference_digest_audio_track_sentinel_and_tilde_expansion(
 
     ref_file.write_bytes(b"frame-v2")
     assert compute_reference_digest([{"image": "~/ref_frame.bin"}]) != tilde_digest_v1
+
+
+def test_aborted_writer_rejects_subsequent_write_and_finalize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()[:2]
+    enc0 = encoder.encode_with_inputs(samples[0].prompt, samples[0].groups)
+    enc1 = encoder.encode_with_inputs(samples[1].prompt, samples[1].groups)
+
+    fresh_dir = tmp_path / "aborted_mid_block"
+    aborted_writer: PromptEmbeddingCacheWriter | None = None
+    with pytest.raises(RuntimeError, match="mid-build failure"):
+        with PromptEmbeddingCacheWriter(fresh_dir, spec) as writer:
+            aborted_writer = writer
+            writer.write_entry(samples[0].sample_id, enc0, prompt=samples[0].prompt)
+            raise RuntimeError("mid-build failure")
+
+    assert aborted_writer is not None
+    assert list((fresh_dir / "entries").iterdir()) == []
+    assert not (fresh_dir / "manifest.json").exists()
+    with pytest.raises(PromptCacheError, match="aborted"):
+        aborted_writer.finalize()
+    with pytest.raises(PromptCacheError, match="aborted"):
+        aborted_writer.write_entry(samples[1].sample_id, enc1, prompt=samples[1].prompt)
+    assert not (fresh_dir / "manifest.json").exists()
+
+    existing_dir = tmp_path / "aborted_implicit_finalize"
+    produce_prompt_embedding_cache(existing_dir, spec, samples[:1], encoder)
+    prior_entries = {p.name for p in (existing_dir / "entries").iterdir()}
+    prior_manifest = json.loads((existing_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    def _fail_write_json(_target: Path, _payload: Any) -> None:
+        raise OSError("disk full")
+
+    failed_finalize_writer: PromptEmbeddingCacheWriter | None = None
+    with monkeypatch.context() as mp:
+        mp.setattr(cache_mod, "_atomic_write_json", _fail_write_json)
+        with pytest.raises(OSError, match="disk full"):
+            with PromptEmbeddingCacheWriter(existing_dir, spec, overwrite=True) as writer:
+                failed_finalize_writer = writer
+                writer.write_entry(samples[1].sample_id, enc1, prompt=samples[1].prompt)
+
+    assert failed_finalize_writer is not None
+    with pytest.raises(PromptCacheError, match="aborted"):
+        failed_finalize_writer.finalize()
+    with pytest.raises(PromptCacheError, match="aborted"):
+        failed_finalize_writer.write_entry(samples[0].sample_id, enc0, prompt=samples[0].prompt)
+
+    assert {p.name for p in (existing_dir / "entries").iterdir()} == prior_entries
+    assert json.loads((existing_dir / "manifest.json").read_text(encoding="utf-8")) == prior_manifest
+    reader = PromptEmbeddingCacheReader.open(existing_dir, spec)
+    assert reader.sample_ids == (samples[0].sample_id,)
+    assert reader.validate_all() == 1
+
+
+def test_pil_image_palette_transparency_and_closed_image() -> None:
+    pil_image = pytest.importorskip("PIL.Image")
+
+    palette_red_green = [255, 0, 0, 0, 255, 0] + [0] * (768 - 6)
+    palette_blue_yellow = [0, 0, 255, 255, 255, 0] + [0] * (768 - 6)
+
+    p_img_a = pil_image.new("P", (2, 2))
+    p_img_a.putdata([0, 1, 0, 1])
+    p_img_a.putpalette(palette_red_green)
+
+    p_img_b = pil_image.new("P", (2, 2))
+    p_img_b.putdata([0, 1, 0, 1])
+    p_img_b.putpalette(palette_blue_yellow)
+
+    assert p_img_a.tobytes() == p_img_b.tobytes()
+    assert compute_reference_digest([{"image": p_img_a}]) != compute_reference_digest([{"image": p_img_b}])
+
+    p_trans_0 = pil_image.new("P", (2, 2))
+    p_trans_0.putdata([0, 1, 0, 1])
+    p_trans_0.putpalette(palette_red_green)
+    p_trans_0.info["transparency"] = 0
+
+    p_trans_1 = pil_image.new("P", (2, 2))
+    p_trans_1.putdata([0, 1, 0, 1])
+    p_trans_1.putpalette(palette_red_green)
+    p_trans_1.info["transparency"] = 1
+
+    assert p_trans_0.tobytes() == p_trans_1.tobytes()
+    assert compute_reference_digest([{"image": p_trans_0}]) != compute_reference_digest([{"image": p_trans_1}])
+    assert compute_reference_digest([{"image": p_trans_0}]) != compute_reference_digest([{"image": p_img_a}])
+
+    closed_rgb = pil_image.new("RGB", (4, 4), color=(10, 20, 30))
+    closed_rgb.close()
+    with pytest.raises(PromptCacheError, match="PIL image"):
+        compute_reference_digest([{"image": closed_rgb}])
+
+    closed_palette = pil_image.new("P", (2, 2))
+    closed_palette.putpalette(palette_red_green)
+    closed_palette.close()
+    with pytest.raises(PromptCacheError, match="PIL image"):
+        compute_reference_digest([{"image": closed_palette}])
+
+
+def test_fresh_build_retry_allows_empty_entries_dir_without_overwrite(tmp_path: Path) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()[:1]
+    enc0 = encoder.encode_with_inputs(samples[0].prompt, samples[0].groups)
+    fresh_dir = tmp_path / "retry_cache"
+
+    with pytest.raises(RuntimeError, match="transient error"):
+        with PromptEmbeddingCacheWriter(fresh_dir, spec, overwrite=False) as writer:
+            writer.write_entry(samples[0].sample_id, enc0, prompt=samples[0].prompt)
+            raise RuntimeError("transient error")
+
+    assert (fresh_dir / "entries").is_dir()
+    assert list((fresh_dir / "entries").iterdir()) == []
+    assert not (fresh_dir / "manifest.json").exists()
+
+    with PromptEmbeddingCacheWriter(fresh_dir, spec, overwrite=False) as retry_writer:
+        retry_writer.write_entry(samples[0].sample_id, enc0, prompt=samples[0].prompt)
+
+    reader = PromptEmbeddingCacheReader.open(fresh_dir, spec)
+    assert reader.validate_all() == 1
+
+    non_empty_entries_dir = tmp_path / "non_empty_entries"
+    (non_empty_entries_dir / "entries").mkdir(parents=True)
+    (non_empty_entries_dir / "entries" / "stray.safetensors").write_bytes(b"data")
+    with pytest.raises(PromptCacheError, match="non-empty"):
+        PromptEmbeddingCacheWriter(non_empty_entries_dir, spec, overwrite=False)
+
+    extra_file_dir = tmp_path / "extra_file_dir"
+    (extra_file_dir / "entries").mkdir(parents=True)
+    (extra_file_dir / "stray.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(PromptCacheError, match="non-empty"):
+        PromptEmbeddingCacheWriter(extra_file_dir, spec, overwrite=False)
+
+
+def test_compute_reference_digest_top_level_validation() -> None:
+    empty_digest = compute_reference_digest(None)
+    assert compute_reference_digest([]) == empty_digest
+    assert compute_reference_digest(()) == empty_digest
+
+    for bad_groups in (
+        "",
+        "abc",
+        b"",
+        b"abc",
+        bytearray(),
+        bytearray(b"abc"),
+        memoryview(b""),
+        memoryview(b"abc"),
+        {},
+        {"image": "a.png"},
+        42,
+    ):
+        with pytest.raises(PromptCacheError, match="sequence of mappings"):
+            compute_reference_digest(bad_groups)  # type: ignore[arg-type]
+
+    for bad_element_groups in (
+        ["not-a-mapping"],
+        [123],
+        [{"image": "a.png"}, "not-a-mapping"],
+        [[{"image": "a.png"}]],
+    ):
+        with pytest.raises(PromptCacheError, match="must be a mapping"):
+            compute_reference_digest(bad_element_groups)  # type: ignore[arg-type]
