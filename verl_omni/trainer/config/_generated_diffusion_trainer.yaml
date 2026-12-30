@@ -776,6 +776,7 @@ trainer:
   reuse_proximal_anchor: false
   v1:
     worker_side_trajectory: false
+    index_trajectory_endpoints: false
     trajectory_cache_max_bytes: 0
     watchdog:
       enabled: false
