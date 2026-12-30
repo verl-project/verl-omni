@@ -66,7 +66,6 @@ from verl_omni.protocol.rollout_media import (
     validate_previews,
     validate_visual_media_batch_rank,
 )
-from verl_omni.trainer.config.algorithm import skip_old_log_prob
 from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY, get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_data_metrics_diffusion,
@@ -79,6 +78,7 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     extract_reward,
     old_policy_decay,
     reuse_proximal_anchor,
+    skip_old_log_prob,
     track_nonfinite_grad_streak,
 )
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (

@@ -401,7 +401,7 @@ def test_partial_flush_at_stream_end_raises(monkeypatch):
 
 
 def test_delta_apply_rejects_fused_moe_rollout(monkeypatch):
-    from verl_omni.workers.rollout.vllm import utils as rollout_utils
+    from verl_omni.workers.rollout.vllm.utils import colocate as rollout_utils
     from verl_omni.workers.rollout.vllm.utils import npu
 
     monkeypatch.setattr(npu, "_is_npu_platform", lambda: False)

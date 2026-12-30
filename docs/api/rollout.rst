@@ -83,5 +83,5 @@ vLLM-Omni Utilities
 .. autoclass:: verl_omni.workers.rollout.vllm.utils.omni.VLLMOmniHijack
    :members:
 
-.. autoclass:: verl_omni.workers.rollout.vllm.utils.vLLMOmniColocateWorkerExtension
+.. autoclass:: verl_omni.workers.rollout.vllm.utils.colocate.vLLMOmniColocateWorkerExtension
    :members: update_weights_from_ipc

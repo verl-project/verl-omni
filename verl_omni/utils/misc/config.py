@@ -613,7 +613,7 @@ def _validate_composite_v1_topology(config: Any) -> None:
 
 def _validate_composite_v1_joint_stage_skip(config: Any) -> None:
     """Reject skips that leave AR rows or the AR/DiT engine stage unrestored."""
-    from verl_omni.trainer.config.algorithm import skip_old_log_prob
+    from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
 
     if bool(_select(config, "skip.rollout_tq.enable", False)):
         raise ValueError(

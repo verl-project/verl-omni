@@ -704,7 +704,7 @@ A diffusion rollout still uses old LoRA weights after an update
   checkpoint engine's `send_weights`; the rollout then calls
   `async_send_weights` from `ServerAdapter.update_weights`. Sample that engine
   payload as its own hop. The receiver is the bucket callback in
-  [`vLLMOmniColocateWorkerExtension.update_weights_from_ipc`](../../verl_omni/workers/rollout/vllm/utils/__init__.py).
+  [`vLLMOmniColocateWorkerExtension.update_weights_from_ipc`](../../verl_omni/workers/rollout/vllm/utils/colocate.py).
   Those hops carry the exported A values. After the receiver callback,
   `add_lora` may rename or reorder tensors, and it folds `alpha / rank`
   into B when that ratio is not 1. The active A slot matches that post-map

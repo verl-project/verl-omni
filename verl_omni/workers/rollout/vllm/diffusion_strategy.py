@@ -224,7 +224,7 @@ class DiffusionStrategy(OmniStrategyBase):
     def worker_extension_cls(self, device_type: str) -> str:
         if device_type == "npu":
             return "verl_omni.workers.rollout.vllm.utils.npu.vLLMOmniNPUColocateWorkerExtension"
-        return "verl_omni.workers.rollout.vllm.utils.vLLMOmniColocateWorkerExtension"
+        return "verl_omni.workers.rollout.vllm.utils.colocate.vLLMOmniColocateWorkerExtension"
 
     def validate_configs(self) -> None:
         """Refuse expert parallelism the diffusion rollout cannot honor.

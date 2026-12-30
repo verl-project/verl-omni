@@ -25,10 +25,10 @@ from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
 from verl_omni.trainer import main_omni
 from verl_omni.utils.misc.config import export_full_determinism_env
-from verl_omni.workers.rollout.vllm import utils as worker_utils
 from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
 from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
 from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.utils import colocate as worker_utils
 from verl_omni.workers.rollout.vllm.utils import vLLMOmniColocateWorkerExtension
 from verl_omni.workers.rollout.vllm.utils.npu import vLLMOmniNPUColocateWorkerExtension
 

@@ -31,7 +31,7 @@ class _ACLGraphWrapper:
 
 def _patch_calls(monkeypatch):
     """Point the rollout utils at a recording patch fn and a 1-class whitelist."""
-    import verl_omni.workers.rollout.vllm.utils as rollout_utils
+    import verl_omni.workers.rollout.vllm.utils.colocate as rollout_utils
 
     calls = []
 
@@ -63,7 +63,7 @@ def test_supported_moe_models_registers_qwen3_omni_but_not_minicpm():
     from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni_llm as minicpm
     from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni
 
-    import verl_omni.workers.rollout.vllm.utils as rollout_utils
+    import verl_omni.workers.rollout.vllm.utils.colocate as rollout_utils
 
     assert qwen3_omni.Qwen3OmniMoeForConditionalGeneration in rollout_utils.SUPPORTED_MOE_MODELS
     assert minicpm.MiniCPMO45OmniLLMForConditionalGeneration not in rollout_utils.SUPPORTED_MOE_MODELS

@@ -60,7 +60,6 @@ from verl_omni.protocol.rollout_media import (
     validate_visual_media_batch_rank,
 )
 from verl_omni.trainer.config import DiffusionAlgoConfig
-from verl_omni.trainer.config.algorithm import skip_old_log_prob
 from verl_omni.trainer.diffusion.diffusion_algos import (
     ESTIMATOR_FIELDS_REGISTRY,
     compute_flow_grpo_outcome_advantage,
@@ -78,6 +77,7 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     _to_diffusion_worker_tensordict,
     extract_reward,
     old_policy_decay,
+    skip_old_log_prob,
     track_nonfinite_grad_streak,
 )
 from verl_omni.trainer.diffusion.rollout_correction import (

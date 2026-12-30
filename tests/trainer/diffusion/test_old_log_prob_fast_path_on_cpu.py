@@ -25,8 +25,8 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
-from verl_omni.trainer.config.algorithm import skip_old_log_prob
 from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
 from verl_omni.workers.utils.losses import diffusion_loss
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
