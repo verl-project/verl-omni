@@ -17,18 +17,15 @@
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import swanlab
 import torch
+import wandb
+from omegaconf import OmegaConf
 from PIL import Image
+from verl.utils.logger.tracking import Tracking, ValidationGenerationsLogger
 
-pytest.importorskip("diffusers")
-wandb = pytest.importorskip("wandb")
-from omegaconf import OmegaConf  # noqa: E402  (after importorskip guards)
-from verl.utils.logger.tracking import Tracking, ValidationGenerationsLogger  # noqa: E402
-
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec  # noqa: E402
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer  # noqa: E402
+from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
 
 
 class _RecordingValLogger:

@@ -30,10 +30,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-# ``export_to_video`` (and its ffmpeg backend) is only needed for the video
-# branch; skip the whole module rather than hard-fail where it is absent.
-pytest.importorskip("diffusers")
-
 import verl_omni.trainer.diffusion.ray_diffusion_trainer as ray_diffusion_trainer
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
 

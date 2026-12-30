@@ -20,16 +20,13 @@ from contextlib import nullcontext
 
 import pytest
 import torch
+from veomni import lora as veomni_lora
+from veomni.arguments import MixedPrecisionConfig, OpsImplementationConfig
+from veomni.distributed.offloading import custom_save_on_cpu
 
-# Optional dependency: skip locally when veomni is not installed.
-pytest.importorskip("veomni")
 import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl
 from tests.workers.veomni_lora_helpers import make_veomni_engine
 from verl_omni.workers.config import VeOmniDiffusionEngineConfig, VeOmniDiffusionOptimizerConfig
-
-veomni_lora = pytest.importorskip("veomni.lora")
-from veomni.arguments import MixedPrecisionConfig, OpsImplementationConfig  # noqa: E402
-from veomni.distributed.offloading import custom_save_on_cpu  # noqa: E402
 
 
 class _Block(torch.nn.Module):
@@ -222,7 +219,6 @@ def _check_colocated_engines_keep_their_own_topology(rank, directory, rendezvous
         torch.distributed.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires the CPU Gloo backend")
 def test_colocated_engines_keep_their_own_topology(tmp_path):
     """A reference engine built first must not hand its FSDP layout to the actor."""
     (tmp_path / "transformer").mkdir()

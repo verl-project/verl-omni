@@ -14,7 +14,6 @@
 
 import os
 
-import pytest
 import ray
 import torch
 from hydra import compose, initialize_config_dir
@@ -123,8 +122,9 @@ def _build_deterministic_reward_config(seed: int, num_replicas: int = 1):
     rollout_model_name = ROLLOUT_MODEL_PATH
     reward_model_name = REWARD_MODEL_PATH
     reward_model_gpus, tp_size = resolve_reward_loop_gpu_topology()
-    if num_replicas > reward_model_gpus:
-        pytest.skip(f"Need >= {num_replicas} GPUs for {num_replicas} replicas, got {reward_model_gpus}")
+    assert num_replicas <= reward_model_gpus, (
+        f"Need >= {num_replicas} GPUs for {num_replicas} replicas, got {reward_model_gpus}"
+    )
     if num_replicas > 1:
         tp_size = 1
         reward_model_gpus = num_replicas

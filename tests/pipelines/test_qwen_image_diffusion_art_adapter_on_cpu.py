@@ -22,12 +22,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import vllm_omni  # noqa: F401  (populates the pipeline registry)
 
-pytest.importorskip("vllm_omni")
-
-from verl_omni.pipelines.model_base import VllmOmniPipelineBase  # noqa: E402
-from verl_omni.pipelines.qwen_image_diffusion_art import QwenImageDiffusionARTPipeline  # noqa: E402
-from verl_omni.pipelines.qwen_image_flow_grpo import QwenImagePipelineWithLogProb  # noqa: E402
+from verl_omni.pipelines.model_base import VllmOmniPipelineBase
+from verl_omni.pipelines.qwen_image_diffusion_art import QwenImageDiffusionARTPipeline
+from verl_omni.pipelines.qwen_image_flow_grpo import QwenImagePipelineWithLogProb
 
 
 def test_registered_and_inherits_output_construction():

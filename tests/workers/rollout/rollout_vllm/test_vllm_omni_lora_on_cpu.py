@@ -59,18 +59,12 @@ def test_is_moe_engine_matches_only_whitelisted_outer_classes(monkeypatch):
 def test_supported_moe_models_registers_qwen3_omni_but_not_minicpm():
     # The production whitelist is keyed on the real engine classes: the
     # Qwen3-Omni thinker must be covered, the dense MiniCPM-o thinker must not.
-    import pytest
+
+    from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni_llm as minicpm
+    from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni
 
     import verl_omni.workers.rollout.vllm_rollout.utils as rollout_utils
 
-    qwen3_omni = pytest.importorskip(
-        "vllm_omni.model_executor.models.qwen3_omni.qwen3_omni",
-        reason="vllm-omni build without the qwen3_omni module",
-    )
-    minicpm = pytest.importorskip(
-        "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm",
-        reason="vllm-omni build without the minicpmo_4_5 module",
-    )
     assert qwen3_omni.Qwen3OmniMoeForConditionalGeneration in rollout_utils.SUPPORTED_MOE_MODELS
     assert minicpm.MiniCPMO45OmniLLMForConditionalGeneration not in rollout_utils.SUPPORTED_MOE_MODELS
 

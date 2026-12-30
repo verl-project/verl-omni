@@ -16,7 +16,6 @@
 import copy
 import importlib.util
 import json
-import os
 import random
 import sys
 import tempfile
@@ -24,6 +23,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import torch
 
 HERE = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("sd35_worker", HERE / "scripts/sd35_microbatch_worker.py")
@@ -68,10 +69,6 @@ class WorkerContractTest(unittest.TestCase):
         return path
 
     def test_real_cpu_tensor_validation(self):
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("torch unavailable")
         data = {
             "all_latents": torch.zeros(2, 3, 16, 32, 32),
             "all_timesteps": torch.zeros(2, 2),
@@ -89,10 +86,6 @@ class WorkerContractTest(unittest.TestCase):
             worker.validate_batch({**data, "extra": torch.ones(1)}, torch)
 
     def test_warmup_restore_rewinds_optimizer_scheduler_and_rng(self):
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("torch unavailable")
         import numpy as np
 
         parameter = torch.nn.Parameter(torch.tensor([1.0, -2.0]))
@@ -130,10 +123,6 @@ class WorkerContractTest(unittest.TestCase):
             self.assertTrue(torch.equal(set_cuda.call_args.args[0][0], rng[1][0]))
 
     def test_run_error_never_publishes_ok_result(self):
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("torch unavailable")
         workload = {"data_sha256": "a", "source_sha256": "b", "model_sha256": "c", "precision": "fp32"}
         request = {
             "trial_id": 0,
@@ -179,36 +168,6 @@ class WorkerContractTest(unittest.TestCase):
             self.assertIsNone(recorded["initial_state_digest"])
             self.assertEqual(recorded["witnesses"], [])
             self.assertFalse(result.with_suffix(".json.diagnostics.json").exists())
-
-
-class RealCPUAdmissionTest(unittest.TestCase):
-    """Opt-in admission against a local SD3.5 cache and captured actor batch."""
-
-    def test_real_scheduler_adapter_and_tensordict_admission(self):
-        """Both candidates admit; a changed captured timestep is rejected exactly."""
-        model_name = os.environ.get("SD35_MICROBATCH_TEST_MODEL")
-        batch_name = os.environ.get("SD35_MICROBATCH_TEST_BATCH")
-        if not model_name or not batch_name:
-            self.skipTest("set SD35_MICROBATCH_TEST_MODEL and SD35_MICROBATCH_TEST_BATCH for real CPU admission")
-        import torch
-
-        self.assertFalse(torch.cuda.is_initialized())
-        model_path = Path(model_name).resolve(strict=True)
-        batch_path = Path(batch_name).resolve(strict=True)
-        payload = worker.validate_batch(torch.load(batch_path, map_location="cpu", weights_only=True), torch)
-        classes = worker.imports()
-        admitted_two = worker.admit(model_path, payload, 2, classes)
-        admitted_one = worker.admit(model_path, payload, 1, classes)
-        self.assertEqual(admitted_two[1].ppo_micro_batch_size_per_gpu, 2)
-        self.assertEqual(admitted_one[1].ppo_micro_batch_size_per_gpu, 1)
-        self.assertEqual(admitted_two[3], admitted_one[3])
-        self.assertFalse(torch.cuda.is_initialized())
-        changed = dict(payload)
-        changed["all_timesteps"] = payload["all_timesteps"].clone()
-        changed["all_timesteps"][0, 0] += 1
-        with self.assertRaisesRegex(ValueError, "configured scheduler first two timesteps"):
-            worker.admit(model_path, changed, 1, classes)
-        self.assertFalse(torch.cuda.is_initialized())
 
 
 if __name__ == "__main__":

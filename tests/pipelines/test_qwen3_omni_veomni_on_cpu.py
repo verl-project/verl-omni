@@ -185,7 +185,6 @@ def test_map_qwen3_omni_moe_param_accepts_single_row_slot_probe():
 
 
 def test_standalone_thinker_forward_is_causal_on_cpu():
-    pytest.importorskip("veomni")
     from veomni.models.transformers.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
     from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerTextModel
 
