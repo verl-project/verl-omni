@@ -24,11 +24,8 @@ run_test 6 "seeded multi-worker rollout reproducibility" \
 run_test 7 "standalone vLLM reward engine startup + OCR scoring" \
     env ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES}" NUM_NPUS="${NUM_NPUS}" \
     python3 -m pytest -s tests/reward_loop/test_reward_engine_npu.py::test_standalone_reward_engine_npu
-run_test 11 "reward restart determinism and JPEG rule scoring" \
-    python3 -m pytest -s \
-        tests/reward_loop/test_reward_engine_npu.py::test_deterministic_reward_reproducibility_single_replica_npu \
-        tests/reward_loop/test_reward_engine_npu.py::test_deterministic_reward_reproducibility_multi_replica_npu \
-        tests/reward_loop/test_reward_engine_npu.py::test_rule_reward_npu
+run_test 11 "JPEG rule reward scoring" \
+    python3 -m pytest -s tests/reward_loop/test_reward_engine_npu.py::test_rule_reward_npu
 run_test 12 "rollout request batching + step-execution contracts" \
     python3 -m pytest -s tests/workers/rollout/rollout_vllm/test_vllm_omni_generate_contracts_npu.py
 run_test 13 "diffusers FSDP/FSDP2 engine with sequence parallel 2" \

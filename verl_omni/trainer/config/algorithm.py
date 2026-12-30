@@ -30,7 +30,7 @@ class DiffusionAlgoConfig(BaseConfig):
     """Diffusion-specific algorithm config."""
 
     trainer_type: str = "policy_gradient"
-    # Distillation method when trainer_type="distillation"; only "tdm" is implemented.
+    # Distillation method when trainer_type="distillation".
     distillation_method: str = "tdm"
     sample_source: str = "online"
     adv_estimator: str = "flow_grpo"
@@ -58,7 +58,7 @@ class DiffusionAlgoConfig(BaseConfig):
         valid_trainer_types = {"policy_gradient", "composite_policy_gradient", "direct_preference", "distillation"}
         if self.trainer_type not in valid_trainer_types:
             raise ValueError(f"Invalid trainer_type: {self.trainer_type}. Must be one of {sorted(valid_trainer_types)}")
-        valid_distillation_methods = {"tdm"}
+        valid_distillation_methods = {"tdm", "pdmd"}
         if self.distillation_method not in valid_distillation_methods:
             raise ValueError(
                 f"Invalid distillation_method: {self.distillation_method}. "

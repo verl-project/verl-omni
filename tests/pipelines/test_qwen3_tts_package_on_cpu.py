@@ -127,10 +127,7 @@ def test_smoke_tiny_model_mrope_section_matches_head_dimension():
 
 
 def test_qwen_tts_registers_and_runs_without_a_transformers_compatibility_layer(monkeypatch):
-    transformers = pytest.importorskip("transformers")
-    if importlib.util.find_spec("qwen_tts") is None:
-        pytest.skip("qwen-tts is an optional dependency")
-
+    import transformers
     from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSConfig
     from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
     from transformers import AutoConfig, AutoModelForTextToWaveform
@@ -200,8 +197,6 @@ def test_qwen_tts_registers_and_runs_without_a_transformers_compatibility_layer(
 
 @pytest.mark.parametrize("num_samples", [1, 3])
 def test_packed_actor_logits_match_per_sample_forwards(tmp_path, num_samples):
-    if importlib.util.find_spec("qwen_tts") is None:
-        pytest.skip("qwen-tts is an optional dependency")
     from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
 
     from verl_omni.pipelines.qwen3_tts.talker_training_adapter import Qwen3TTSTalkerAdapter

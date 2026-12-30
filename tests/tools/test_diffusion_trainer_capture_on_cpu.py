@@ -26,8 +26,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
-
-torch = pytest.importorskip("torch")
+import torch
 
 SOURCE = Path(__file__).resolve().parents[2] / "verl_omni" / "tools" / "consistency_capture.py"
 
@@ -276,8 +275,6 @@ def test_sigma_units_are_not_inferred_from_scheduler_class(hooks, monkeypatch, u
 
 
 def test_registered_sd3_and_bagel_timestep_contracts(monkeypatch):
-    if importlib.util.find_spec("verl") is None:
-        pytest.skip("optional verl package is unavailable")
     from verl_omni.pipelines.bagel_flow_grpo.common import setup_bagel_sigmas
     from verl_omni.pipelines.model_base import DiffusionModelBase
     from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
@@ -416,8 +413,6 @@ def test_capture_root_rejects_symlinked_parent_before_write(hooks, monkeypatch, 
 
 
 def test_native_dataproto_to_tensordict_metadata_transport():
-    if importlib.util.find_spec("verl") is None:
-        pytest.skip("optional verl package is unavailable")
     from verl import DataProto
     from verl.utils.tensor import tensordict_utils as tu
 

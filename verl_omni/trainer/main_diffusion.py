@@ -222,7 +222,7 @@ def _get_trainer_cls(config):
     if trainer_type == "distillation":
         raise NotImplementedError(
             "algorithm.trainer_type=distillation runs on the v1 trainer; launch "
-            "`python -m verl_omni.trainer.main_diffusion_v1` with algorithm.distillation_method=tdm."
+            "`python -m verl_omni.trainer.main_diffusion_v1` with algorithm.distillation_method=tdm or pdmd."
         )
     raise ValueError(
         f"Unsupported diffusion trainer_type {trainer_type!r}. Expected one of: "

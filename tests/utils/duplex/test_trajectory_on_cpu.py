@@ -26,7 +26,7 @@ from tests.utils.duplex._duplex_fixtures import (
     reemit_variant_wires,
     spoken_unit,
 )
-from verl_omni.utils.duplex.records import ACTION_REEMIT, RecordSetError
+from verl_omni.utils.duplex.records import ACTION_REEMIT, PartialCaptureError, RecordSetError
 from verl_omni.utils.duplex.trajectory import (
     AXIS_INTERRUPTION,
     AXIS_PAUSE,
@@ -524,6 +524,44 @@ def test_assemble_surfaces_a_malformed_wire_payload_as_a_record_set_error():
         )
 
 
+def test_record_set_offsets_are_checked_before_the_decoder_sizes_model_actions_from_them(monkeypatch):
+    # The pinned decoder fills a default model_actions from the raw unit_offsets
+    # differences before validate_record_sets() runs, so an oversized gap would
+    # allocate first and fail afterwards, if at all. The offsets are checked first.
+    from verl_omni.utils.duplex import trajectory as trajectory_module
+
+    reached: list = []
+
+    def _decoder(payload):
+        reached.append(payload["unit_offsets"])
+        raise AssertionError("the decoder ran on an oversized offset gap")
+
+    monkeypatch.setattr(trajectory_module.DuplexActionRecordSet, "from_wire", staticmethod(_decoder))
+    wire = record_set_wire(units=[listen_unit(), spoken_unit()])
+    wire["unit_offsets"] = [0, 10**12]
+    with pytest.raises(RecordSetError, match="unit_offsets.*from 0 to the token count 6"):
+        trajectory_module._record_set_from_wire(wire, "duplex-abc")
+    assert reached == []
+
+
+@pytest.mark.parametrize(
+    "unit_offsets",
+    [
+        pytest.param([0, 7], id="gap-past-the-tokens"),
+        pytest.param([0, 4, 2], id="not-increasing"),
+        pytest.param([1, 6], id="not-from-zero"),
+        pytest.param([0, "x"], id="not-integers"),
+    ],
+)
+def test_record_set_offsets_must_run_from_zero_to_the_token_count(unit_offsets):
+    from verl_omni.utils.duplex import trajectory as trajectory_module
+
+    wire = record_set_wire(units=[listen_unit(), spoken_unit()])  # six tokens
+    wire["unit_offsets"] = unit_offsets
+    with pytest.raises(RecordSetError, match="unit_offsets"):
+        trajectory_module._record_set_from_wire(wire, "duplex-abc")
+
+
 def test_unit_decisions_number_units_across_scopes_like_the_flat_stream():
     trajectory = DuplexTrajectory.assemble(
         session_id="duplex-abc",
@@ -590,3 +628,26 @@ def test_reanchor_interruption_rejects_a_closing_chunk_before_the_first_speech_c
     # One speech-carrying chunk closing the clip: onset at its start, end at its audio end.
     same = _reanchor(trajectory, speech_chunk_start_index=2, speech_chunk_end_index=2)
     assert same.event.interrupt_speech_end_s - same.event.interrupt_speech_onset_s == pytest.approx(1.0)
+
+
+def test_reanchor_interruption_treats_an_uncaptured_speech_tail_as_a_partial_capture():
+    # Five fed chunks for four client units: the close-flush tail assemble
+    # tolerates. When the driver's closing index names that fifth chunk the
+    # capture, not the driver, is short, so the error is the retryable one.
+    trajectory = DuplexTrajectory.assemble(
+        session_id="duplex-abc",
+        seed=7,
+        event=_interruption_event(),
+        record_set_wires=listening_then_speaking_wires(),
+        client_audio_chunks=_chunks(5),
+    )
+    with pytest.raises(PartialCaptureError, match="index 5 names a fed chunk the capture omitted"):
+        _reanchor(trajectory, speech_chunk_start_index=4, speech_chunk_end_index=5)
+    # An index beyond the fed chunks is still the driver's contract error, never a retry.
+    with pytest.raises(ValueError, match="index 6 outside the 5 fed chunks") as info:
+        _reanchor(trajectory, speech_chunk_start_index=4, speech_chunk_end_index=6)
+    assert not isinstance(info.value, PartialCaptureError)
+    # Anchors on captured chunks place as before; the uncaptured tail invents no interval.
+    anchored = _reanchor(trajectory, speech_chunk_start_index=3, speech_chunk_end_index=4)
+    assert anchored.event.interrupt_speech_onset_s == pytest.approx(2.0)
+    assert anchored.event.interrupt_speech_end_s == pytest.approx(4.0)
