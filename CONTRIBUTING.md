@@ -71,7 +71,8 @@ If possible, please add CI test(s) for your new feature:
    `tests/gpu_smoke/run_gpu_smoke_*.sh` (GPU) or
    `tests/npu_smoke/run_npu_smoke_{core,e2e}.sh` (NPU), and extend the
    GPU group patterns in
-   `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed
+   `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed — a pattern acts only
+   on paths inside `gpu_smoke.yml`'s `paths:` filter
    (see [GPU smoke tests](docs/contributing/gpu_smoke_tests.md) and
    [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Do not edit
    `.github/workflows/` — CI infrastructure changes need maintainer approval.
