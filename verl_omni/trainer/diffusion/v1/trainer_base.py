@@ -19,7 +19,6 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from functools import cached_property
 from numbers import Integral
 from pprint import pprint
@@ -59,7 +58,6 @@ from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.composite_agent_loop_tq import composite_ar_partition, composite_ar_row_keys
 from verl_omni.pipelines.rollout_media import (
-    MediaArtifact,
     previews_from_batch,
     resolve_batch_media_kind,
     resolve_is_video,
@@ -104,6 +102,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
+from verl_omni.trainer.utils.media_storage import pack_cpu_media
 from verl_omni.trainer.utils.perf_profiler_trigger import (
     PerfProfilerTriggerController,
     ProfileWindowMixin,
@@ -159,19 +158,6 @@ def get_diffusion_trainer_cls(name: str):
     except KeyError:
         available = ", ".join(sorted(DIFFUSION_TRAINER_REGISTRY)) or "<none>"
         raise ValueError(f"Unknown diffusion trainer '{name}'. Available: {available}.") from None
-
-
-def _copy_media_to_cpu(value):
-    """Return an independent CPU snapshot safe for background media export."""
-    if isinstance(value, torch.Tensor):
-        return value.detach().to(device="cpu", copy=True)
-    if isinstance(value, MediaArtifact):
-        return replace(value, data=_copy_media_to_cpu(value.data))
-    if isinstance(value, list):
-        return [_copy_media_to_cpu(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_copy_media_to_cpu(item) for item in value)
-    return value
 
 
 class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
@@ -2295,10 +2281,9 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 outputs = outputs[:retained_count]
             max_samples = None
         global_step = self.global_steps
-        outputs_to_dump = None if previews is not None else _copy_media_to_cpu(outputs)
-        audios_to_dump = _copy_media_to_cpu(audios)
-        audio_sample_rates_to_dump = _copy_media_to_cpu(audio_sample_rates)
-        previews_to_dump = _copy_media_to_cpu(previews)
+        outputs_to_dump, audios_to_dump, audio_sample_rates_to_dump, previews_to_dump = pack_cpu_media(
+            outputs if previews is None else None, audios, audio_sample_rates, previews
+        )
         future = self._dump_executor.submit(
             dump_generations,
             global_step,
