@@ -87,7 +87,8 @@ def restore_trajectory_endpoints(batch: TensorDict, fields: list[str] | None) ->
 
     endpoints = batch.pop(_ENDPOINTS)
     batch.pop(_INDICES)
-    batch.pop(_STEP_IDS, None)
+    if fields is None or _STEP_IDS not in fields:
+        batch.pop(_STEP_IDS, None)
     for column, field in enumerate((_CURRENT, _NEXT)):
         if fields is not None and field not in fields:
             continue

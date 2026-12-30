@@ -459,7 +459,7 @@ def test_indexed_trajectory_reads_restore_pairs_and_preserve_condition(storage):
     full = read_training_batch(projected=False).to_tensordict()
     deferred = read_training_batch().select_idxs([1, 0, 1]).to_tensordict()
     fields = DiffusionTrajectoryFieldsConfig(
-        required=["all_latents", "all_next_latents", "condition_image_latents"],
+        required=["all_latents", "all_next_latents", "condition_image_latents", "trajectory_step_ids"],
     )
     materialized = materialize_diffusion_trajectory(deferred, fields)
 
@@ -471,5 +471,7 @@ def test_indexed_trajectory_reads_restore_pairs_and_preserve_condition(storage):
     for name, value in expected.items():
         torch.testing.assert_close(full[name], value, rtol=0, atol=0)
         torch.testing.assert_close(materialized[name], value[[1, 0, 1]], rtol=0, atol=0)
+    assert "trajectory_step_ids" not in full
+    torch.testing.assert_close(materialized["trajectory_step_ids"], storage.payload["trajectory_step_ids"][[1, 0, 1]])
     assert "trajectory_endpoints" not in full and "trajectory_endpoints" not in materialized
     assert "trajectory_endpoint_indices" not in full and "trajectory_endpoint_indices" not in materialized
