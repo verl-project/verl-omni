@@ -444,7 +444,7 @@ To measure snapshot overhead with a locally available pretrained Qwen-Image
 checkpoint, run the standalone benchmark outside fast CI:
 
 ```bash
-torchrun --standalone --nproc-per-node=2 scripts/benchmark_trainable_snapshot.py \
+torchrun --standalone --nproc-per-node=2 tools/trainable_snapshot_benchmark/benchmark_trainable_snapshot.py \
     --model /path/to/Qwen-Image --output /tmp/qwen-snapshot-60-offload \
     --run-id qwen-image-depth60-offload-20260911-a \
     --checkpoint-revision FULL_MODEL_COMMIT --source-revision FULL_CODE_COMMIT \

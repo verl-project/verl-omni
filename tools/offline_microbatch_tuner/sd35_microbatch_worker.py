@@ -184,9 +184,9 @@ def imports():
 
 
 def identity(model_path: Path, batch_path: Path, base_cls: Any) -> dict[str, str]:
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     source = {name: root / name for name in SOURCE_FILES}
-    source["scripts/sd35_microbatch_worker.py"] = Path(__file__).resolve()
+    source["tools/offline_microbatch_tuner/sd35_microbatch_worker.py"] = Path(__file__).resolve()
     source["upstream/verl.workers.engine.base.py"] = Path(inspect.getfile(base_cls)).resolve()
     from verl_omni.pipelines.sd3_flow_grpo.diffusers_training_adapter import StableDiffusion3FlowGRPO
     from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
