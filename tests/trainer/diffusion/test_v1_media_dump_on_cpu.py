@@ -19,10 +19,12 @@ from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
+from verl import DataProto
 
 import verl_omni.trainer.diffusion.ray_diffusion_trainer as ray_diffusion_trainer
 import verl_omni.trainer.diffusion.v1.tq_utils as tq_utils
@@ -52,6 +54,14 @@ def _trainer(global_steps: int = 1) -> _ConcreteTrainer:
     trainer.global_steps = global_steps
     trainer._init_dump_executor()
     return trainer
+
+
+def _rollout_batch_meta() -> KVBatchMeta:
+    return KVBatchMeta(
+        keys=["row_0_0", "row_1_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 0}, {"gen_batch_seq": 0, "prompt_index": 1}],
+        partition_id="train",
+    )
 
 
 def test_v1_video_dump_reuses_shared_export_and_honors_max_samples(monkeypatch, tmp_path):
@@ -147,6 +157,106 @@ def test_v1_background_export_owns_cpu_media_snapshot(tmp_path):
     audio.zero_()
     assert torch.all(dumped_outputs == 7)
     assert torch.all(dumped_audios[0] == 0.25)
+
+
+@pytest.mark.parametrize("transport", ["top", "tool"])
+@pytest.mark.parametrize("kinds", [["image", "video"], [None, "video"], [None, None]])
+def test_v1_rollout_validates_all_declared_kinds(monkeypatch, transport, kinds):
+    captured = {}
+    non_tensors = {"reward_model": [{}, {}]}
+    if transport == "top":
+        non_tensors["media_kind"] = kinds
+    else:
+        non_tensors["tool_extra_fields"] = [{"media_kind": kind} for kind in kinds]
+    data = DataProto.from_dict(
+        tensors={
+            "prompts": torch.ones(2, 1, dtype=torch.long),
+            "responses": torch.zeros(2, 4, 3, 8, 8, dtype=torch.uint8),
+            "sample_level_scores": torch.zeros(2, 1),
+        },
+        non_tensors=non_tensors,
+    )
+    trainer = SimpleNamespace(
+        config=OmegaConf.create({"trainer": {}}),
+        tokenizer=SimpleNamespace(pad_token_id=0, batch_decode=lambda *args, **kwargs: ["first", "second"]),
+        _dump_generations=lambda **kwargs: captured.update(kwargs),
+    )
+    monkeypatch.setattr(trainer_base_module, "diffusion_tq_batch_to_dataproto", lambda *args, **kwargs: data)
+    monkeypatch.setattr(trainer_base_module, "diffusion_dump_tq_fields", lambda batch_meta: [])
+    if kinds == ["image", "video"]:
+        with pytest.raises(ValueError, match="Conflicting media kinds"):
+            _ConcreteTrainer._log_rollout_data(trainer, _rollout_batch_meta(), {}, "/tmp/unused")
+        assert captured == {}
+    else:
+        _ConcreteTrainer._log_rollout_data(trainer, _rollout_batch_meta(), {}, "/tmp/unused")
+        assert captured["media_kind"] == kinds[-1]
+
+
+def test_v1_rollout_dump_prefers_current_batch_audio_over_tool_envelope(monkeypatch):
+    captured = {}
+    audio = torch.stack((torch.full((1, 4), 2.0), torch.full((1, 4), 1.0)))
+    data = DataProto.from_dict(
+        tensors={
+            "prompts": torch.ones(2, 1, dtype=torch.long),
+            "responses": torch.zeros(2, 4, 3, 8, 8, dtype=torch.uint8),
+            "sample_level_scores": torch.zeros(2, 1),
+            "audio": audio,
+        },
+        non_tensors={
+            "reward_model": [{}, {}],
+            "audio_sample_rate": np.array([48_000, 48_000], dtype=object),
+            "media_kind": np.array(["video", "video"], dtype=object),
+            "tool_extra_fields": [{"media_kind": "video"}, {"media_kind": "video"}],
+        },
+    )
+    trainer = SimpleNamespace(
+        config=OmegaConf.create({"trainer": {}}),
+        tokenizer=SimpleNamespace(pad_token_id=0, batch_decode=lambda *args, **kwargs: ["first", "second"]),
+        _dump_generations=lambda **kwargs: captured.update(kwargs),
+    )
+    monkeypatch.setattr(trainer_base_module, "diffusion_tq_batch_to_dataproto", lambda *args, **kwargs: data)
+    monkeypatch.setattr(trainer_base_module, "diffusion_dump_tq_fields", lambda batch_meta: [])
+
+    _ConcreteTrainer._log_rollout_data(trainer, _rollout_batch_meta(), {}, "/tmp/unused")
+
+    torch.testing.assert_close(captured["audios"][0], audio[0])
+    torch.testing.assert_close(captured["audios"][1], audio[1])
+    assert captured["audio_sample_rates"] == [48_000, 48_000]
+
+
+@pytest.mark.parametrize(
+    ("key", "tool_value"),
+    [
+        ("audio", torch.zeros(1, 4)),
+        ("audio_sample_rate", 16_000),
+    ],
+)
+def test_v1_rollout_dump_rejects_conflicting_tool_media(monkeypatch, key, tool_value):
+    audio = torch.stack((torch.full((1, 4), 2.0), torch.full((1, 4), 1.0)))
+    data = DataProto.from_dict(
+        tensors={
+            "prompts": torch.ones(2, 1, dtype=torch.long),
+            "responses": torch.zeros(2, 4, 3, 8, 8, dtype=torch.uint8),
+            "sample_level_scores": torch.zeros(2, 1),
+            "audio": audio,
+        },
+        non_tensors={
+            "reward_model": [{}, {}],
+            "audio_sample_rate": np.array([48_000, 48_000], dtype=object),
+            "media_kind": np.array(["video", "video"], dtype=object),
+            "tool_extra_fields": [{key: tool_value}, {key: tool_value}],
+        },
+    )
+    trainer = SimpleNamespace(
+        config=OmegaConf.create({"trainer": {}}),
+        tokenizer=SimpleNamespace(pad_token_id=0, batch_decode=lambda *args, **kwargs: ["first", "second"]),
+        _dump_generations=lambda **kwargs: None,
+    )
+    monkeypatch.setattr(trainer_base_module, "diffusion_tq_batch_to_dataproto", lambda *args, **kwargs: data)
+    monkeypatch.setattr(trainer_base_module, "diffusion_dump_tq_fields", lambda batch_meta: [])
+
+    with pytest.raises(ValueError, match=rf"Conflicting rollout media field {key!r}"):
+        _ConcreteTrainer._log_rollout_data(trainer, _rollout_batch_meta(), {}, "/tmp/unused")
 
 
 @pytest.mark.parametrize("failure", ["media", "table"])

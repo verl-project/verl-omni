@@ -6,13 +6,6 @@ export NPU_SMOKE_GROUP=e2e
 source "$(dirname "${BASH_SOURCE[0]}")/lib_npu_smoke.sh" "$@"
 
 print_header
-trainer_args=()
-if [[ -n "${RAY_MASTER_PORT_RANGE:-}" ]]; then
-    trainer_args+=("trainer.ray_master_port_range=[${RAY_MASTER_PORT_RANGE}]")
-fi
-if [[ "${NPU_SMOKE_SKIP_GLOBAL_CLEANUP:-0}" == 1 ]]; then
-    trainer_args+=("+ray_kwargs.ray_init.address=local")
-fi
 run_test 18 "Qwen-Image FlowGRPO V1 sync trainer e2e" \
     env -u MODEL_PATH -u TOKENIZER_PATH -u TRAIN_FILES -u VAL_FILES \
         DATA_DIR="${LOG_DIR}/test18_data" \

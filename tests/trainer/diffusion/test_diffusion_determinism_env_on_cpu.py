@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for pre-ray.init() determinism env propagation in the V1 diffusion and omni entrypoints."""
+"""CPU tests for pre-ray.init() determinism env propagation through utils.config and the V1 entrypoints."""
 
 import os
 from types import SimpleNamespace
@@ -21,6 +21,7 @@ from omegaconf import OmegaConf
 
 from verl_omni.reward_loop.reward_model import _prepare_engine_config
 from verl_omni.trainer import main_diffusion_v1, main_omni
+from verl_omni.utils.config import determinism_requested, export_full_determinism_env
 
 _DETERMINISM_ENV_KEYS = (
     "VERL_FULL_DETERMINISM",
@@ -87,15 +88,102 @@ def _make_diffusion_config(
 
 
 @pytest.mark.parametrize(
-    ("base_det", "base_seed", "model_rollout", "expected_det", "expected_engine_seed"),
+    ("kwargs", "expected_requested", "expected_seed"),
     [
-        (True, 77, None, True, 77),
-        (True, 77, {}, True, 77),
-        (True, 77, {"seed": 99}, True, 99),
-        (True, 77, {"seed": 0}, True, 0),
-        (True, 77, {"seed": None}, True, None),
-        (True, 77, {"full_determinism": False}, False, 77),
-        (False, 77, {"full_determinism": True}, True, 77),
+        ({}, False, None),
+        ({"rm_enable": False, "rm_det": True}, False, None),
+        ({"actor_det": True, "actor_seed": 123}, True, "123"),
+        ({"actor_det": True, "actor_seed": 0}, True, "0"),
+        ({"actor_det": True, "actor_seed": None}, True, "42"),
+        ({"rm_enable": True, "rm_det": True, "rm_seed": 77}, True, "77"),
+        (
+            {"named_models": {"ocr": {"backend": "engine", "rollout": {"full_determinism": True, "seed": 99}}}},
+            True,
+            "99",
+        ),
+        (
+            {"rm_enable": False, "rm_det": True, "rm_seed": 77, "named_models": {"ocr": {"backend": "engine"}}},
+            True,
+            "77",
+        ),
+        (
+            {
+                "rm_enable": False,
+                "rm_det": True,
+                "rm_seed": 77,
+                "named_models": {"ocr": {"backend": "engine", "rollout": {"seed": 99}}},
+            },
+            True,
+            "99",
+        ),
+        (
+            {
+                "rm_enable": False,
+                "rm_det": False,
+                "rm_seed": 77,
+                "named_models": {"ocr": {"backend": "engine", "rollout": {"full_determinism": True}}},
+            },
+            True,
+            "77",
+        ),
+        (
+            {
+                "rm_enable": False,
+                "rm_det": True,
+                "rm_seed": 77,
+                "named_models": {"ocr": {"backend": "engine", "rollout": {"full_determinism": False}}},
+            },
+            False,
+            None,
+        ),
+        (
+            {
+                "rm_enable": False,
+                "rm_det": True,
+                "rm_seed": 77,
+                "named_models": {"pickscore": {"backend": "native"}},
+            },
+            False,
+            None,
+        ),
+        (
+            {
+                "rm_enable": False,
+                "rm_det": True,
+                "rm_seed": 77,
+                "named_models": {
+                    "opt_out": {"backend": "engine", "rollout": {"full_determinism": False}},
+                    "inherit": {"backend": "engine"},
+                },
+            },
+            True,
+            "77",
+        ),
+        ({"actor_det": True, "actor_seed": 11, "rm_enable": True, "rm_det": True, "rm_seed": 22}, True, "11"),
+    ],
+)
+def test_determinism_env_selection_through_utils_config(monkeypatch, kwargs, expected_requested, expected_seed):
+    _clear_determinism_env(monkeypatch)
+    config = _make_diffusion_config(**kwargs)
+
+    assert determinism_requested(config) is expected_requested
+    if expected_requested:
+        export_full_determinism_env(config)
+        assert os.environ["VERL_FULL_DETERMINISM"] == "1"
+        assert "VLLM_BATCH_INVARIANT" not in os.environ
+        assert os.environ["PYTHONHASHSEED"] == expected_seed
+
+
+@pytest.mark.parametrize(
+    ("base_det", "base_seed", "model_rollout", "expected_det", "expected_engine_seed", "expected_env_seed"),
+    [
+        (True, 77, None, True, 77, "77"),
+        (True, 77, {}, True, 77, "77"),
+        (True, 77, {"seed": 99}, True, 99, "99"),
+        (True, 77, {"seed": 0}, True, 0, "0"),
+        (True, 77, {"seed": None}, True, None, "42"),
+        (True, 77, {"full_determinism": False}, False, 77, None),
+        (False, 77, {"full_determinism": True}, True, 77, "77"),
     ],
 )
 def test_prepare_engine_config_inherits_named_engine_determinism(
@@ -105,6 +193,7 @@ def test_prepare_engine_config_inherits_named_engine_determinism(
     model_rollout,
     expected_det,
     expected_engine_seed,
+    expected_env_seed,
 ):
     _clear_determinism_env(monkeypatch)
     model_entry: dict[str, object] = {"backend": "engine", "model_path": "/models/ocr"}
@@ -120,6 +209,17 @@ def test_prepare_engine_config_inherits_named_engine_determinism(
     effective_engine = _prepare_engine_config(config.reward.models.ocr, config.reward.reward_model)
     assert bool(effective_engine.rollout.full_determinism) is expected_det
     assert effective_engine.rollout.seed == expected_engine_seed
+
+    assert determinism_requested(config) is expected_det
+    export_full_determinism_env(config)
+    if expected_det:
+        assert os.environ["VERL_FULL_DETERMINISM"] == "1"
+        assert os.environ["PYTHONHASHSEED"] == expected_env_seed
+        assert "VLLM_BATCH_INVARIANT" not in os.environ
+    else:
+        assert "VERL_FULL_DETERMINISM" not in os.environ
+        assert "PYTHONHASHSEED" not in os.environ
+        assert "VLLM_BATCH_INVARIANT" not in os.environ
 
 
 @pytest.mark.parametrize("ray_initialized", [False, True])
