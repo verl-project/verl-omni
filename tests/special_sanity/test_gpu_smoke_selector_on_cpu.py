@@ -16,6 +16,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+from select_pr_ci_plan import load_workflow_push_filters
+
 
 def _load_selector():
     path = Path(__file__).parents[1] / "gpu_smoke/select_gpu_smoke_groups.py"
@@ -33,7 +35,6 @@ def test_qwen3_tts_smoke_files_select_only_omni_e2e_group():
     selected = selector.select_group_names(
         [
             ".github/qwen_tts_pin.txt",
-            "examples/grpo_trainer/qwen3_tts/run_qwen3_tts_grpo.sh",
             "tests/special_e2e/build_qwen3_tts_tiny_random.py",
             "tests/special_e2e/run_qwen3_tts_grpo_smoke.sh",
             "tests/special_e2e/create_dummy_qwen3_tts_grpo_data.py",
@@ -78,10 +79,53 @@ def test_shared_omni_veomni_engine_and_adapters_select_omni_smoke():
         "verl_omni/pipelines/model_base.py",
         "verl_omni/pipelines/qwen3_omni/thinker_training_adapter.py",
         "verl_omni/pipelines/qwen3_omni/veomni.py",
-        "tests/workers/test_omni_veomni_engine_on_cpu.py",
-        "tests/pipelines/test_qwen3_omni_veomni_on_cpu.py",
     ):
         assert "ci-e2e-omni" in selector.select_group_names([path]), path
+
+
+def test_files_outside_the_push_filter_select_nothing():
+    selector = _load_selector()
+
+    for path in (
+        "docs/contributing/x.md",
+        ".agents/rules/x.md",
+        "examples/flowgrpo_trainer/bagel/run.sh",
+        "examples/grpo_trainer/qwen3_tts/run_qwen3_tts_grpo.sh",
+        "tests/workers/test_omni_veomni_engine_on_cpu.py",
+        "tests/pipelines/test_qwen3_omni_veomni_on_cpu.py",
+        "tests/models/x_on_cpu.py",
+        "tests/x_on_cpu.py",
+    ):
+        assert selector.select_group_names([path]) == [], path
+
+
+def test_ignored_files_leave_the_other_files_selection_unchanged():
+    selector = _load_selector()
+
+    assert selector.select_group_names(["docs/x.md", "verl_omni/trainer/omni/x.py"]) == ["ci-e2e-omni"]
+    assert selector.select_group_names(["tests/pipelines/x_on_cpu.py", "tests/workers/x_gpu.py"]) == ["ci-core"]
+
+
+def test_relevant_file_matching_no_group_rule_still_selects_every_group():
+    selector = _load_selector()
+
+    assert selector.select_group_names(["tests/models/x_gpu.py"]) == selector.all_group_names()
+
+
+def test_selector_reads_the_gpu_smoke_workflow_push_filter():
+    selector = _load_selector()
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "gpu_smoke.yml"
+
+    gpu_push_paths = selector._gpu_push_paths()
+    assert gpu_push_paths == load_workflow_push_filters(workflow)[1]
+    assert "tests/model_merger/**" in gpu_push_paths
+
+
+def test_empty_diff_selects_every_group_and_empty_plan_needs_no_runner():
+    selector = _load_selector()
+
+    assert selector.select_group_names([]) == selector.all_group_names()
+    assert selector.build_plan([]) == {"groups": [], "group_count": 0, "total_gpus": 0, "runner_size": "none"}
 
 
 def test_true_on_policy_files_select_the_groups_that_run_their_gpu_tests():
