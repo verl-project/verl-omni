@@ -35,6 +35,7 @@ from verl_omni.pipelines.sd3_flow_rdm.features import (
     SD3FeatureEntry,
     _deterministic_noise,
     _extract_text_features,
+    _no_tf32,
     _pull_back_text_directions,
     _unwrap_transformer_blocks,
     compute_flowrdm_guidance,
@@ -545,7 +546,7 @@ def test_dp_gathered_directions_match_single_rank(monkeypatch: pytest.MonkeyPatc
     def run_rank(eng: FakeEngine, shard: TensorDict) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
         return compute_flowrdm_guidance(eng, shard)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with _no_tf32(), ThreadPoolExecutor(max_workers=2) as pool:
         fut0 = pool.submit(run_rank, engine0, rank0_batch)
         fut1 = pool.submit(run_rank, engine1, rank1_batch)
         guidance0, anchor0, metrics0 = fut0.result()

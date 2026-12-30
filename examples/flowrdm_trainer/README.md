@@ -44,13 +44,13 @@ into SD3 parquet files:
 
 ```bash
 export WORKSPACE=${WORKSPACE:-$HOME}
+export DATA_DIR=${DATA_DIR:-"$WORKSPACE/data/ocr/sd3"}
 python3 examples/flowgrpo_trainer/data_process/sd3_ocr.py \
   --input_dir "$WORKSPACE/data/ocr" \
-  --output_dir "$WORKSPACE/data/ocr/sd3"
+  --output_dir "$DATA_DIR"
 ```
 
-This writes `$WORKSPACE/data/ocr/sd3/train.parquet` and
-`$WORKSPACE/data/ocr/sd3/test.parquet` (overridable via `DATA_DIR`).
+This writes `$DATA_DIR/train.parquet` and `$DATA_DIR/test.parquet` to the directory used by the launcher.
 
 ## Launch
 
