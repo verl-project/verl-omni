@@ -87,6 +87,7 @@ def storage(monkeypatch):
 
 def read_training_batch(projected=True, cache_bytes=0):
     trainer = SimpleNamespace(
+        config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="flow_grpo")),
         worker_side_trajectory=projected,
         trajectory_cache_max_bytes=cache_bytes,
         tokenizer=SimpleNamespace(pad_token_id=0),

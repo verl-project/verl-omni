@@ -616,7 +616,8 @@ setup and requires TransferQueue >= 0.1.11 for async checkpoint resume.
   `parameter_sync_step` local updates. Startup refuses the flag unless the run
   uses the V1 trainer with `algorithm.trainer_type=policy_gradient`,
   `actor_rollout_ref.model.model_type=diffusion_model`, an FSDP actor,
-  `ppo_epochs=1`, `shuffle=false` and a loss that reads the old log-probs, with
+  `ppo_epochs=1`, `shuffle=false`, a loss that reads the old log-probs and an
+  estimator that reads neither `old_log_probs` nor `old_prev_sample_mean`, with
   rollout correction (bypass, IS or RS) off in both `algorithm` and
   `actor_rollout_ref.actor` and `omni_skip.old_log_prob` disabled. The first
   update also refuses any active dropout in the actor, such as the

@@ -486,7 +486,7 @@ class TestMiniMaxH3TokenIdNativePrompt:
 
         pipeline._ensure_prompt_text(request)
 
-        assert request.prompts[0]["prompt"] == "[pretokenized]"
+        assert request.prompts[0]["prompt"] == "[pretokenized:[1, 2, 3]]"
         assert torch.equal(pipeline._h3_prompt_ids, torch.tensor([1, 2, 3]))
         pipeline.tokenizer.decode.assert_not_called()
 

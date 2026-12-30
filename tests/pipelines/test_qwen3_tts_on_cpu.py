@@ -201,7 +201,6 @@ def test_codec0_logits_pack_samples_with_restarting_positions_and_no_mask():
 
 @pytest.mark.parametrize(("num_devices", "expected_micro_batches"), [(2, 1), (8, 2)])
 def test_smoke_sizes_pack_at_least_two_samples_per_micro_batch(num_devices, expected_micro_batches):
-    pytest.importorskip("verl")
     from verl.utils.tensor import tensordict_utils as tu
     from verl.workers.engine.utils import prepare_micro_batches
 

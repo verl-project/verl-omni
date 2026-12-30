@@ -1,6 +1,6 @@
 # Installation
 
-Last updated: 12/27/2026
+Last updated: 12/29/2026
 
 For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -76,6 +76,19 @@ No `--torch-backend` is needed: the PyPI wheels of `torch==2.14.0` are the CUDA 
 | `dev`       | `pytest`, `pre-commit`, …                                     | Local development / CI   |
 | `ocr`       | `Levenshtein`                                                 | OCR reward               |
 | `veomni`    | [VeOmni training backend](engine_backends.md#installing-veomni-alongside-vllm) | Diffusion and Qwen3-Omni Thinker training |
+
+### Test dependencies
+
+The CPU unit job (`.github/workflows/cpu_unit_tests.yml`) installs the extras its
+tests rely on:
+
+```bash
+uv pip install -e ".[audio,omni,dev,ocr,veomni]"
+```
+
+The sanity job additionally installs `ruff==0.12.2`, which `tests/special_sanity/`
+runs and tests against. On macOS, `brew install bash` — the smoke launcher tests
+need Bash >= 4, and macOS still ships Bash 3.2.
 
 ### Flash Attention 3
 

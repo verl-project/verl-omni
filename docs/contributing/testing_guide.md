@@ -55,7 +55,7 @@ Use L1 for lightweight coverage of:
 
 Do not use L1 for GPU kernels, Ray clusters, rollout engines, real checkpoints, or full trainer smoke scripts. Put those in L2 or above. Only two L1 files use local Ray workers. One checks reward actor cancellation and restart. The other checks how the V1 actor mesh distributes batch shards. They run in one step on two `--dist loadfile` workers, so each file keeps a fresh process.
 
-No test is skipped in CI. A `skipif`, `importorskip`, `pytest.skip` or `xfail` that fires in the unit job counts against the skipped-test ceiling in `tests/special_sanity/check_test_budget.py` and fails the job once over it. A test that needs an optional dependency gets that dependency declared in `pyproject.toml` and installed by the workflow; a test that cannot run on CPU belongs to the GPU or NPU tier, not behind a skip guard.
+No test is skipped in CI. Any `skipif`, `importorskip`, `pytest.skip` or `xfail` in the unit job fails it via `tests/special_sanity/check_test_budget.py`, which enforces a skip ceiling of zero. A test that needs an optional dependency gets that dependency declared in `pyproject.toml` and installed by the workflow; a test that cannot run on CPU belongs to the GPU or NPU tier, not behind a skip guard. Tests that need a stack only the GPU image ships (boogu-image) live beside the CPU tests without the `*_on_cpu` suffix and run in the GPU component lane (`run_gpu_smoke_core.sh` test 11). Megatron-gated tests are not in the suite until a CI tier installs Megatron-Core.
 
 ### File Naming
 
@@ -95,9 +95,8 @@ a pin file, a builder, or a smoke script as a fixture for product behavior
 stays beside the product tests, and so does a test of an `examples/`
 recipe: a file under `tests/special_sanity/` is a protected check, so a
 recipe change that had to update its launcher test there could not land in
-one pull request. The unit job fails when skips exceed the ratcheting ceiling and
-on a CI-test import outside the tier via
-`tests/special_sanity/check_test_budget.py`
+one pull request. The unit job fails on any skipped test and on a CI-test import
+outside the tier via `tests/special_sanity/check_test_budget.py`
 ([ci_cd.md](ci_cd.md)).
 
 ### Coverage

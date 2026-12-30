@@ -323,6 +323,55 @@ def _validate_omni_colocate_async(config: Any) -> None:
         )
 
 
+def validate_seed_groups(config: Any, *, supported: bool = True) -> None:
+    """Check that rollouts are grouped exactly when the loss needs it, in whole groups that replay can reproduce.
+
+    Trainers other than V1 sync pass ``supported=False``, whatever mode the configuration names.
+    """
+    size = _select(config, "actor_rollout_ref.rollout.seed_group_size")
+    grouped = size is not None
+    sync = _select(config, "trainer.use_v1", True) and _select(config, "trainer.v1.trainer_mode") == "sync"
+    if grouped and not (supported and sync):
+        raise ValueError("rollout.seed_group_size requires V1 sync so all branches use the same policy.")
+    loss_mode = _select(config, "actor_rollout_ref.actor.diffusion_loss.loss_mode")
+    if loss_mode is None and not grouped:
+        return
+    from verl.utils.misc.import_utils import import_external_libs
+
+    from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_LOSS_REGISTRY, ESTIMATOR_FIELDS_REGISTRY
+    from verl_omni.workers.config.diffusion import DiffusionRolloutConfig
+
+    estimator = _select(config, "algorithm.adv_estimator")
+    uses_estimator = _select(config, "algorithm.trainer_type") not in ("direct_preference", "distillation")
+    if grouped or (uses_estimator and estimator not in ESTIMATOR_FIELDS_REGISTRY):
+        import_external_libs(_select(config, "actor_rollout_ref.model.external_lib"))
+    if getattr(DIFFUSION_LOSS_REGISTRY.get(loss_mode), "uses_seed_groups", False) != grouped:
+        verb = "does not support" if grouped else "requires"
+        raise ValueError(f"diffusion_loss.loss_mode={loss_mode} {verb} rollout.seed_group_size.")
+    if not grouped:
+        if uses_estimator and "initial_seed" in ESTIMATOR_FIELDS_REGISTRY.get(estimator, ()):
+            raise ValueError(f"algorithm.adv_estimator={estimator} requires rollout.seed_group_size.")
+        return
+    # Runs the dataclass's check of the group size before Ray starts.
+    DiffusionRolloutConfig(n=_select(config, "actor_rollout_ref.rollout.n"), seed_group_size=size)
+    if not _select(config, "trainer.v1.sampler.drop_incomplete_groups"):
+        raise ValueError("rollout.seed_group_size requires trainer.v1.sampler.drop_incomplete_groups=true.")
+    agent = _select(config, "actor_rollout_ref.rollout.agent", {})
+    if agent.get("agent_loop_manager_class") or agent.get("default_agent_loop") == "composite_single_turn_agent":
+        raise ValueError(
+            "rollout.seed_group_size supports neither agent_loop_manager_class nor composite_single_turn_agent."
+        )
+    rollout_only = {"sample_strategy", "iters_per_group", "sde_window_seed", "aspect_ratio", "output_type"}
+    for section in ("algo", "pipeline"):
+        model = _select(config, f"actor_rollout_ref.model.{section}", {})
+        rollout = _select(config, f"actor_rollout_ref.rollout.{section}", {})
+        for key in sorted({*model, *rollout} - rollout_only):
+            if model.get(key) != rollout.get(key):
+                raise ValueError(
+                    f"Seed groups require model.{section}.{key}={model.get(key)!r} to match {rollout.get(key)!r}."
+                )
+
+
 def _validate_diffusion_colocate_async(config: Any) -> None:
     if not _select(config, "trainer.use_v1", True) or _select(config, "trainer.v1.trainer_mode") != "colocate_async":
         return
@@ -647,6 +696,7 @@ def validate_config(config: Any) -> None:
 
     _validate_omni_colocate_async(config)
 
+    validate_seed_groups(config)
     _validate_diffusion_colocate_async(config)
 
     if _select(config, "actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation", False):

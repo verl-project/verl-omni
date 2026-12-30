@@ -14,7 +14,6 @@
 """Every repository Diffusers architecture: real component and complete-pipeline round trips."""
 
 import ast
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -160,8 +159,6 @@ def _h3_pipeline_case(tmp_path):
 
 
 def _case(tmp_path, architecture, pipeline=False, dual_wan=False):
-    if architecture == "BooguImagePipeline":
-        pytest.importorskip("boogu", reason="Install the optional boogu-image package to test its canonical class")
     model = tiny_transformer(architecture)
     base = tmp_path / "base"
     if pipeline:
@@ -197,7 +194,7 @@ def dtensor_sources(tmp_path_factory):
     root = tmp_path_factory.mktemp("architecture-dtensors")
     sources = {}
     for architecture in _TRANSFORMERS:
-        if architecture == "BooguImagePipeline" and importlib.util.find_spec("boogu") is None:
+        if architecture == "BooguImagePipeline":
             continue
         config, _ = _case(root / architecture, architecture)
         source = Path(config.local_dir)
@@ -215,7 +212,7 @@ def dtensor_sources(tmp_path_factory):
 
 
 @pytest.mark.parametrize("layout", ["single", "dtensor"])
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_all_components_reload_and_forward(tmp_path, architecture, layout, request):
     config, model = _case(tmp_path, architecture)
     if layout == "dtensor":
@@ -233,7 +230,7 @@ def test_all_components_reload_and_forward(tmp_path, architecture, layout, reque
     assert not (result.output_dir / "model_index.json").exists()
 
 
-@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"MiniMaxH3Pipeline"}))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"MiniMaxH3Pipeline", "BooguImagePipeline"}))
 def test_all_pipelines_reload_and_forward(tmp_path, architecture):
     config, model = _case(tmp_path, architecture, pipeline=True)
     before = inventory(Path(config.base_model), tree_files(Path(config.base_model)))
@@ -251,9 +248,7 @@ def test_all_pipelines_reload_and_forward(tmp_path, architecture):
 
 
 def test_all_tiny_models_train_one_step_save_with_fsdp2_and_merge(tmp_path):
-    architectures = sorted(_TRANSFORMERS)
-    if importlib.util.find_spec("boogu") is None:
-        architectures.remove("BooguImagePipeline")
+    architectures = sorted(_PIPELINES - {"BooguImagePipeline"})
     cases = {}
     for architecture in architectures:
         root = tmp_path / architecture
@@ -348,34 +343,6 @@ def test_all_tiny_models_train_one_step_save_with_fsdp2_and_merge(tmp_path):
             )
 
 
-def test_boogu_local_module_aliases_require_trust_and_remain_portable(tmp_path):
-    config, _ = _case(tmp_path, "BooguImagePipeline", pipeline=True)
-    root = Path(config.base_model)
-    index = read_json(root / "model_index.json")
-    index["transformer"][0] = "transformer_boogu"
-    index["scheduler"][0] = "scheduling_flow_match_euler_discrete_time_shifting"
-    write_json(root / "model_index.json", index)
-    (root / "transformer/transformer_boogu.py").write_text(
-        "from boogu.models.transformers.transformer_boogu import BooguImageTransformer2DModel\n"
-    )
-    (root / "scheduler/scheduling_flow_match_euler_discrete_time_shifting.py").write_text(
-        "from boogu.schedulers.scheduling_flow_match_euler_discrete_time_shifting "
-        "import FlowMatchEulerDiscreteScheduler\n"
-    )
-    with pytest.raises(ValueError, match="trust-remote-code"):
-        merge_model(config)
-    trusted = replace(config, target_dir=str(tmp_path / "trusted-output"), trust_remote_code=True)
-    result = merge_model(trusted)
-    assert validate_artifact(result.output_dir)["architecture"] == "BooguImagePipeline"
-    assert (result.output_dir / "transformer/transformer_boogu.py").is_file()
-    loaded = _pipeline_class("BooguImagePipeline").from_pretrained(
-        result.output_dir,
-        local_files_only=True,
-        trust_remote_code=True,
-    )
-    assert type(loaded.transformer).__name__ == "BooguImageTransformer2DModel"
-
-
 def test_wan_exports_both_transformers_without_a_component_choice(tmp_path):
     config, model = _case(tmp_path, "WanPipeline", pipeline=True, dual_wan=True)
     second = inventory(
@@ -398,7 +365,7 @@ def test_wan_exports_both_transformers_without_a_component_choice(tmp_path):
     assert validate_artifact(result.output_dir)["tensor_directory"] == "transformer"
 
 
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_every_architecture_rejects_partial_checkpoint(tmp_path, architecture):
     config, model = _case(tmp_path, architecture)
     state = dict(model.state_dict())
@@ -638,7 +605,7 @@ def test_minimax_h3_native_pipeline_rejects_mismatched_actor_rope_theta(tmp_path
         merge_model(config)
 
 
-@pytest.mark.parametrize("architecture", sorted(_TRANSFORMERS))
+@pytest.mark.parametrize("architecture", sorted(_PIPELINES - {"BooguImagePipeline"}))
 def test_every_architecture_dtype_policy_and_fp32_islands(tmp_path, architecture):
     from safetensors.torch import load_file
 

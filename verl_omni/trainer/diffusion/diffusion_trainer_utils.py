@@ -101,7 +101,7 @@ def track_nonfinite_grad_streak(streak: int, grad_norm: Optional[float]) -> int:
 
 def skip_old_log_prob(config) -> bool:
     """Whether the policy-gradient update reads none of the recomputed old log-probs, so the stage can be skipped."""
-    from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
+    from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY, get_diffusion_loss_fn
     from verl_omni.trainer.diffusion.rollout_correction import rollout_correction_enabled
 
     if config.algorithm.get("trainer_type", "policy_gradient") not in {
@@ -110,8 +110,9 @@ def skip_old_log_prob(config) -> bool:
     }:
         return False
     loss_fn = get_diffusion_loss_fn(config.actor_rollout_ref.actor.diffusion_loss.get("loss_mode", "flow_grpo"))
+    fields = {*loss_fn.required_data_keys, *ESTIMATOR_FIELDS_REGISTRY.get(config.algorithm.get("adv_estimator"), ())}
     reads_log_probs = "log_probs" in loss_fn.required_model_output_keys or bool(
-        {"old_log_probs", "old_prev_sample_mean"} & set(loss_fn.required_data_keys)
+        {"old_log_probs", "old_prev_sample_mean"} & fields
     )
     return not reads_log_probs and not rollout_correction_enabled(config.algorithm.get("rollout_correction", None))
 
@@ -132,9 +133,12 @@ def reuse_proximal_anchor(config) -> bool:
     Raises:
         ValueError: If the flag is on and the run misses one of its requirements.
     """
+    from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY
+
     if not config.trainer.get("reuse_proximal_anchor", False):
         return False
     actor = config.actor_rollout_ref.actor
+    fields = ESTIMATOR_FIELDS_REGISTRY.get(config.algorithm.adv_estimator, ())
     requirements = {
         "the V1 trainer (verl_omni.trainer.main_diffusion_v1)": config.trainer.get("use_v1", False),
         "algorithm.trainer_type=policy_gradient": config.algorithm.trainer_type == "policy_gradient",
@@ -148,6 +152,9 @@ def reuse_proximal_anchor(config) -> bool:
             not _rollout_correction_requested(config)
         ),
         "a loss that reads the old log-probs": not skip_old_log_prob(config),
+        "an algorithm.adv_estimator that reads neither old_log_probs nor old_prev_sample_mean": (
+            "old_log_probs" not in fields and "old_prev_sample_mean" not in fields
+        ),
     }
     if missing := [name for name, met in requirements.items() if not met]:
         raise ValueError(f"trainer.reuse_proximal_anchor=true requires {', '.join(missing)}.")
