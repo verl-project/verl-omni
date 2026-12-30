@@ -79,3 +79,29 @@ def compute_score(solution_str: str, ground_truth: Any, **kwargs) -> dict[str, f
         "content_correct": float(content_correct),
         "format_valid": float(format_valid),
     }
+
+
+def compute_score_thinking(solution_str: str, ground_truth: Any, **kwargs: Any) -> dict[str, float]:
+    """Score the completion after the Fish chat template has opened the thinking block."""
+    reasoning, end, final = solution_str.partition("</think>")
+    if not end:
+        final = solution_str
+    think_valid = bool(end and reasoning.strip() and "<think>" not in solution_str and "</think>" not in final)
+    answer, _, indices = _ground_truth_fields(ground_truth)
+    matches = _ANSWER_PATTERN.findall(final)
+    format_valid = len(matches) == 1 and bool(_normalize_answer(matches[0]))
+    candidate = matches[0] if format_valid else final
+    predicted = _normalize_answer(candidate)
+    expected = _normalize_answer(answer)
+    labels = {chr(ord("a") + index) for index in indices}
+    labeled = re.fullmatch(r"\(?([a-z])[.):]\s*(.*)", predicted)
+    correct = predicted == expected or predicted in labels
+    if labeled and not correct:
+        label, text = labeled.groups()
+        correct = label in labels and (not text or _normalize_answer(text) == expected)
+    return {
+        "score": 0.8 * correct + 0.15 * format_valid + 0.05 * think_valid,
+        "acc": float(correct),
+        "format_valid": float(format_valid),
+        "think_valid": float(think_valid),
+    }

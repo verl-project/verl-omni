@@ -98,6 +98,7 @@ def test_frozen_encoder_and_checkpoint_replay(tmp_path):
         ),
     )
     model = adapter.auto_model_class.from_config(config).eval()
+    model = adapter.configure_model(model, SimpleNamespace(override_config={}))
     inputs = dict(
         input_ids=torch.tensor([[2, 1, 1, 3]]), audio_frames=torch.randn(16, 128), audio_lengths=torch.tensor([16])
     )
@@ -110,3 +111,9 @@ def test_frozen_encoder_and_checkpoint_replay(tmp_path):
     model.save_pretrained(tmp_path)
     restored = adapter.auto_model_class.from_pretrained(pretrained_model_name_or_path=tmp_path, config=config)
     torch.testing.assert_close(restored(**inputs).logits, logits)
+    trainable = adapter.auto_model_class.from_config(config)
+    trainable = adapter.configure_model(trainable, SimpleNamespace(override_config={"train_audio_encoder": True}))
+    assert all(p.requires_grad for p in trainable.parameters())
+    trainable(**inputs).logits[0, -1].sum().backward()
+    for layer in (trainable.audio_encoder.conv2d1, trainable.audio_encoder.proj2, trainable.lm_head):
+        assert layer.weight.grad.abs().sum() > 0

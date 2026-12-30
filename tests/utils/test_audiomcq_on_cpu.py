@@ -139,3 +139,25 @@ def test_smoke_contains_decodable_nonempty_wav(tmp_path):
             assert (handle.getnchannels(), handle.getframerate()) == (1, 16000)
             assert handle.getnframes() > 0
             assert any(handle.readframes(handle.getnframes()))
+
+
+@pytest.mark.parametrize(
+    ("response", "score", "correct"),
+    [
+        ("speech</think><answer>B</answer>", 1.0, 1),
+        ("speech</think><answer>B. A voice</answer>", 1.0, 1),
+        ("speech</think><answer>A. A voice</answer>", 0.2, 0),
+        ("speech</think><answer>B. A bell</answer>", 0.2, 0),
+        ("speech</think><answer>A</answer>", 0.2, 0),
+        ("<answer>B</answer>", 0.95, 1),
+        ("B", 0.8, 1),
+        ("speech</think>B", 0.85, 1),
+        ("<answer>B</answer> maybe</think><answer>A</answer>", 0.2, 0),
+        ("speech</think><answer>A</answer><answer>B</answer>", 0.05, 0),
+    ],
+)
+def test_thinking_score_separates_content_and_format(record, tmp_path, response, score, correct):
+    truth = build_rl_row(record, tmp_path, 0)["reward_model"]["ground_truth"]
+    result = reward.compute_score_thinking(response, truth)
+    assert result["score"] == pytest.approx(score)
+    assert result["acc"] == correct

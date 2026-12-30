@@ -94,6 +94,12 @@ class FishThinkerAdapter(OmniModelBase):
     auto_model_class = FishLoader
 
     @classmethod
+    def configure_model(cls, module, model_config):
+        """Set audio trainability after both checkpoint and meta initialization."""
+        module.audio_encoder.requires_grad_(model_config.override_config.get("train_audio_encoder", False))
+        return module
+
+    @classmethod
     def register_auto_classes(cls):
         from vllm_omni.model_executor.models.fish_omni.configuration_fish_omni import FishOmniConfig
 

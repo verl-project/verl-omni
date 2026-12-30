@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Train the Fish speech-conditioned text policy using the rollout encoder."""
 
-import torch
 from torch import nn
 from transformers import GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
@@ -27,7 +26,7 @@ class FishThinker(PreTrainedModel, GenerationMixin):
         if not config.is_thinker_only:
             raise ValueError("Expected a Fish Realtime1-Mini-Thinker checkpoint")
         text = config.text_config
-        self.audio_encoder = FishCausalAudioEncoder(config.audio_encoder_config).requires_grad_(False)
+        self.audio_encoder = FishCausalAudioEncoder(config.audio_encoder_config)
         self.model = nn.Module()
         self.model.language_model = Qwen3_5MoeTextModel(text)
         self.lm_head = nn.Linear(text.hidden_size, text.vocab_size, bias=False)
@@ -51,8 +50,7 @@ class FishThinker(PreTrainedModel, GenerationMixin):
         if audio_frames is not None:
             if audio_lengths is None:
                 raise ValueError("Packed audio frames require audio_lengths")
-            with torch.no_grad():
-                audio = self.audio_encoder(audio_frames.T.contiguous(), audio_lengths)
+            audio = self.audio_encoder(audio_frames.T.contiguous(), audio_lengths)
             if mask.sum() != audio.shape[0]:
                 raise ValueError("Audio embeddings do not match expanded audio tokens")
             embeddings = embeddings.masked_scatter(mask.unsqueeze(-1), audio.to(embeddings))
