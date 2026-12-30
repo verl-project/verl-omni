@@ -1110,7 +1110,8 @@ def test_dynamic_runner_setup_and_cleanup_retry_transient_failures() -> None:
             if "group-count" in retry_if:
                 ctx["steps.resolve-groups.outputs.group-count"] = "1"
             assert _eval_gha_if(retry_if, context=ctx) is expected, (name, mode, outcome)
-        if "group-count" in retry_if:
+        if name == "gpu_smoke.yml":
+            assert "group-count" in retry_if, name
             zero_count_ctx = {
                 "steps.resolve-mode.outputs.mode": "all",
                 "steps.resolve-groups.outputs.group-count": "0",
