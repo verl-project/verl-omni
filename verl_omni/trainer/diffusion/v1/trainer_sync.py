@@ -62,6 +62,7 @@ class PolicyGradientDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1):
     """
 
     _confirm_validation_reward_release = False
+    supports_seed_groups = True
 
     def _init_online_rollout_stack(self, actor_rollout_resource_pool):
         if (

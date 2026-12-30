@@ -213,7 +213,8 @@ def test_ltx_forward_keeps_policy_gradients_and_loss_fields(monkeypatch):
     assert engine.module.weights["current"].grad.item() > 0
     assert output["loss"] == pytest.approx(loss.item())
     assert output["metrics"] == {"checked": 1.0}
-    engine._set_adapter.assert_called_once_with("default")
+    engine._set_adapter.assert_not_called()
+    assert engine.module.active == "current"
 
 
 def test_ltx_forward_only_uses_prediction_device(monkeypatch):

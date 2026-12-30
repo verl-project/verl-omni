@@ -2,14 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compose the public AVQA launcher without allocating a GPU."""
 
-import os
-import signal
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
+
+from tests.trainer.omni.megatron_launcher_utils import compose_megatron_launcher_config
 
 
 @pytest.mark.parametrize(
@@ -19,38 +17,28 @@ from omegaconf import OmegaConf
 def test_avqa_full_model_recipe(tmp_path, num_gpus, rollout_gpus, rollout_tp, resource_overrides):
     root = Path(__file__).parents[3]
     launcher = root / "examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_separate_async.sh"
-    env = dict(
-        os.environ,
-        AVQA_CONFIG_ONLY="1",
-        MODEL_PATH="/tmp/model",
-        TRAIN_FILE="/tmp/train_strict.parquet",
-        VAL_FILE="/tmp/validation.parquet",
-        OUTPUT_DIR=str(tmp_path),
-        NUM_GPUS=str(num_gpus),
-        ROLLOUT_GPUS=str(rollout_gpus),
-        ROLLOUT_TP=str(rollout_tp),
-        PYTHON=sys.executable,
+    arguments = (
+        ("ray_kwargs.ray_init.num_cpus=12", "+ray_kwargs.ray_init.object_store_memory=2147483648")
+        if resource_overrides
+        else ()
     )
-    command = ["bash", str(launcher)]
-    if resource_overrides:
-        command.extend(["ray_kwargs.ray_init.num_cpus=12", "+ray_kwargs.ray_init.object_store_memory=2147483648"])
-    process = subprocess.Popen(
-        command,
-        cwd=root,
-        env=env,
-        start_new_session=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    returncode, stderr, config_path = compose_megatron_launcher_config(
+        launcher,
+        tmp_path,
+        tmp_path / "_stub",
+        env_overrides={
+            "AVQA_CONFIG_ONLY": "1",
+            "MODEL_PATH": "/tmp/model",
+            "TRAIN_FILE": "/tmp/train_strict.parquet",
+            "VAL_FILE": "/tmp/validation.parquet",
+            "NUM_GPUS": str(num_gpus),
+            "ROLLOUT_GPUS": str(rollout_gpus),
+            "ROLLOUT_TP": str(rollout_tp),
+        },
+        arguments=arguments,
     )
-    try:
-        _, stderr = process.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.communicate(timeout=10)
-        pytest.fail("AVQA config composition timed out")
-    assert process.returncode == 0, stderr[-3000:]
-    [config_path] = tmp_path.glob("run.*/config.yaml")
+    assert returncode == 0, stderr[-3000:]
+    assert config_path is not None
     config = OmegaConf.load(config_path)
     actor, rollout = config.actor_rollout_ref.actor, config.actor_rollout_ref.rollout
     assert config.data.train_files == "/tmp/train_strict.parquet"

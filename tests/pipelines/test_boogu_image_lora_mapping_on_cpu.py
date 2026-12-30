@@ -171,7 +171,6 @@ def _mapper(pipeline_cls=None, transformer: nn.Module | None = None):
     the pushed keys against), so the tests must supply one: a bare ``__new__``
     instance would silently skip the binding check and let a regression through.
     """
-    pytest.importorskip("vllm_omni")
     if pipeline_cls is None:
         from verl_omni.pipelines.boogu_image_flow_grpo.vllm_omni_rollout_adapter import (
             BooguImagePipelineWithLogProb as pipeline_cls,
@@ -385,7 +384,6 @@ class TestVllmManagerInterplay:
 
     @pytest.fixture()
     def match(self):
-        pytest.importorskip("vllm_omni")
         from vllm_omni.lora.binding import _match_target_modules
 
         return _match_target_modules
@@ -585,7 +583,6 @@ class TestRegisteredPipelinesExposeTheMapper:
 
     @pytest.mark.parametrize("algorithm", ALGORITHMS)
     def test_registered_pipeline_defines_the_mapper(self, algorithm):
-        pytest.importorskip("vllm_omni")
         import verl_omni.pipelines  # noqa: F401  (populates the registry)
         from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 
@@ -598,7 +595,6 @@ class TestRegisteredPipelinesExposeTheMapper:
 
     @pytest.mark.parametrize("algorithm", ALGORITHMS)
     def test_registered_pipeline_mapper_translates_the_recipe(self, algorithm):
-        pytest.importorskip("vllm_omni")
         import verl_omni.pipelines  # noqa: F401
         from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 

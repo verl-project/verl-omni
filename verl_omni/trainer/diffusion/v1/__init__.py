@@ -47,7 +47,7 @@ def resolve_diffusion_trainer_cls(config: Any) -> type:
         trainer_mode = config.trainer.v1.get("trainer_mode", "sync")
         if trainer_mode != "sync":
             raise NotImplementedError(
-                f"TDM reuses the v1 sync trainer; got trainer.v1.trainer_mode={trainer_mode!r}, expected 'sync'."
+                f"V1 distillation requires trainer.v1.trainer_mode='sync', got trainer_mode={trainer_mode!r}."
             )
         return get_diffusion_trainer_cls("sync")
     return get_diffusion_trainer_cls(config.trainer.v1.trainer_mode)

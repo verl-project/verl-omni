@@ -21,6 +21,7 @@ import pytest
 import torch
 from PIL import Image
 from tensordict import TensorDict
+from vllm_omni.diffusion.models.minimax_h3 import packed_sequence as vllm_packed
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
@@ -40,8 +41,6 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.diffusers_training_adapter imp
 from verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter import MiniMaxH3DiffusionNFTPipeline
 from verl_omni.workers.engine.fsdp.diffusers_impl import NFTDiffusersFSDPEngine
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
-
-vllm_packed = pytest.importorskip("vllm_omni.diffusion.models.minimax_h3.packed_sequence")
 
 # A mixed reference set: two images, one video+soundtrack, one silent video and
 # one standalone audio clip. latent_t/h/w=1/4/4 and audio_t=3 give 20 video and

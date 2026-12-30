@@ -32,6 +32,7 @@ from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
 from verl_omni.trainer import main_diffusion
+from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import reuse_proximal_anchor
 from verl_omni.trainer.diffusion.rollout_correction import compute_rollout_corr_metrics_from_batch
 from verl_omni.trainer.diffusion.v1 import trainer_base
@@ -269,6 +270,18 @@ def test_startup_names_the_unmet_requirement(overrides, missing):
     assert reuse_proximal_anchor(_config(*overrides)) is False
     with pytest.raises(ValueError, match=f"reuse_proximal_anchor=true requires .*{missing}"):
         reuse_proximal_anchor(_config(REUSE, *overrides))
+
+
+@pytest.mark.parametrize("field", ["old_log_probs", "old_prev_sample_mean"])
+def test_estimator_fields(monkeypatch, field):
+    config = _config(REUSE, "algorithm.adv_estimator=reader")
+    monkeypatch.setitem(ESTIMATOR_FIELDS_REGISTRY, "reader", ("all_latents",))
+    assert reuse_proximal_anchor(config) is True
+    monkeypatch.setitem(ESTIMATOR_FIELDS_REGISTRY, "reader", ("all_latents", field))
+    for loss_mode in ("flow_grpo", "distill_kl"):
+        config.actor_rollout_ref.actor.diffusion_loss.loss_mode = loss_mode
+        with pytest.raises(ValueError, match="requires an algorithm.adv_estimator that reads neither"):
+            reuse_proximal_anchor(config)
 
 
 def test_legacy_trainer_refuses_reuse_before_ray(monkeypatch):

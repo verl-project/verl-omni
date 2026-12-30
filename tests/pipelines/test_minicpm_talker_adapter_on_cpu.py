@@ -447,10 +447,6 @@ def _replay_payload(text_ids: list[int], response_start: int, audio_codes: list[
     return {"text_ids": text_ids, "response_start": response_start, "audio_codes": audio_codes}
 
 
-@unittest.skipUnless(
-    importlib.util.find_spec("verl") is not None and importlib.util.find_spec("vllm_omni") is not None,
-    "requires the verl_omni dependency stack",
-)
 class TestTalkerAdapterContract(unittest.TestCase):
     """Adapter-level contracts against the imported package modules."""
 
@@ -600,10 +596,6 @@ class TestTalkerAdapterContract(unittest.TestCase):
         torch.testing.assert_close(logits, direct)
 
 
-@unittest.skipUnless(
-    importlib.util.find_spec("verl") is not None and importlib.util.find_spec("vllm_omni") is not None,
-    "requires the verl_omni dependency stack",
-)
 class TestAsyncChunkValidation(unittest.TestCase):
     """async_chunk is validated per pipeline mode."""
 
