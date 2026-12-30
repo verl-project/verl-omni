@@ -625,6 +625,20 @@ def test_adapter_resolves_module_level_reference_sdpa_backend(monkeypatch: pytes
     assert events == [("enter", fake.device), ("exit", fake.device)]
     assert encoded.prompt_embeds.shape == (3, 16)
 
+    # Subclass defined in another module still resolves _reference_sdpa_backend via MRO.
+    sub_mod = types.ModuleType("_fake_magi2_encoder_submod")
+    monkeypatch.setitem(sys.modules, sub_mod.__name__, sub_mod)
+
+    class _EncoderSubclass(_EncoderWithoutMethod):
+        pass
+
+    _EncoderSubclass.__module__ = sub_mod.__name__
+    events.clear()
+    sub_fake = _EncoderSubclass()
+    encoded_sub = Magi2TextEncoderAdapter(sub_fake).encode_with_inputs("hello subclass")
+    assert events == [("enter", sub_fake.device), ("exit", sub_fake.device)]
+    assert encoded_sub.prompt_embeds.shape == (3, 16)
+
 
 def test_streaming_verify_roundtrip_releases_prior_tensors(tmp_path: Path) -> None:
     refs: list[weakref.ReferenceType[torch.Tensor]] = []
@@ -884,6 +898,8 @@ def test_path_validation_and_symlink_escape_rejected(tmp_path: Path, monkeypatch
     for bad_path in (
         "",
         ".",
+        "./.",
+        "././.",
         "/etc/passwd",
         "C:/foo/bar.safetensors",
         "entries/a.safetensors/",
@@ -958,3 +974,213 @@ def test_read_batch_moves_ids_and_mask_to_device_and_trimmed_exports(tmp_path: P
     assert batch.prompt_embeds_mask.device == torch.device("meta")
     assert all(t.device == torch.device("meta") for t in batch.input_ids)
     assert all(t.device == torch.device("meta") for t in batch.attention_mask)
+
+
+def test_finalize_overwrite_never_deletes_manifest_or_unrelated_files(tmp_path: Path) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    cache_dir = tmp_path / "cache"
+    entries_dir = cache_dir / "entries"
+    entries_dir.mkdir(parents=True)
+
+    unrelated = cache_dir / "unrelated.txt"
+    unrelated.write_text("keep-me\n", encoding="utf-8")
+    root_st = cache_dir / "root.safetensors"
+    root_st.write_bytes(b"keep-root")
+    entries_txt = entries_dir / "notes.txt"
+    entries_txt.write_text("keep-notes\n", encoding="utf-8")
+    manifest_path = cache_dir / "manifest.json"
+
+    # (a) Malformed prior manifest pointing directly at manifest.json and unrelated files.
+    malformed_manifest = {
+        "schema_version": 1,
+        "entries": {
+            "bad-manifest": {"file": "manifest.json"},
+            "bad-unrelated": {"file": "unrelated.txt"},
+            "bad-root-st": {"file": "root.safetensors"},
+            "bad-entries-txt": {"file": "entries/notes.txt"},
+        },
+    }
+    manifest_path.write_text(json.dumps(malformed_manifest), encoding="utf-8")
+
+    produce_prompt_embedding_cache(cache_dir, spec, _fixed_samples()[:1], encoder, overwrite=True)
+
+    assert manifest_path.is_file()
+    assert unrelated.read_text(encoding="utf-8") == "keep-me\n"
+    assert root_st.read_bytes() == b"keep-root"
+    assert entries_txt.read_text(encoding="utf-8") == "keep-notes\n"
+    reader = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    assert reader.validate_all() == 1
+
+    # (b) Symlink inside entries/ pointing to manifest.json must never delete manifest.json.
+    symlink_entry = entries_dir / "link_to_manifest.safetensors"
+    symlink_entry.symlink_to(manifest_path)
+    symlink_manifest = {
+        "schema_version": 1,
+        "entries": {
+            "bad-symlink": {"file": "entries/link_to_manifest.safetensors"},
+        },
+    }
+    manifest_path.write_text(json.dumps(symlink_manifest), encoding="utf-8")
+
+    produce_prompt_embedding_cache(cache_dir, spec, _fixed_samples()[:1], encoder, overwrite=True)
+
+    assert manifest_path.is_file()
+    reader2 = PromptEmbeddingCacheReader.open(cache_dir, spec)
+    assert reader2.validate_all() == 1
+
+
+def test_writer_exit_cleans_staged_shards_when_implicit_finalize_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    encoder = _TinyDeterministicEncoder(hidden_size=16, dtype=torch.bfloat16)
+    spec = _make_spec(hidden_size=16, dtype="bfloat16")
+    samples = _fixed_samples()[:2]
+
+    def _fail_write_json(_target: Path, _payload: Any) -> None:
+        raise OSError("disk full")
+
+    # (a) Fresh cache directory: failed implicit finalize leaves zero orphan shards.
+    fresh_dir = tmp_path / "fresh_cache"
+    with monkeypatch.context() as mp:
+        mp.setattr(cache_mod, "_atomic_write_json", _fail_write_json)
+        with pytest.raises(OSError, match="disk full"):
+            with PromptEmbeddingCacheWriter(fresh_dir, spec) as writer:
+                enc0 = encoder.encode_with_inputs(samples[0].prompt, samples[0].groups)
+                writer.write_entry(samples[0].sample_id, enc0, prompt=samples[0].prompt)
+                assert len(list((fresh_dir / "entries").iterdir())) == 1
+
+    assert list((fresh_dir / "entries").iterdir()) == []
+    assert not (fresh_dir / "manifest.json").exists()
+
+    # (b) Existing cache with overwrite=True: failed implicit finalize preserves old cache with no leaked shards.
+    existing_dir = tmp_path / "existing_cache"
+    produce_prompt_embedding_cache(existing_dir, spec, samples[:1], encoder)
+    prior_entries = {p.name for p in (existing_dir / "entries").iterdir()}
+    prior_manifest = json.loads((existing_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cache_mod, "_atomic_write_json", _fail_write_json)
+        with pytest.raises(OSError, match="disk full"):
+            with PromptEmbeddingCacheWriter(existing_dir, spec, overwrite=True) as writer:
+                enc1 = encoder.encode_with_inputs(samples[1].prompt, samples[1].groups)
+                writer.write_entry(samples[1].sample_id, enc1, prompt=samples[1].prompt)
+                assert len(list((existing_dir / "entries").iterdir())) == len(prior_entries) + 1
+
+    assert {p.name for p in (existing_dir / "entries").iterdir()} == prior_entries
+    assert json.loads((existing_dir / "manifest.json").read_text(encoding="utf-8")) == prior_manifest
+
+
+def test_resolve_model_revision_ignores_non_hf_snapshots_ancestor(tmp_path: Path) -> None:
+    # Git checkout nested under an arbitrary ancestor named "snapshots" must resolve the Git SHA.
+    git_sha = "1234567890abcdef1234567890abcdef12345678"
+    git_model = tmp_path / "snapshots" / "models" / "qwen"
+    (git_model / ".git").mkdir(parents=True)
+    (git_model / ".git" / "HEAD").write_text(f"{git_sha}\n", encoding="utf-8")
+    assert resolve_model_revision(git_model) == git_sha
+
+    # Non-git directory under an arbitrary "snapshots" ancestor must NOT capture "models".
+    plain_under_snapshots = tmp_path / "other" / "snapshots" / "models" / "qwen"
+    plain_under_snapshots.mkdir(parents=True)
+    with pytest.raises(PromptCacheError, match="Could not resolve model revision"):
+        resolve_model_revision(plain_under_snapshots)
+    assert resolve_model_revision(plain_under_snapshots, fallback_revision="fb-rev") == "fb-rev"
+
+    # Leaf snapshots/<sha> without HF Hub markers (models--*, refs/, blobs/) is not treated as HF cache.
+    unmarked_snap = tmp_path / "plain_parent" / "snapshots" / git_sha
+    unmarked_snap.mkdir(parents=True)
+    with pytest.raises(PromptCacheError, match="Could not resolve model revision"):
+        resolve_model_revision(unmarked_snap)
+
+    # Custom HF repo directory containing refs/ or blobs/ is accepted when leaf is a hex SHA.
+    custom_hf = tmp_path / "custom_repo"
+    (custom_hf / "refs").mkdir(parents=True)
+    custom_snap = custom_hf / "snapshots" / git_sha
+    custom_snap.mkdir(parents=True)
+    assert resolve_model_revision(custom_snap) == git_sha
+
+
+def test_reference_digest_pil_image_and_fail_fast_unsupported_types() -> None:
+    pil_image = pytest.importorskip("PIL.Image")
+
+    img_a = pil_image.new("RGB", (4, 4), color=(10, 20, 30))
+    img_b = pil_image.new("RGB", (4, 4), color=(10, 20, 30))
+    img_c = pil_image.new("RGB", (4, 4), color=(10, 20, 30))
+    img_c.putpixel((2, 3), (11, 20, 30))
+
+    digest_a = compute_reference_digest([{"image": img_a}])
+    assert compute_reference_digest([{"image": img_b}]) == digest_a
+    assert compute_reference_digest([{"image": img_c}]) != digest_a
+
+    # Bytes/bytearray values hash deterministically.
+    assert compute_reference_digest([{"blob": b"abc"}]) == compute_reference_digest([{"blob": bytearray(b"abc")}])
+    assert compute_reference_digest([{"blob": b"abc"}]) != compute_reference_digest([{"blob": b"abd"}])
+
+    # Unsupported reference objects and non-finite floats raise PromptCacheError (never raw TypeError).
+    with pytest.raises(PromptCacheError, match="Unsupported reference value type"):
+        compute_reference_digest([{"image": object()}])
+    with pytest.raises(PromptCacheError, match="Non-finite float"):
+        compute_reference_digest([{"weight": float("nan")}])
+    with pytest.raises(PromptCacheError, match="keys must be strings"):
+        compute_reference_digest([{1: "bad"}])
+
+    class _CountingFakeEncoder:
+        def __init__(self) -> None:
+            self.device = torch.device("cpu")
+            self.build_calls = 0
+
+        def build_inputs(self, prompt: str, groups: list[dict[str, Any]]) -> tuple[dict[str, torch.Tensor], int]:
+            self.build_calls += 1
+            return {
+                "input_ids": torch.tensor([[1, 2, 3, 4]], dtype=torch.int64),
+                "attention_mask": torch.ones((1, 4), dtype=torch.int64),
+            }, 1
+
+        def _embed(self, inputs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+            seq = inputs["input_ids"].shape[1]
+            return torch.ones((1, seq, 16), dtype=torch.bfloat16), torch.arange(seq).unsqueeze(0)
+
+        def encode_prepared(self, features: dict[str, Any]) -> torch.Tensor:
+            return features["inputs_embeds"][0, features["prompt_start"] :].to(device="cpu", dtype=torch.bfloat16)
+
+    fake = _CountingFakeEncoder()
+    adapter = Magi2TextEncoderAdapter(fake)
+
+    with pytest.raises(PromptCacheError, match="Unsupported reference value type"):
+        adapter.encode_with_inputs("prompt", groups=[{"image": object()}])
+    assert fake.build_calls == 0
+
+    encoded = adapter.encode_with_inputs("prompt", groups=[{"image": img_a}])
+    assert fake.build_calls == 1
+    assert encoded.reference_digest == digest_a
+
+
+def test_reference_digest_audio_track_sentinel_and_tilde_expansion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # (a) {"audio": "track"} sentinel must not hash a same-named "track" file in CWD.
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+
+    digest_without_file = compute_reference_digest([{"video": "clip.mp4", "audio": "track"}])
+    (cwd_dir / "track").write_bytes(b"unrelated local file named track")
+    digest_with_file = compute_reference_digest([{"video": "clip.mp4", "audio": "track"}])
+    assert digest_with_file == digest_without_file
+
+    # (b) Tilde-prefixed paths expand HOME and hash file contents.
+    fake_home = tmp_path / "home_dir"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    ref_file = fake_home / "ref_frame.bin"
+    ref_file.write_bytes(b"frame-v1")
+
+    tilde_digest_v1 = compute_reference_digest([{"image": "~/ref_frame.bin"}])
+    abs_digest_v1 = compute_reference_digest([{"image": str(ref_file)}])
+    assert tilde_digest_v1 == abs_digest_v1
+    assert compute_reference_digest([{"image": Path("~/ref_frame.bin")}]) == tilde_digest_v1
+
+    ref_file.write_bytes(b"frame-v2")
+    assert compute_reference_digest([{"image": "~/ref_frame.bin"}]) != tilde_digest_v1

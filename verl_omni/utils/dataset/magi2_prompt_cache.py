@@ -33,8 +33,10 @@ import copy
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
+import sys
 import tempfile
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
@@ -183,14 +185,20 @@ _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 def _extract_hf_snapshot_revision(path: Path) -> str | None:
-    """Extract ``<rev>`` when ``path`` lives inside a HF ``snapshots/<rev>`` directory."""
+    """Extract ``<rev>`` when ``path`` is a validated HF Hub ``snapshots/<sha>`` leaf directory."""
     parts = path.parts
-    for idx in range(len(parts) - 2, -1, -1):
-        if parts[idx] == "snapshots" and idx + 1 < len(parts):
-            candidate = parts[idx + 1]
-            if candidate and candidate not in (".", ".."):
-                return candidate
-    return None
+    if len(parts) < 3 or parts[-2] != "snapshots":
+        return None
+    candidate = parts[-1]
+    if not _HEX_SHA_RE.match(candidate):
+        return None
+    hub_repo_dir = path.parent.parent
+    is_hf_hub_dir = (
+        hub_repo_dir.name.startswith(("models--", "datasets--", "spaces--"))
+        or (hub_repo_dir / "refs").is_dir()
+        or (hub_repo_dir / "blobs").is_dir()
+    )
+    return candidate if is_hf_hub_dir else None
 
 
 def _resolve_git_dir(model_dir: Path) -> Path | None:
@@ -375,40 +383,77 @@ def _try_file_reference_record(value: str | Path, *, key: str | None = None) -> 
     if isinstance(value, str):
         if not value or "\x00" in value or len(value) > 4096 or "://" in value:
             return None
+        if isinstance(key, str) and key.lower() == "audio" and value == "track":
+            return None
         if not (_is_path_key(key) or _looks_like_explicit_path(value)):
             return None
         path = Path(value)
     else:
         path = value
     try:
+        path = path.expanduser()
         if not path.is_file():
             return None
         digest = sha256_file(path)
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     return {"__file_path__": str(path), "__sha256__": digest}
 
 
+def _try_pil_image_record(value: Any) -> dict[str, Any] | None:
+    pil_image_mod = sys.modules.get("PIL.Image")
+    image_cls = getattr(pil_image_mod, "Image", None)
+    if image_cls is None or not isinstance(value, image_cls):
+        return None
+    return {
+        "__pil_image__": {
+            "mode": value.mode,
+            "size": list(value.size),
+            "sha256": _sha256_bytes(value.tobytes()),
+        }
+    }
+
+
+def _normalize_reference_mapping(mapping: Mapping[Any, Any]) -> dict[str, Any]:
+    bad_types = [type(k).__name__ for k in mapping if not isinstance(k, str)]
+    if bad_types:
+        raise PromptCacheError(f"Reference mapping keys must be strings, got {bad_types}")
+    return {k: _normalize_reference_value(mapping[k], key=k) for k in sorted(mapping.keys())}
+
+
 def _normalize_reference_value(value: Any, *, key: str | None = None) -> Any:
-    if isinstance(value, Path):
+    if value is None or isinstance(value, bool | int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise PromptCacheError(f"Non-finite float reference value for key {key!r}: {value!r}")
+        return value
+    if isinstance(value, str | Path):
         record = _try_file_reference_record(value, key=key)
         return record if record is not None else str(value)
-    if isinstance(value, str):
-        record = _try_file_reference_record(value, key=key)
-        return record if record is not None else value
+    if isinstance(value, bytes | bytearray | memoryview):
+        return {"__bytes_sha256__": _sha256_bytes(bytes(value))}
+    if (pil_record := _try_pil_image_record(value)) is not None:
+        return pil_record
     if isinstance(value, Mapping):
-        return {k: _normalize_reference_value(value[k], key=k) for k in sorted(value.keys())}
+        return _normalize_reference_mapping(value)
     if isinstance(value, list | tuple):
         return [_normalize_reference_value(item, key=key) for item in value]
-    return value
+    raise PromptCacheError(f"Unsupported reference value type {type(value).__name__!r} for key {key!r}")
 
 
 def compute_reference_digest(groups: Sequence[Mapping[str, Any]] | None) -> str:
     """Compute a deterministic SHA-256 digest for reference-media group descriptors."""
     if not groups:
         return _sha256_bytes(b"[]")
+    if not isinstance(groups, Sequence) or isinstance(groups, str | bytes):
+        raise PromptCacheError(f"groups must be a sequence of mappings, got {type(groups).__name__}")
     normalized = [_normalize_reference_value(group) for group in groups]
-    return _sha256_bytes(_canonical_json(normalized).encode("utf-8"))
+    try:
+        encoded = _canonical_json(normalized).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PromptCacheError(f"Failed to serialize reference descriptors: {exc}") from exc
+    return _sha256_bytes(encoded)
 
 
 def _normalize_dtype_name(dtype: str | torch.dtype) -> str:
@@ -714,6 +759,19 @@ class Magi2PromptEncoderProtocol(Protocol):
         ...
 
 
+def _resolve_reference_sdpa_backend(encoder: Any) -> Any:
+    sdpa_ctx = getattr(encoder, "_reference_sdpa_backend", None)
+    if sdpa_ctx is not None:
+        return sdpa_ctx
+    for cls in type(encoder).__mro__:
+        encoder_module = inspect.getmodule(cls)
+        if encoder_module is not None:
+            sdpa_ctx = getattr(encoder_module, "_reference_sdpa_backend", None)
+            if sdpa_ctx is not None:
+                return sdpa_ctx
+    return None
+
+
 class Magi2TextEncoderAdapter:
     """Adapter exposing vLLM-Omni's ``Magi2TextEncoder`` via ``Magi2PromptEncoderProtocol``.
 
@@ -732,6 +790,7 @@ class Magi2TextEncoderAdapter:
         groups: list[dict[str, Any]] | None = None,
     ) -> EncodedPrompt:
         """Run ``encoder`` once and return embeddings plus exact token/mask bindings."""
+        ref_digest = compute_reference_digest(groups) if groups else None
         inputs, prompt_start = self._encoder.build_inputs(prompt, groups or [])
         input_ids = inputs["input_ids"].detach().to(device="cpu", dtype=torch.int64).clone()
         attention_mask = inputs["attention_mask"].detach().to(device="cpu").clone()
@@ -741,10 +800,7 @@ class Magi2TextEncoderAdapter:
             for key, value in inputs.items()
             if isinstance(value, torch.Tensor)
         }
-        sdpa_ctx = getattr(self._encoder, "_reference_sdpa_backend", None)
-        if sdpa_ctx is None:
-            encoder_module = inspect.getmodule(type(self._encoder))
-            sdpa_ctx = getattr(encoder_module, "_reference_sdpa_backend", None) if encoder_module is not None else None
+        sdpa_ctx = _resolve_reference_sdpa_backend(self._encoder)
         ctx = nullcontext() if sdpa_ctx is None else sdpa_ctx(device)
         with ctx:
             embeds, positions = self._encoder._embed(device_inputs)
@@ -758,7 +814,6 @@ class Magi2TextEncoderAdapter:
         }
         prompt_embeds = self._encoder.encode_prepared(features)
         prompt_embeds_mask = torch.ones((prompt_embeds.shape[0],), dtype=torch.bool)
-        ref_digest = compute_reference_digest(groups) if groups else None
         return EncodedPrompt(
             prompt_embeds=prompt_embeds,
             input_ids=input_ids,
@@ -916,6 +971,8 @@ def _validate_relative_entry_path(rel_path: str) -> str:
     if win.is_absolute() or win.drive:
         raise PromptCacheCorruptionError(f"Entry path escapes cache directory: {rel_path!r}")
     pure = PurePosixPath(rel_path)
+    if not pure.parts:
+        raise PromptCacheCorruptionError(f"Invalid entry path in manifest: {rel_path!r}")
     if pure.is_absolute() or ".." in pure.parts:
         raise PromptCacheCorruptionError(f"Entry path escapes cache directory: {rel_path!r}")
     return rel_path
@@ -990,6 +1047,32 @@ def _unlink_paths_best_effort(paths: Iterable[Path]) -> None:
             continue
 
 
+def _is_reclaimable_shard(
+    cache_dir: Path,
+    rel_path: str,
+    *,
+    resolved_root: Path,
+    entries_root: Path,
+    manifest_resolved: Path,
+    new_resolved: set[Path],
+) -> Path | None:
+    try:
+        candidate = _resolve_entry_path(cache_dir, rel_path, resolved_root=resolved_root)
+    except PromptCacheError:
+        return None
+    if (resolved_root / rel_path).is_symlink():
+        return None
+    try:
+        rel_to_entries = candidate.relative_to(entries_root)
+    except ValueError:
+        return None
+    if not rel_to_entries.parts or candidate.suffix != ".safetensors":
+        return None
+    if candidate == manifest_resolved or candidate in new_resolved:
+        return None
+    return candidate
+
+
 class PromptEmbeddingCacheWriter:
     """Atomic writer for MAGI-2 offline prompt-embedding caches."""
 
@@ -1023,11 +1106,20 @@ class PromptEmbeddingCacheWriter:
     def __enter__(self) -> PromptEmbeddingCacheWriter:
         return self
 
+    def _cleanup_staged_files(self) -> None:
+        _unlink_paths_best_effort(self._staged_files)
+        self._staged_files.clear()
+
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if exc_type is None and not self._finalized:
-            self.finalize()
+            try:
+                self.finalize()
+            except BaseException:
+                if not self._finalized:
+                    self._cleanup_staged_files()
+                raise
         elif exc_type is not None and not self._finalized:
-            _unlink_paths_best_effort(self._staged_files)
+            self._cleanup_staged_files()
 
     def write_entry(
         self,
@@ -1144,7 +1236,13 @@ class PromptEmbeddingCacheWriter:
         return dict(record)
 
     def finalize(self) -> Path:
-        """Atomically write ``manifest.json``, seal this build, and remove superseded shards."""
+        """Atomically write ``manifest.json``, seal this build, and remove superseded shards.
+
+        When ``overwrite=True``, superseded shards from the previous build are unlinked
+        after the new manifest is published. Readers opened prior to publication must
+        reopen afterward, or callers serving live readers should publish to versioned
+        cache directories.
+        """
         manifest_path = self.cache_dir / MANIFEST_FILENAME
         if self._finalized:
             return manifest_path
@@ -1157,10 +1255,13 @@ class PromptEmbeddingCacheWriter:
         }
         _atomic_write_json(manifest_path, manifest)
         self._finalized = True
+        self._staged_files.clear()
 
         new_files = {record["file"] for record in self._entries.values()}
         superseded = (old_files | self._superseded_intra_build) - new_files
         resolved_root = self.cache_dir.resolve()
+        entries_root = (resolved_root / ENTRIES_DIRNAME).resolve()
+        manifest_resolved = manifest_path.resolve()
         new_resolved = set()
         for rel_path in new_files:
             try:
@@ -1169,11 +1270,15 @@ class PromptEmbeddingCacheWriter:
                 continue
         paths_to_remove: list[Path] = []
         for rel_path in superseded:
-            try:
-                candidate = _resolve_entry_path(self.cache_dir, rel_path, resolved_root=resolved_root)
-            except PromptCacheError:
-                continue
-            if candidate not in new_resolved:
+            candidate = _is_reclaimable_shard(
+                self.cache_dir,
+                rel_path,
+                resolved_root=resolved_root,
+                entries_root=entries_root,
+                manifest_resolved=manifest_resolved,
+                new_resolved=new_resolved,
+            )
+            if candidate is not None:
                 paths_to_remove.append(candidate)
         _unlink_paths_best_effort(paths_to_remove)
         return manifest_path
