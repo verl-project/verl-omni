@@ -16,6 +16,7 @@ on:
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
       - "tests/utils/**"
+      - "tests/smoke_rendezvous.py"
       - "pyproject.toml"
       - ".github/workflows/npu_smoke.yml"
       - ".github/actions/run-with-retry/**"

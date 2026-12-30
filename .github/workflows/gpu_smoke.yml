@@ -16,6 +16,7 @@ on:
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
       - "tests/utils/**"
+      - "tests/smoke_rendezvous.py"
       - "tests/model_merger/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
