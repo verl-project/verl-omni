@@ -323,13 +323,16 @@ def _packed_logits(requires_grad: bool = False) -> torch.Tensor:
 
 
 class TestAdaptModelOutputs:
-    def test_masked_positions_take_the_joint_and_every_other_position_keeps_verl(self):
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+    def test_masked_positions_take_the_joint_and_every_other_position_keeps_verl(self, dtype):
         micro_batch, tokens = _duplex_micro_batch(seed=0)
-        logits = _packed_logits()
+        logits = _packed_logits().to(dtype)
         with torch.no_grad():
             verl_output = _verl_model_output(logits, micro_batch, calculate_entropy=True)
+        assert verl_output["log_probs"].values().dtype == dtype  # bf16 comes back under mixed precision
         output = _hook(logits, verl_output, micro_batch, _model_config())
         new_log_probs, verl_log_probs = output["log_probs"].values(), verl_output["log_probs"].values()
+        assert new_log_probs.dtype == torch.float32
 
         # Brute force over every response position: sample i's position r is the token at packed row
         # off_i + seq_len_i − resp_len_i + r, scored by the logit row one earlier (verl's roll).
@@ -341,7 +344,7 @@ class TestAdaptModelOutputs:
                 action = tokens[sample][prompt + r].item()
                 if mask_bit:
                     expected = two_stage_logprob(
-                        logits[0, row],
+                        logits[0, row].float(),
                         action,
                         chunk_eos_id=_CHUNK_EOS,
                         forbidden_index=_FORBIDDEN,

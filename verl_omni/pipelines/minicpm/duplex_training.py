@@ -125,7 +125,7 @@ class MiniCPMODuplexTrainingMixin:
         action_ids = output_args["input_ids_rmpad_rolled"][packed_rows]
         temperature = torch.as_tensor(output_args["temperature_rmpad"], device=logits_rmpad.device)[packed_rows]
         response_logits = logits_rmpad[packed_rows]
-        apply = micro_batch["response_mask"].values() != 0
+        apply = (micro_batch["response_mask"].values() != 0).to(logits_rmpad.device)
         joint = torch.cat(
             [
                 checkpoint(
@@ -140,7 +140,7 @@ class MiniCPMODuplexTrainingMixin:
                 for start in range(0, apply.shape[0], _DUPLEX_LOGPROB_CHUNK_ROWS)
             ]
         )
-        verl_log_probs = model_output["log_probs"].values()
+        verl_log_probs = model_output["log_probs"].values().to(joint.dtype)
         return {
             **model_output,
             "log_probs": torch.nested.nested_tensor_from_jagged(
