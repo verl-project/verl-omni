@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU tests for the omni v1 trainers' rendezvous port-range wiring (OmniPPOTrainer)."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -56,6 +57,7 @@ class _RoleWorkerGroup:
 
     def __init__(self, role):
         self.role = role
+        self.workers = ["w0", "w1"]
 
     def init_model(self):
         _RoleWorkerGroup.init_model_calls.append(self.role)
@@ -68,27 +70,29 @@ class _RoleWorkerGroup:
 
 
 class _FakeServerSide:
-    rollout_replicas: list = []
-    created_via: list[str] = []
+    """Manager-actor stand-in that records how each pool is requested."""
+
+    STANDALONE_POOL = "standalone"
+    HYBRID_POOL = "hybrid"
     create_kwargs: list[dict] = []
+    pool_calls: list[tuple[str, dict]] = []
 
     def __init__(self, *args, **kwargs):
-        pass
+        # Actor-handle surface: ``handle.init_*_pool.remote(**kwargs)``.
+        self.init_hybrid_pool = self._pool(self.HYBRID_POOL)
+        self.init_standalone_pool = self._pool(self.STANDALONE_POOL)
 
     @classmethod
     def create(cls, *args, **kwargs):
-        cls.created_via.append("create")
         cls.create_kwargs.append(kwargs)
         return cls()
 
-    @classmethod
-    def create_empty(cls, *args, **kwargs):
-        cls.created_via.append("create_empty")
-        cls.create_kwargs.append(kwargs)
-        return cls()
+    def _pool(self, name):
+        def remote(**kwargs):
+            type(self).pool_calls.append((name, kwargs))
+            return f"{name}-pool-ref"
 
-    def get_replicas(self):
-        return []
+        return SimpleNamespace(remote=remote)
 
     def sleep_replicas(self):
         pass
@@ -150,6 +154,9 @@ def _config(port_range=None, standalone_gpu_memory_utilization=None):
                     "checkpoint_engine": {"backend": "naive"},
                     "prometheus": {"enable": False},
                     "gpu_memory_utilization": 0.4,
+                    "tensor_model_parallel_size": 1,
+                    "data_parallel_size": 1,
+                    "pipeline_model_parallel_size": 1,
                 },
             },
             "reward": {"reward_model": {"enable": False}},
@@ -175,8 +182,8 @@ def _config(port_range=None, standalone_gpu_memory_utilization=None):
 def stubbed_setup(monkeypatch):
     _RecordingWorkerGroup.created = []
     _RoleWorkerGroup.init_model_calls = []
-    _FakeServerSide.created_via = []
     _FakeServerSide.create_kwargs = []
+    _FakeServerSide.pool_calls = []
     monkeypatch.setattr(omni_trainer_base, "RayWorkerGroup", _RecordingWorkerGroup)
     monkeypatch.setattr(omni_trainer_base, "create_colocated_worker_cls", lambda class_dict: class_dict)
     monkeypatch.setattr(omni_trainer_base, "RayClassWithInitArgs", lambda **kwargs: kwargs)
@@ -185,6 +192,13 @@ def stubbed_setup(monkeypatch):
     monkeypatch.setattr(omni_trainer_base, "CheckpointEngineManager", _FakeServerSide)
     monkeypatch.setattr(omni_trainer_base, "omega_conf_to_dataclass", lambda cfg: cfg)
     monkeypatch.setattr(omni_trainer_base, "value_loss", lambda *args, **kwargs: None)
+    # Pool requests are plain strings without a Ray cluster: resolve them in call order.
+    monkeypatch.setattr(
+        omni_trainer_base.ray,
+        "wait",
+        lambda refs, num_returns=1, timeout=None: (refs[:num_returns], refs[num_returns:]),
+    )
+    monkeypatch.setattr(omni_trainer_base.ray, "get", lambda refs, **kwargs: refs)
     return _RecordingWorkerGroup
 
 
@@ -208,17 +222,12 @@ def test_setup_without_range_passes_no_master_port_range(stubbed_setup):
 class _SeparateAsyncHarness(_SetupHarness, OmniPPOTrainerSeparateAsync):
     def __init__(self, config, enable_hybrid_replicas=True):
         super().__init__(config)
-        self.llm_server_manager = MagicMock()
-        self.llm_server_manager.rollout_replicas = []
         self._enable_hybrid_replicas = enable_hybrid_replicas
-        self.balancer_adds = 0
-
-    def add_replicas_to_balancer(self):
-        self.balancer_adds += 1
+        # Placement-group reservation is verl's Ray path; not under test here.
+        self._reserve_resource_pools = lambda: None
 
 
 def _stub_separate_async(monkeypatch):
-    monkeypatch.setattr(ray_omni_trainer_separate_async, "LLMServerManager", _FakeServerSide)
     monkeypatch.setattr(ray_omni_trainer_separate_async, "OmniCheckpointEngineManager", MagicMock())
     monkeypatch.setattr(ray_omni_trainer_separate_async, "omega_conf_to_dataclass", lambda cfg: cfg)
 
@@ -233,7 +242,10 @@ def test_separate_async_setup_gives_groups_sub_ranges_and_lora_manager(stubbed_s
     assert 21000 <= lo < hi <= 22000
     assert harness.standalone_checkpoint_manager is not None
     assert harness.current_mode is HybridEngineMode.ROLLOUT
-    assert harness.balancer_adds == 1
+    # The standalone pool starts before the hybrid one and takes the ranks after its two replicas.
+    assert [name for name, _ in _FakeServerSide.pool_calls] == ["standalone", "hybrid"]
+    [standalone_kwargs] = [kwargs for name, kwargs in _FakeServerSide.pool_calls if name == "standalone"]
+    assert standalone_kwargs["start_rank"] == 2
 
 
 def test_separate_async_setup_applies_standalone_memory_budget_to_a_config_copy(stubbed_setup, monkeypatch):
@@ -241,9 +253,9 @@ def test_separate_async_setup_applies_standalone_memory_budget_to_a_config_copy(
     harness = _SeparateAsyncHarness(_config(standalone_gpu_memory_utilization=0.85))
     harness._setup()
 
-    # Standalone replicas have dedicated GPUs: their manager gets its own memory
+    # Standalone replicas have dedicated GPUs: their pool gets its own memory
     # budget on a config deepcopy, leaving the trainer's config unmutated.
-    [standalone_kwargs] = [kw for kw in _FakeServerSide.create_kwargs if kw.get("start_rank") == 0]
+    [standalone_kwargs] = [kwargs for name, kwargs in _FakeServerSide.pool_calls if name == "standalone"]
     assert standalone_kwargs["config"].actor_rollout_ref.rollout.gpu_memory_utilization == 0.85
     assert harness.config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.4
 
@@ -253,10 +265,12 @@ def test_separate_async_setup_without_hybrid_replicas_stays_in_trainer_mode(stub
     harness = _SeparateAsyncHarness(_config(), enable_hybrid_replicas=False)
     harness._setup()
 
-    # No colocated replicas on the training GPUs: rollout is served by the
-    # standalone pool only, so the trainer never lends an engine it does not have.
+    # No colocated replicas on the training GPUs: only the standalone pool is requested,
+    # before the trainer initializes, and nothing on the training side receives weights.
     assert harness.current_mode is HybridEngineMode.TRAINER
-    assert harness.balancer_adds == 0
+    assert [name for name, _ in _FakeServerSide.pool_calls] == ["standalone"]
+    assert harness.checkpoint_manager is None
+    assert harness.standalone_checkpoint_manager is not None
 
 
 def test_setup_registers_and_inits_separate_ref_policy_group(stubbed_setup):
@@ -273,13 +287,17 @@ def test_setup_registers_and_inits_separate_ref_policy_group(stubbed_setup):
     assert harness.ref_policy_wg.role == str(Role.RefPolicy)
 
 
-def test_setup_without_hybrid_replicas_serves_rollout_from_empty_manager(stubbed_setup):
+def test_setup_without_hybrid_replicas_skips_hybrid_pool_and_checkpoint_manager(stubbed_setup):
     harness = _SetupHarness(_config())
     harness._enable_hybrid_replicas = False
 
     OmniPPOTrainer._setup(harness)
 
-    assert _FakeServerSide.created_via == ["create_empty"]
+    # One empty manager is created either way; without hybrid replicas no pool is
+    # requested from it and nothing on the training side receives weights.
+    assert _FakeServerSide.create_kwargs == [{"config": harness.config}]
+    assert _FakeServerSide.pool_calls == []
+    assert harness.checkpoint_manager is None
     assert harness.checkpoint_loaded
 
 

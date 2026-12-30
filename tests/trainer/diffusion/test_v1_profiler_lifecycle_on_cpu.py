@@ -26,7 +26,9 @@ from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradient
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 
 
-def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, resumed_step=0, val_only=False):
+def make_trainer(
+    monkeypatch, *, mode="sync", continuous=False, fail_at=None, resumed_step=0, val_only=False, controller=False
+):
     events = []
     cls = {
         "sync": PolicyGradientDiffusionTrainerV1Sync,
@@ -51,6 +53,17 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
         }
     )
     trainer.use_reference_policy = False
+    trainer._is_composite = False
+    if controller:
+        trainer.config.global_profiler.tool = "nsys"
+        trainer.config.global_profiler.global_tool_config = {
+            "nsys": {"controller_nsight_options": {"capture-range": "cudaProfilerApi"}}
+        }
+        platform = SimpleNamespace(
+            profiler_start=lambda: events.append(("controller", "start", trainer.global_steps)),
+            profiler_stop=lambda: events.append(("controller", "stop", trainer.global_steps)),
+        )
+        monkeypatch.setattr("verl_omni.utils.nsight.get_platform", lambda: platform)
     trainer._init_profile_state()
     trainer.use_teacher_policy = False
     trainer.ref_policy_wg = None
@@ -75,10 +88,16 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
         )
 
     trainer.actor_rollout_wg = backend("actor")
-    trainer.llm_server_manager = backend("rollout")
-    trainer.standalone_server_manager = backend("standalone")
+    rollout = backend("rollout")
+    trainer.llm_server_manager = SimpleNamespace(
+        start_profile=SimpleNamespace(remote=Mock(side_effect=rollout.start_profile)),
+        stop_profile=SimpleNamespace(remote=Mock(side_effect=rollout.stop_profile)),
+    )
     trainer.checkpoint_manager = SimpleNamespace(sleep_replicas=lambda: events.append(("sleep", trainer.global_steps)))
-    trainer._reissue_inflight_prompts = lambda: events.append(("reissue", trainer.global_steps))
+    trainer._resume_checkpoint_dir = None
+    trainer.streaming_dataloader = SimpleNamespace(
+        load_checkpoint=SimpleNamespace(remote=lambda *args: events.append(("reissue", trainer.global_steps)) or {})
+    )
     trainer.on_train_begin = lambda: events.append(("warmup", trainer.global_steps))
     trainer.on_step_begin = lambda: None
     trainer.checkpoint_manager.update_weights = Mock(return_value={})
@@ -110,17 +129,13 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
     monkeypatch.setattr(trainer_base, "tq", Mock())
     monkeypatch.setattr(trainer_base, "tqdm", Mock())
     monkeypatch.setattr(trainer_base, "marked_timer", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(trainer_base.ray, "get", lambda value, **kwargs: value)
     monkeypatch.setattr(trainer_sync, "marked_timer", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(trainer_separate_async, "marked_timer", lambda *args, **kwargs: nullcontext())
     if mode == "colocate_async":
         manager = trainer.llm_server_manager
-        manager.server_addresses = ["rollout"]
-        manager.server_handles = [Mock()]
-        manager.global_load_balancer = SimpleNamespace(
-            remove_servers=SimpleNamespace(remote=lambda _: events.append(("route_close", trainer.global_steps))),
-            add_servers=SimpleNamespace(remote=lambda _: events.append(("route_open", trainer.global_steps))),
-        )
-        trainer.checkpoint_manager.abort_replicas = lambda: events.append(("abort", trainer.global_steps))
+        manager.disable_pool = SimpleNamespace(remote=lambda _: events.append(("route_close", trainer.global_steps)))
+        manager.enable_pool = SimpleNamespace(remote=lambda _: events.append(("route_open", trainer.global_steps)))
         trainer.checkpoint_manager.update_weights = lambda step: events.append(("sync_weights", step))
         trainer.checkpoint_manager.resume_generation_replicas = lambda: events.append(("resume", trainer.global_steps))
         monkeypatch.setattr(trainer_colocate_async, "marked_timer", lambda *args, **kwargs: nullcontext())
@@ -128,12 +143,27 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
     return trainer, events
 
 
+def assert_controller_wraps_actor(events, windows):
+    profiling = [event for event in events if event[0] in ("controller", "actor")]
+    expected = []
+    for start, end in windows:
+        expected.extend(
+            [
+                ("controller", "start", start),
+                ("actor", "start", {"role": "train", "profile_step": start}),
+                ("actor", "stop"),
+                ("controller", "stop", end),
+            ]
+        )
+    assert profiling == expected
+
+
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
 def test_fit_selected_steps_and_mode_hooks(monkeypatch, mode):
-    trainer, events = make_trainer(monkeypatch, mode=mode)
-    trainer.fit(Mock())
-    assert [e[2]["profile_step"] for e in events if e[:2] == ("actor", "start")] == [1, 2, 4]
-    role = "rollout" if mode == "sync" else "standalone"
+    trainer, events = make_trainer(monkeypatch, mode=mode, controller=True)
+    trainer.fit(trainer.streaming_dataloader)
+    assert_controller_wraps_actor(events, [(1, 1), (2, 2), (4, 4)])
+    role = "rollout"
     assert events.count((role, "start", {})) == 3
     assert events.count((role, "stop")) == 3
     assert events.index(("warmup", 1)) < events.index((role, "start", {}))
@@ -150,15 +180,14 @@ def test_fit_selected_steps_and_mode_hooks(monkeypatch, mode):
 def test_colocate_profile_covers_weight_sync_and_routing_reopen(monkeypatch):
     trainer, events = make_trainer(monkeypatch, mode="colocate_async")
     trainer.config.global_profiler.steps = [2]
-    trainer.fit(Mock())
+    trainer.fit(trainer.streaming_dataloader)
 
     start = events.index(("actor", "start", {"role": "train", "profile_step": 2}))
+    # disable_pool closes routing, aborts and sleeps in one RPC before the actor owns the GPUs.
     assert events[start + 1 : events.index(("actor", "stop"))] == [
         ("rollout", "start", {}),
         ("feed", 2),
         ("route_close", 2),
-        ("abort", 2),
-        ("sleep", 2),
         ("rollout", "stop"),
         ("sync_weights", 2),
         ("resume", 2),
@@ -177,7 +206,7 @@ def test_fit_profiles_each_distinct_worker_group(monkeypatch):
         teacher_wg={"actor_alias": actor, "ref_alias": ref, "teacher1": teacher, "teacher2": teacher}
     )
 
-    trainer.fit(Mock())
+    trainer.fit(trainer.streaming_dataloader)
 
     for worker, role in ((actor, "train"), (ref, "ref"), (teacher, "teacher")):
         assert worker.mock_calls == [
@@ -193,29 +222,35 @@ def test_fit_profiles_each_distinct_worker_group(monkeypatch):
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
 def test_fit_resumes_selected_step(monkeypatch, mode):
     trainer, events = make_trainer(monkeypatch, mode=mode, resumed_step=1)
-    trainer.fit(Mock())
+    trainer.fit(trainer.streaming_dataloader)
     assert [e[2]["profile_step"] for e in events if e[:2] == ("actor", "start")] == [2, 4]
 
 
-def test_validation_only_does_not_start_profiler(monkeypatch):
+@pytest.mark.parametrize("val_before_train", [True, False])
+def test_validation_only_does_not_start_profiler(monkeypatch, val_before_train):
     trainer, events = make_trainer(monkeypatch, val_only=True)
-    trainer.fit(Mock())
+    trainer.config.trainer.val_before_train = val_before_train
+    trainer._validate = Mock(return_value={"validation": 1})
+    trainer.fit(trainer.streaming_dataloader)
+    trainer._validate.assert_called_once_with()
     assert events == []
+    assert trainer.lifecycle == [("shutdown_dump", 0), ("shutdown_dataloaders", 0)]
 
 
-def test_async_without_hybrid_only_profiles_standalone(monkeypatch):
+def test_async_profiles_the_one_rollout_manager(monkeypatch):
     trainer, events = make_trainer(monkeypatch, mode="separate_async")
-    trainer.fit(Mock())
-    assert not any(e[0] == "rollout" for e in events)
-    assert events.count(("standalone", "start", {})) == 3
+    trainer.fit(trainer.streaming_dataloader)
+    assert events.count(("rollout", "start", {})) == 3
+    assert events.count(("rollout", "stop")) == 3
 
 
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
-def test_continuous_rollout_windows(monkeypatch, mode):
+def test_continuous_profile_windows(monkeypatch, mode):
     """Check window scheduling independently of the mocked profiler backend."""
-    trainer, events = make_trainer(monkeypatch, mode=mode, continuous=True)
-    trainer.fit(Mock())
-    role = "rollout" if mode == "sync" else "standalone"
+    trainer, events = make_trainer(monkeypatch, mode=mode, continuous=True, controller=True)
+    trainer.fit(trainer.streaming_dataloader)
+    assert_controller_wraps_actor(events, [(1, 2), (4, 4)])
+    role = "rollout"
     assert events.count((role, "start", {})) == 2
     assert events.count((role, "stop")) == 2
     first_start = events.index((role, "start", {}))
@@ -229,7 +264,7 @@ def test_continuous_rollout_windows(monkeypatch, mode):
 def test_failed_step_closes_all_started_targets(monkeypatch, continuous):
     trainer, events = make_trainer(monkeypatch, continuous=continuous, fail_at=1)
     with pytest.raises(RuntimeError, match="compute failed"):
-        trainer.fit(Mock())
+        trainer.fit(trainer.streaming_dataloader)
     assert events.count(("rollout", "start", {})) == events.count(("rollout", "stop")) == 1
     assert events.count(("actor", "stop")) == 1
     assert not trainer._active_profile_targets
@@ -244,40 +279,56 @@ def test_cleanup_failure_preserves_training_error(monkeypatch):
     trainer.actor_rollout_wg.stop_profile = Mock(side_effect=RuntimeError("cleanup failed"))
 
     with pytest.raises(ValueError) as exc:
-        trainer.fit(Mock())
+        trainer.fit(trainer.streaming_dataloader)
 
     assert exc.value is training_error
     trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=False)
     assert events.count(("rollout", "stop")) == 1
 
 
-@pytest.mark.parametrize(("failing_target", "stop_kwargs"), [("ref", {"run_command": False}), ("rollout", {})])
-def test_start_failure_cleans_up_started_and_failing_targets(monkeypatch, failing_target, stop_kwargs):
-    trainer, events = make_trainer(monkeypatch)
+def assert_failed_profile_start_is_cleaned_up(trainer, events, error):
     trainer.use_reference_policy = True
-    ref = trainer.ref_policy_wg = Mock()
     trainer.global_steps = 1
     trainer.prev_step_profile = False
     trainer.curr_step_profile = True
-    target = {"ref": ref, "rollout": trainer.llm_server_manager}[failing_target]
-    start_error = RuntimeError("start failed")
-    target.start_profile = Mock(side_effect=start_error)
-    target.stop_profile = Mock()
 
     with pytest.raises(RuntimeError) as exc:
         trainer._on_profiling_step_start()
 
-    assert exc.value is start_error
+    assert exc.value is error
+    assert events[0] == ("controller", "start", 1)
+    assert events[-1] == ("controller", "stop", 1)
     assert events.count(("actor", "stop")) == 1
-    ref.stop_profile.assert_called_once_with(run_command=False)
-    target.stop_profile.assert_called_once_with(**stop_kwargs)
+    trainer.ref_policy_wg.stop_profile.assert_called_once_with(run_command=False)
     assert not trainer._active_profile_targets
     assert not trainer._active_rollout_profile_targets
     assert not trainer._profile_window_active
 
 
+def test_ref_start_failure_cleans_up_before_rollout_starts(monkeypatch):
+    trainer, events = make_trainer(monkeypatch, controller=True)
+    trainer.ref_policy_wg = Mock()
+    error = RuntimeError("ref start failed")
+    trainer.ref_policy_wg.start_profile.side_effect = error
+
+    assert_failed_profile_start_is_cleaned_up(trainer, events, error)
+    trainer.llm_server_manager.start_profile.remote.assert_not_called()
+    trainer.llm_server_manager.stop_profile.remote.assert_not_called()
+
+
+def test_rollout_start_submission_failure_stops_rollout_and_workers(monkeypatch):
+    trainer, events = make_trainer(monkeypatch, controller=True)
+    trainer.ref_policy_wg = Mock()
+    error = RuntimeError("rollout start submission failed")
+    manager = trainer.llm_server_manager
+    manager.start_profile.remote.side_effect = error
+
+    assert_failed_profile_start_is_cleaned_up(trainer, events, error)
+    manager.stop_profile.remote.assert_called_once_with()
+
+
 def test_stop_failure_still_closes_remaining_targets(monkeypatch):
-    trainer, events = make_trainer(monkeypatch, continuous=True)
+    trainer, events = make_trainer(monkeypatch, continuous=True, controller=True)
     trainer.config.global_profiler.steps = [1]
     trainer.use_reference_policy = True
     stop_error = RuntimeError("stop failed")
@@ -295,6 +346,7 @@ def test_stop_failure_still_closes_remaining_targets(monkeypatch):
     trainer.ref_policy_wg.stop_profile.assert_called_once_with(run_command=True)
     assert events.count(("actor", "stop")) == 1
     assert events.count(("rollout", "stop")) == 1
+    assert events[-1] == ("controller", "stop", 1)
     assert not trainer._active_profile_targets
     assert not trainer._active_rollout_profile_targets
     assert not trainer._profile_window_active
@@ -304,7 +356,7 @@ def test_failed_step_end_closes_continuous_window(monkeypatch):
     trainer, events = make_trainer(monkeypatch, continuous=True)
     trainer.on_step_end = Mock(side_effect=RuntimeError("weight sync failed"))
     with pytest.raises(RuntimeError, match="weight sync failed"):
-        trainer.fit(Mock())
+        trainer.fit(trainer.streaming_dataloader)
     assert events.count(("rollout", "start", {})) == events.count(("rollout", "stop")) == 1
     assert events.count(("actor", "stop")) == 1
     assert not trainer._profile_window_active
@@ -315,7 +367,7 @@ def test_finish_hook_runs_at_last_reachable_selected_step(monkeypatch, total_tra
     trainer, _ = make_trainer(monkeypatch)
     trainer.config.global_profiler.steps = [1, 100]
     trainer.total_training_steps = total_training_steps
-    trainer.fit(Mock())
+    trainer.fit(trainer.streaming_dataloader)
     assert [kwargs["run_command"] for name, kwargs in trainer.profile_stop_calls if name == "actor"] == [True]
 
 
@@ -325,7 +377,7 @@ def test_training_limit_closes_continuous_window(monkeypatch, total_training_ste
     trainer.config.global_profiler.steps = [1, 2, 3, 4, 5]
     trainer.total_training_steps = total_training_steps
 
-    trainer.fit(Mock())
+    trainer.fit(trainer.streaming_dataloader)
 
     assert [e[1] for e in events if e[0] == "feed"] == list(range(1, expected_steps + 1))
     assert [e[2]["profile_step"] for e in events if e[:2] == ("actor", "start")] == [1]
@@ -341,6 +393,6 @@ def test_fit_ends_through_on_train_end(monkeypatch, mode, resumed_step):
     trainer, _ = make_trainer(monkeypatch, mode=mode, resumed_step=resumed_step)
     if mode == "sync":
         trainer.on_train_end = lambda: trainer.lifecycle.append(("train_end", trainer.global_steps))
-    trainer.fit(Mock())
+    trainer.fit(trainer.streaming_dataloader)
     end_event = ("train_end", 5) if mode == "sync" else ("wait_weight_update", 5)
     assert trainer.lifecycle == [end_event, ("shutdown_dump", 5), ("shutdown_dataloaders", 5)]

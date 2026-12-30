@@ -29,6 +29,9 @@ streaming:
   # Optional generated fields sent to named groups; media fields are always retained. Null keeps all.
   extra_fields: null
 
+  # Prefer the submitting agent's Ray node when multiple reward replicas have equal pending work.
+  prefer_local_workers: false
+
 # custom reward function definition
 custom_reward_function:
   # The path to the file containing your customized reward function.

@@ -17,8 +17,10 @@ import copy
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import diffusers
 import pytest
 import torch
+from packaging import version
 from peft import get_peft_model_state_dict
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import map_lora_tensors
@@ -31,7 +33,7 @@ from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
-diffusers = pytest.importorskip("diffusers", minversion="0.43.0")
+assert version.parse(diffusers.__version__) >= version.parse("0.43.0"), "diffusers >= 0.43.0 required"
 MiniMaxH3ImageTransformer2DModel = diffusers.MiniMaxH3ImageTransformer2DModel
 
 
@@ -193,7 +195,7 @@ def test_stock_adapter_save_load_and_weight_export(tmp_path):
 
 def test_layered_collection_keeps_native_prefix(monkeypatch):
     """Mock only collective contexts; collect real tuner weights under both root layouts."""
-    import verl.utils.device as device_utils
+    import verl.utils.distributed.device as device_utils
     from torch.distributed.fsdp import FullyShardedDataParallel
 
     import verl_omni.utils.fsdp_utils as fsdp_utils

@@ -107,6 +107,7 @@ def trainer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OmniPPOTrainerSy
         "critic.profiler.enable=true",
     )
     monkeypatch.setattr(PPOTrainer, "_compute_metrics", Mock())
+    monkeypatch.setattr("verl_omni.trainer.perf_profiler_trigger.ray.get", lambda value, **kwargs: value)
     trainer = OmniPPOTrainerSync(config)
     trainer.actor_rollout_wg, trainer.critic_wg = Mock(), Mock()
     trainer.llm_server_manager, trainer.checkpoint_manager = Mock(), Mock()
@@ -127,7 +128,7 @@ def _step(
     metrics = {"timing_s/step": seconds, f"timing_s/{phase}": seconds - 1, "timing_s/update_weights": seconds / 4}
     if evicted_samples is not None:
         metrics["training/rollout_failure/evicted_samples"] = evicted_samples
-    trainer._compute_metrics(None, metrics, {maintenance: 0.0} if maintenance else {}, step, 1)
+    trainer._compute_metrics(None, {}, metrics, {maintenance: 0.0} if maintenance else {}, step, 1)
     return metrics
 
 
@@ -140,8 +141,8 @@ def test_regression_captures_only_next_step(trainer: OmniPPOTrainerSync, phase: 
     trainer.actor_rollout_wg.start_profile.assert_not_called()
     trainer.critic_wg.start_profile.assert_called_once_with(profile_step=5)
     trainer.critic_wg.stop_profile.assert_called_once_with(run_command=True)
-    trainer.llm_server_manager.start_profile.assert_called_once_with()
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.start_profile.remote.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
     report = json.loads((tmp_path / "perf_trigger_step_5.json").read_text())
     assert report == trainer._perf_profiler_controller.last_report.to_dict()
     assert report["trace_scope"]["roles"] == ["critic", "rollout"]
@@ -257,11 +258,23 @@ def test_train_end_cancels_unfinished_capture(trainer: OmniPPOTrainerSync) -> No
     trainer._start_profiling()
     trainer.on_train_end()
     trainer.critic_wg.stop_profile.assert_called_once_with(run_command=False)
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
     controller = trainer._perf_profiler_controller
     assert controller.last_report is None and not controller.is_triggered_step(5)
     trainer.on_train_begin()
     assert controller.trigger.triggers_emitted == 0
+
+
+def test_trigger_rejects_step_scoped_controller_capture() -> None:
+    config = _config(
+        "global_profiler.tool=nsys",
+        "global_profiler.steps=[1,2]",
+        "+global_profiler.global_tool_config.nsys.controller_nsight_options.capture-range=cudaProfilerApi",
+        "global_profiler.perf_profiler_trigger.enabled=true",
+        "actor_rollout_ref.actor.profiler.enable=true",
+    )
+    with pytest.raises(ValueError, match="does not yet support step-scoped Nsight controller capture"):
+        OmniPPOTrainerSync(config)
 
 
 def test_setup_reserves_nsight_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,6 +292,9 @@ def test_setup_reserves_nsight_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
     trainer.resource_pool_manager.get_resource_pool.return_value = "pool"
     monkeypatch.setattr(trainer_base, "RayClassWithInitArgs", Mock())
     monkeypatch.setattr(trainer_base, "create_colocated_worker_cls", Mock())
+    # The rollout manager is a Ray actor; creating it for real would initialize Ray in this process.
+    monkeypatch.setattr(trainer_base, "LLMServerManager", Mock(HYBRID_POOL="hybrid"))
+    monkeypatch.setattr(trainer, "_start_pools_before_trainer_init", Mock(return_value=[]))
     with patch.object(trainer_base, "RayWorkerGroup", side_effect=RuntimeError("worker launch")) as launch:
         with pytest.raises(RuntimeError, match="worker launch"):
             trainer._setup()

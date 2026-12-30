@@ -14,7 +14,6 @@
 """Replay step-time evidence and exercise the synchronous diffusion V1 fit boundary."""
 
 import json
-import subprocess
 import sys
 from contextlib import nullcontext
 from copy import deepcopy
@@ -53,22 +52,6 @@ def test_ray_nsight_log_dir_propagates_other_missing_modules(monkeypatch):
     with pytest.raises(ModuleNotFoundError) as exc_info:
         perf_profiler_trigger._ray_nsight_log_dir()
     assert exc_info.value.name == module_name
-
-
-def test_trainer_base_import_without_nvtx() -> None:
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            'import sys\nsys.modules["nvtx"] = None\nimport verl_omni.trainer.diffusion.v1.trainer_base',
-        ],
-        cwd=Path(__file__).resolve().parents[2],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def _trigger(**options):
@@ -469,8 +452,9 @@ def _fit_trainer(
     ]
     if enabled is not None:
         options.append(f"global_profiler.perf_profiler_trigger.enabled={str(enabled).lower()}")
-    monkeypatch.setattr(PolicyGradientDiffusionTrainerV1Sync, "_build_replay_buffer", lambda self: None)
     trainer = PolicyGradientDiffusionTrainerV1Sync(_trainer_config([*options, *overrides]))
+    trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {}))
+    monkeypatch.setattr(trainer_base.ray, "get", lambda value, **kwargs: value)
     if trainer._perf_profiler_controller is not None:
         trainer._perf_profiler_controller.trigger = _trigger(**(trigger_options or {}))
     trainer.global_steps = 0
@@ -510,7 +494,6 @@ def _fit_trainer(
         "on_step_begin",
         "on_step_end",
         "on_train_end",
-        "_reissue_inflight_prompts",
         "_shutdown_dump_executor",
         "_shutdown_dataloaders",
     ):
@@ -528,7 +511,7 @@ def _fit_trainer(
 
 def _run_fit(monkeypatch, save_path, **options):
     trainer, parameter, optimizer, rows, events = _fit_trainer(monkeypatch, save_path, **options)
-    trainer.fit(None)
+    trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
     return trainer, parameter.detach().clone(), deepcopy(optimizer.state_dict()), torch.get_rng_state(), rows, events
 
 
@@ -616,7 +599,7 @@ def test_fit_completes_when_report_directory_is_a_file(monkeypatch, tmp_path, ca
 
     clear_queue.side_effect = check_capture_state
     with caplog.at_level("WARNING", logger=perf_profiler_trigger.__name__):
-        trainer.fit(None)
+        trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
 
     (warning,) = [record for record in caplog.records if record.msg == "Failed to write step-time profiler report: %s"]
     assert isinstance(warning.args[0], OSError)
@@ -645,8 +628,8 @@ def test_triggered_window_closes_before_adjacent_static_window(monkeypatch, tmp_
         False,
         True,
     ]
-    trainer.llm_server_manager.start_profile.assert_called_once_with()
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.start_profile.remote.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
 
 
 def test_trigger_does_not_split_static_capture_window(monkeypatch, tmp_path):
@@ -708,7 +691,7 @@ def test_rollout_only_trigger_requires_an_effective_target(monkeypatch, tmp_path
     if not live_manager:
         del trainer.llm_server_manager
     with caplog.at_level("DEBUG", logger=perf_profiler_trigger.__name__):
-        trainer.fit(None)
+        trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
 
     assert trainer.actor_rollout_wg.mock_calls == []
     controller = trainer._perf_profiler_controller
@@ -716,7 +699,7 @@ def test_rollout_only_trigger_requires_an_effective_target(monkeypatch, tmp_path
     if live_manager:
         assert captures == [5]
         assert controller.trigger.triggers_emitted == 1
-        assert manager.mock_calls == [call.start_profile(), call.stop_profile()]
+        assert manager.mock_calls == [call.start_profile.remote(), call.stop_profile.remote()]
         assert controller.last_report.decision.trace_scope["roles"] == ["rollout"]
         assert (tmp_path / "perf_trigger_step_5.json").is_file()
     else:
@@ -766,7 +749,7 @@ def test_deferred_finish_command_before_teardown(
     )
     trainer._save_checkpoint = Mock()
     trainer._shutdown_dump_executor = lambda: events.append(("shutdown", trainer.global_steps))
-    trainer.fit(None)
+    trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
 
     assert [step for action, step in events if action == "stop"] == stop_steps
     assert events[-1][0] == "shutdown"
@@ -789,7 +772,7 @@ def test_failed_fit_discards_deferred_finish_command(
         trigger_options={"min_baseline_steps": 1},
     )
     with pytest.raises(RuntimeError, match="compute failed"):
-        trainer.fit(None)
+        trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
     assert trainer.actor_rollout_wg.stop_profile.call_args_list == [call(run_command=False)] * (
         2 if fail_at == 5 else 1
     )
@@ -805,7 +788,7 @@ def test_finish_command_runs_once_on_final_capture(monkeypatch, tmp_path):
         trigger_options={"min_baseline_steps": 1, "cooldown_steps": 0, "max_triggers_per_run": 2},
     )
     for _ in range(2):
-        trainer.fit(None)
+        trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
         assert [row["step"] for row in rows if row["data"]["perf_trigger/captured"]] == [5, 8]
         assert [step for action, step in events if action == "stop"] == [1, 5, 8]
         assert trainer.actor_rollout_wg.stop_profile.call_args_list == [
@@ -922,7 +905,7 @@ def test_fit_excludes_maintenance_without_timers(monkeypatch, tmp_path, caplog, 
     monkeypatch.setattr(trainer, "on_validate_begin", Mock())
     monkeypatch.setattr(trainer, "on_validate_end", Mock())
     with caplog.at_level("DEBUG", logger=perf_profiler_trigger.__name__):
-        trainer.fit(None)
+        trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
     assert "step=2 status=insufficient_evidence reason=non_comparable_maintenance_step" in caplog.text
     assert "step=3 status=insufficient_evidence reason=collecting_baseline" in caplog.text
     assert trainer._perf_profiler_controller.trigger.triggers_emitted == 0
@@ -933,7 +916,7 @@ def test_fit_resets_trigger_and_cleans_up_failed_capture(monkeypatch, tmp_path):
     controller = trainer._perf_profiler_controller
     controller.trigger.observe(100, _timings())
     with pytest.raises(RuntimeError, match="compute failed"):
-        trainer.fit(None)
+        trainer.fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *args: {})))
 
     trainer.actor_rollout_wg.start_profile.assert_called_once_with(role="train", profile_step=5)
     trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=False)

@@ -27,14 +27,15 @@ import torch
 import transfer_queue as tq
 from omegaconf import OmegaConf
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+from verl.trainer.ppo.v1 import tq_schema
 
+from tests.trainer.diffusion.test_v1_streaming_dataloader_on_cpu import _make_actor, _sample
 from tests.utils.fake_transfer_queue import FakeTQClient
 from verl_omni.agent_loop.diffusion_agent_loop import _InternalDiffusionAgentLoopOutput
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ, _StreamingRewardError
 from verl_omni.pipelines.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.diffusion_algos import compute_flow_grpo_outcome_advantage
 from verl_omni.trainer.diffusion.v1 import tq_utils
-from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.utils.tq_publication import (
     PUBLICATION_SCHEMA_VERSION,
     PUBLICATION_STATE_COMMITTED,
@@ -47,8 +48,6 @@ from verl_omni.utils.tq_publication import (
     TAG_PUBLICATION_STATE,
     TAG_PUBLICATION_VERSION,
     PromptPublication,
-    SealedReplayBuffer,
-    SealedReplayBufferAsync,
     SupersededPublicationError,
     validate_committed_group,
 )
@@ -116,18 +115,8 @@ async def _run(worker: Any, uid: str = "p1", *, step: int | None = 1, validate: 
     )
 
 
-def _make_buffer(async_mode: bool = True, **kwargs: Any) -> Any:
-    cls = SealedReplayBufferAsync if async_mode else SealedReplayBuffer
-    mode = "colocate_async" if async_mode else "sync"
-    return cls(
-        trainer_mode=mode,
-        trainer_config={},
-        max_off_policy_threshold=8,
-        max_off_policy_strategy="drop",
-        sampler_kwargs={},
-        poll_interval=0,
-        **kwargs,
-    )
+def _async_actor():
+    return _make_actor(trainer_mode="colocate_async", drop_incomplete_groups=False, train_batch_size=1)
 
 
 def _rows(fake_tq: FakeTQClient, uid: str, partition_id: str = "train") -> list[str]:
@@ -210,15 +199,15 @@ async def test_candidate_sealing_waits_for_straggler_before_atomic_group_readine
         return _output(step=2, reward=1.5)
 
     worker = _make_worker(run_loop, n=2)
-    replay = _make_buffer(async_mode=True)
-    sync_default = _make_buffer(async_mode=False, require_complete_groups=False)
+    replay = _async_actor()
+    sync_default = _make_actor(drop_incomplete_groups=False, refill=lambda n: n)
     task = asyncio.create_task(_run(worker, "p1", step=1))
     await _wait(fast_done)
     await asyncio.sleep(0)
     fake_tq.seed_row("p1_99_0", PromptPublication("p1", 2, attempt_id="early").row_tag(0))
     caplog.clear()
-    assert replay.get_sampleable_count(global_steps=2, partition_id="train") == 0
-    assert replay.get_sampleable_count(global_steps=2, partition_id="val") == 0
+    assert len(replay.poll_once(2, "train", 1)[0]) == 0
+    assert len(replay.poll_once(2, "val", 1)[0]) == 0
     sync_default._sync_metadata_from_transfer_queue()
     assert "Rejecting incomplete or mismatched group" not in caplog.text
     assert replay.partitions["train"] == {}
@@ -226,9 +215,14 @@ async def test_candidate_sealing_waits_for_straggler_before_atomic_group_readine
 
     release_slow.set()
     await asyncio.wait_for(task, _WAIT_S)
-    assert replay.get_sampleable_count(global_steps=2, partition_id="train") == 1
-    batch, _ = replay.sample(global_steps=2, partition_id="train", batch_size=1)
+    session_key = tq_schema.session_key("p1", 0)
+    fake_tq.seed_row(session_key, tq_schema.session_tag(tq_schema.SESSION_FINISHED, 0))
+    keys, _, ready = replay.poll_once(2, "train", 1)
+    assert keys == {"p1"} and ready
+    assert session_key in replay.finished_session_keys["train"]
+    batch = replay.materialize_sampleable(2, "train", keys, 1)
     assert sorted(batch.keys) == ["p1_0_0", "p1_1_0"] and "p1_99_0" not in fake_tq.tags()
+    assert session_key not in fake_tq.tags()
 
 
 @pytest.mark.asyncio
@@ -262,9 +256,8 @@ async def test_sibling_failure_respects_mode_and_manifest_hole(
         assert _rows(fake_tq, "p1", partition) == ["p1_0_0", "p1_2_0"]
         assert prompt_tag[TAG_PUBLICATION_STATE] == PUBLICATION_STATE_PARTIAL
         assert prompt_tag[TAG_PUBLICATION_SESSIONS] == [0, 2]
-        batch, _ = _make_buffer(async_mode=False, require_complete_groups=False).sample(
-            global_steps=1, partition_id=partition, batch_size=1
-        )
+        actor = _make_actor(drop_incomplete_groups=False, refill=lambda n: n)
+        batch, _, _ = await _bounded(actor._execute_sample(1, 1, partition, None))
         assert sorted(batch.keys) == ["p1_0_0", "p1_2_0"]
     else:
         assert _rows(fake_tq, "p1", partition) == []
@@ -284,44 +277,17 @@ async def test_sync_drop_incomplete_groups_refills_zero_row_failed_batch(monkeyp
 
     await _run(_make_worker(fail_first, n=2, trainer_mode="sync", drop_incomplete=True), "bad")
 
+    refill_calls = []
+
     def refill(count: int) -> int:
-        assert count == 1
-        pub = PromptPublication("good", 2, attempt_id="ok")
-        for sid in range(2):
-            pub.seal(sid)
-            fake_tq.seed_row(f"good_{sid}_0", {"gen_batch_seq": 1, "prompt_index": 0, **pub.row_tag(sid)})
-        fake_tq.seed_row("good", {"is_prompt": True, **pub.commit_tag(1)})
-        return 1
+        refill_calls.append(count)
+        if len(refill_calls) == 2:
+            _seed_committed_group(fake_tq, "good", [0.0, 1.0])
+        return count
 
-    cfg = OmegaConf.create(
-        {
-            "reward": {},
-            "trainer": {
-                "v1": {
-                    "trainer_mode": "sync",
-                    "sync": {},
-                    "sampler": {
-                        "max_off_policy_threshold": 8,
-                        "max_off_policy_strategy": "drop",
-                        "sampler_kwargs": {},
-                        "drop_incomplete_groups": True,
-                        "max_incomplete_group_refill_rounds": 2,
-                    },
-                }
-            },
-        }
-    )
-    trainer = SimpleNamespace(
-        config=cfg,
-        trainer_mode="sync",
-        global_steps=1,
-        _add_prompts_to_generate=refill,
-        _trajectory_uid=PolicyGradientDiffusionTrainerV1._trajectory_uid,
-    )
-    trainer.replay_buffer = PolicyGradientDiffusionTrainerV1._build_replay_buffer(trainer)
-    trainer._sample_rollout_batch = MethodType(PolicyGradientDiffusionTrainerV1._sample_rollout_batch, trainer)
-
-    batch, metrics = PolicyGradientDiffusionTrainerV1._sample_training_batch(trainer, batch_size=1)
+    actor = _make_actor(refill=refill, train_batch_size=1)
+    batch, metrics, _ = await _bounded(actor._execute_sample(1, 1, "train", None))
+    assert refill_calls == [1, 1]
     assert list(batch.keys) == ["good_0_0", "good_1_0"]
     assert metrics["training/rollout_failure/evicted_groups"] == 1 and "bad" not in fake_tq.tags()
 
@@ -603,7 +569,10 @@ async def test_abort_marks_failure_when_row_clear_fails_and_replay_clears_leftov
 
     fake_tq.async_clear_samples = clear_samples
     _seed_committed_group(fake_tq, "good", [0.0, 1.0])
-    batch, metrics = _make_buffer(async_mode=True).sample(global_steps=2, partition_id="train", batch_size=1)
+    actor = _async_actor()
+    keys, metrics, ready = actor.poll_once(2, "train", 1)
+    assert ready and keys == {"good"}
+    batch = actor.materialize_sampleable(2, "train", keys, 1)
     assert sorted(batch.keys) == ["good_0_0", "good_1_0"]
     assert metrics["training/rollout_failure/evicted_samples"] == 1
     assert "p1" not in fake_tq.tags() and _rows(fake_tq, "p1") == []
@@ -682,13 +651,16 @@ def test_manifest_validation_dapo_safety_and_empty_dataproto(monkeypatch):
     fake_tq.seed_row("bad_0_0", bad_pub.row_tag(0))
     _seed_committed_group(fake_tq, "good", [0.0, 1.0])
 
-    refilled: list[int] = []
-    replay = _make_buffer(async_mode=True, filter_groups_metric="reward", refill_fn=lambda k: refilled.append(k) or k)
-    batch, metrics = replay.sample(global_steps=2, partition_id="train", batch_size=1)
+    actor = _async_actor()
+    actor.filter_groups_metric = "reward"
+    keys, metrics, ready = actor.poll_once(2, "train", 1)
+    assert ready and keys == {"good"}
+    batch = actor.materialize_sampleable(2, "train", keys, 1)
     assert sorted(batch.keys) == ["good_0_0", "good_1_0"]
-    assert metrics["training/rollout_failure/evicted_samples"] == 1 and refilled == [1]
+    assert metrics["training/rollout_failure/evicted_samples"] == 1
+    assert not _rows(fake_tq, "bad")
 
-    empty_batch, _ = _make_buffer(async_mode=False).sample(global_steps=1, partition_id="val", batch_size=0)
+    empty_batch, _, _ = _sample(_make_actor(drop_incomplete_groups=False), 0, "val")
     assert empty_batch.keys == [] and len(tq_utils.diffusion_tq_batch_to_dataproto(empty_batch)) == 0
 
 
@@ -991,15 +963,14 @@ async def test_default_sync_single_survivor_readiness_and_zero_group_advantage(m
     assert prompt_tag[TAG_PUBLICATION_EXPECTED_COUNT] == 3
     assert prompt_tag[TAG_PUBLICATION_SESSIONS] == [2]
 
-    replay = _make_buffer(
-        async_mode=False,
-        require_complete_groups=False,
-        filter_groups_metric="reward",
-        train_batch_size=1,
-        gen_batch_size=1,
-        refill_fn=lambda k: k,
-    )
-    batch, _ = replay.sample(global_steps=1, partition_id="train", batch_size=1)
+    # The upstream DAPO filter treats a single survivor of a failed group as zero signal.
+    filtered = _make_actor(drop_incomplete_groups=False, train_batch_size=1)
+    filtered.filter_groups_metric = "reward"
+    filtered._sync_metadata_from_transfer_queue()
+    assert filtered._dapo_filtered_keys("train")[0] == {"p1"}
+
+    actor = _make_actor(drop_incomplete_groups=False, train_batch_size=1, refill=lambda n: n)
+    batch, _, _ = await _bounded(actor._execute_sample(1, 1, "train", None))
     assert list(batch.keys) == ["p1_2_0"]
 
     adv, ret = compute_flow_grpo_outcome_advantage(

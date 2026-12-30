@@ -31,13 +31,10 @@ import asyncio
 import logging
 import os
 import secrets
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 import transfer_queue as tq
-from transfer_queue import KVBatchMeta
-from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 
 from verl_omni.utils.asyncio_utils import await_owned, settle_owned
 
@@ -81,8 +78,6 @@ __all__ = [
     "TAG_PUBLICATION_STATE",
     "TAG_PUBLICATION_VERSION",
     "PromptPublication",
-    "SealedReplayBuffer",
-    "SealedReplayBufferAsync",
     "SupersededPublicationError",
     "trajectory_uid_from_key",
     "validate_committed_group",
@@ -161,7 +156,7 @@ class PromptPublication:
         allow_partial: bool = False,
         partition_id: str = "train",
     ) -> None:
-        # Upstream ReplayBuffer derives uid via key.split("_")[0], so prompt uids cannot contain "_".
+        # Upstream tq_schema.uid_of splits at the first underscore, so prompt uids cannot contain "_".
         if not _is_token(uid):
             raise ValueError(f"uid must be a non-empty string without '_', got {uid!r}")
         if not _is_int(expected_count) or expected_count <= 0:
@@ -472,128 +467,3 @@ def validate_committed_group(
         return False, set(), all_keys
     keep = set(matched.values())
     return True, keep, all_keys - keep
-
-
-class _SealedReplayBufferMixin:
-    """Enforce manifest-verified sealed publication visibility on upstream ReplayBuffer."""
-
-    def __init__(self, *args: Any, require_complete_groups: bool = True, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.require_complete_groups = require_complete_groups
-        self._discardable_keys: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-
-    def trajectory_keys_for_uids(self, partition_id: str, uids: set[str]) -> list[str]:
-        """Return active and rejected trajectory keys owned by ``uids`` in ``partition_id``."""
-        keys = {key for key in self.partitions[partition_id] if trajectory_uid_from_key(key) in uids}
-        discardable = self._discardable_keys[partition_id]
-        for uid in uids:
-            keys.update(discardable.get(uid, ()))
-        return sorted(keys)
-
-    def _register_prompt_group(
-        self,
-        partition_id: str,
-        uid: str,
-        prompt_tag: Mapping[str, Any],
-        uid_rows: Mapping[str, dict[str, Any]],
-    ) -> None:
-        self.prompt_global_steps[partition_id][uid] = prompt_tag["global_steps"]
-        status = prompt_tag["status"]
-        allow_partial = partition_id == "val" or not self.require_complete_groups
-        is_valid, keep_keys, discard_keys = validate_committed_group(
-            uid, prompt_tag, uid_rows, allow_partial=allow_partial
-        )
-        if not is_valid and (status == "finished" or (status == "failure" and allow_partial)):
-            logger.warning(
-                "Rejecting incomplete or mismatched group uid=%s in partition=%s "
-                "(status=%r, expected=%r, attempt_id=%r, observed_rows=%d)",
-                uid,
-                partition_id,
-                status,
-                prompt_tag.get(TAG_PUBLICATION_EXPECTED_COUNT),
-                prompt_tag.get(TAG_PUBLICATION_ATTEMPT_ID),
-                len(uid_rows),
-            )
-        if status == "pending":
-            self.pending_keys[partition_id].add(uid)
-        elif status == "running":
-            self.running_keys[partition_id].add(uid)
-        elif status == "finished":
-            (self.finished_keys if is_valid else self.failure_keys)[partition_id].add(uid)
-        elif status == "failure":
-            self.failure_keys[partition_id].add(uid)
-        else:
-            raise ValueError(f"Unknown status: {status}")
-
-        partition = self.partitions[partition_id]
-        for key in keep_keys:
-            partition[key] = uid_rows[key]
-        if discard_keys:
-            self._discardable_keys[partition_id][uid].update(discard_keys)
-
-    def _sync_metadata_from_transfer_queue(self) -> None:
-        self.partitions.clear()
-        self.pending_keys.clear()
-        self.running_keys.clear()
-        self.finished_keys.clear()
-        self.failure_keys.clear()
-        self.prompt_global_steps.clear()
-        self._discardable_keys.clear()
-
-        data = tq.kv_list()
-        if data is None:
-            return
-        for partition_id, items in data.items():
-            prompt_tags: dict[str, dict[str, Any]] = {}
-            rows_by_uid: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-            for key, tag in items.items():
-                if tag.get("is_prompt", False):
-                    prompt_tags[key] = tag
-                else:
-                    rows_by_uid[trajectory_uid_from_key(key)][key] = dict(tag)
-            for uid, prompt_tag in prompt_tags.items():
-                self._register_prompt_group(partition_id, uid, prompt_tag, rows_by_uid.pop(uid, {}))
-            for uid_rows in rows_by_uid.values():
-                for key, tag in uid_rows.items():
-                    validate_publication_version(tag, key=key)
-
-    def _clear_groups(self, partition_id: str, uids: set[str]) -> None:
-        if not uids:
-            return
-        trajectory_keys = self.trajectory_keys_for_uids(partition_id, uids)
-        tq.kv_clear(partition_id=partition_id, keys=[*uids, *trajectory_keys])
-        for key in trajectory_keys:
-            self.partitions[partition_id].pop(key, None)
-        for status_keys in (self.pending_keys, self.running_keys, self.finished_keys, self.failure_keys):
-            status_keys[partition_id].difference_update(uids)
-        for uid in uids:
-            self.prompt_global_steps[partition_id].pop(uid, None)
-            self._dapo_classification_cache[partition_id].pop(uid, None)
-            self._discardable_keys[partition_id].pop(uid, None)
-
-    def _materialize_batch(
-        self,
-        partition_id: str,
-        selected_prompt_uids: list[str],
-        partition_snapshot: dict[str, dict[str, Any]],
-    ) -> KVBatchMeta:
-        selected = set(selected_prompt_uids)
-        # Keep _discardable_keys readable until the next sync so drop_incomplete_groups counts rejected rows.
-        stale_keys = [
-            key for uid in selected_prompt_uids for key in sorted(self._discardable_keys[partition_id].get(uid, ()))
-        ]
-        if clear_keys := [*selected_prompt_uids, *stale_keys]:
-            tq.kv_clear(partition_id=partition_id, keys=clear_keys)
-        keys = [key for key in partition_snapshot if trajectory_uid_from_key(key) in selected]
-        return KVBatchMeta(partition_id=partition_id, keys=keys, tags=[partition_snapshot[k] for k in keys])
-
-
-class SealedReplayBuffer(_SealedReplayBufferMixin, ReplayBuffer):
-    """Sync replay buffer enforcing sealed candidate publication and manifest-based group readiness."""
-
-    def __init__(self, *args: Any, require_complete_groups: bool = False, **kwargs: Any) -> None:
-        super().__init__(*args, require_complete_groups=require_complete_groups, **kwargs)
-
-
-class SealedReplayBufferAsync(_SealedReplayBufferMixin, ReplayBufferAsync):
-    """Async replay buffer enforcing sealed candidate publication and manifest-based group readiness."""

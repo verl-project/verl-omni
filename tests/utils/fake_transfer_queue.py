@@ -24,7 +24,7 @@ import pytest
 import transfer_queue
 from tensordict import TensorDict
 from transfer_queue.metadata import BatchMeta
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 
 @dataclass

@@ -3,7 +3,7 @@
 # (vllm_omni rollout).
 #
 # Exercises the FlowGRPO pipeline with image editing model on the V1
-# trainer (TransferQueue + ReplayBuffer, sync mode):
+# trainer (TransferQueue + StreamingDataloader, sync mode):
 #   parquet load (with condition_image) -> vllm_omni rollout -> visual reward
 #   (jpeg_compressibility, no reward model) -> flow_grpo -> FSDP LoRA -> sync.
 #

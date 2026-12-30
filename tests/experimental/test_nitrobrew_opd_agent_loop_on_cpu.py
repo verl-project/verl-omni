@@ -68,7 +68,7 @@ class TestWorkerHiddenModeSelection:
     def _skip_heavy_imports(self):
         # AgentLoopWorker import needs the full verl stack; only config plumbing is
         # under test here, covered by use_hidden_states_from_config above.
-        pytest.importorskip("verl")
+        import verl  # noqa: F401
 
     def test_imports_resolve(self):
         from verl_omni.experimental.nitrobrew_opd_agent_loop import (  # noqa: F401
@@ -112,7 +112,7 @@ class TestTeacherHiddenManagerRouting:
 class TestCollateHiddenJagged:
     def test_variable_length_hidden_becomes_jagged(self):
         """list_of_dict_to_tensordict turns per-sample [S_i, D] tensors into jagged nested."""
-        from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+        from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
         fields = [
             {"teacher_hidden_states": torch.randn(5, 4), "uid": "a"},

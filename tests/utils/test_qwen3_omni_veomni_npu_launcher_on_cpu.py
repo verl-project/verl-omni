@@ -191,7 +191,7 @@ def test_veomni_launcher_composes_with_production_yaml(tmp_path, monkeypatch):
 
 
 def test_veomni_launcher_instantiates_engine_configs(tmp_path):
-    from verl.utils.config import omega_conf_to_dataclass
+    from verl.utils.misc.config import omega_conf_to_dataclass
 
     overrides = _argv(_launch(tmp_path))
     with initialize_config_dir(config_dir=str(ROOT / "verl_omni/trainer/config"), version_base=None):

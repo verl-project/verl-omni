@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import pytest
 from hydra import compose, initialize_config_dir
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import VeOmniActorConfig
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -159,7 +159,8 @@ def test_reference_ops_can_be_explicitly_overridden(tmp_path, actor_module):
 
 
 def test_qwen_recipe_selectors_are_accepted_by_installed_veomni():
-    veomni_args = pytest.importorskip("veomni.arguments")
+    from veomni import arguments as veomni_args
+
     ops = veomni_args.OpsImplementationConfig(**QWEN_OPS_DEFAULTS)
     for name, selected in QWEN_OPS_DEFAULTS.items():
         if name == "attn_implementation":

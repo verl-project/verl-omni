@@ -30,7 +30,7 @@ import logging
 import os
 
 from verl import DataProto
-from verl.utils.debug import marked_timer
+from verl.utils.profiler import marked_timer
 
 from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
@@ -62,6 +62,7 @@ class PolicyGradientDiffusionTrainerV1Sync(PolicyGradientDiffusionTrainerV1):
     """
 
     _confirm_validation_reward_release = False
+    supports_seed_groups = True
 
     def _init_online_rollout_stack(self, actor_rollout_resource_pool):
         if (

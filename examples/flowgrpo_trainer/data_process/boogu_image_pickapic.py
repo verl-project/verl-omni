@@ -26,7 +26,7 @@ import re
 from pathlib import Path
 
 import datasets
-from verl.utils.hdfs_io import copy, makedirs
+from verl.utils.misc.hdfs_io import copy, makedirs
 
 DEFAULT_DATASET = "CarperAI/pickapic_v1_no_images_training_sfw"
 DATA_SOURCE = "pickapic_v1"

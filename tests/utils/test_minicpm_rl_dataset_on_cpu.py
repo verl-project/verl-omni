@@ -19,10 +19,7 @@ import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
-pytest.importorskip("soundfile")
-pytest.importorskip("PIL")
-
-from verl_omni.utils.dataset.omni_rl_datasets import (  # noqa: E402
+from verl_omni.utils.dataset.omni_rl_datasets import (
     MiniCPMORLHFDataset,
     QwenOmniRLHFDataset,
     _load_minicpm_audio,
@@ -100,9 +97,46 @@ def test_minicpm_loader_returns_no_media_for_text_only_rows():
     assert images is None and videos is None and audios is None
 
 
-def test_minicpm_loader_rejects_video_blocks():
-    messages = [{"role": "user", "content": [{"type": "video", "video": "/tmp/clip.mp4"}]}]
-    with pytest.raises(ValueError, match="does not support video rows"):
+def test_minicpm_loader_decodes_video_blocks(tmp_path):
+    video_path = _video_clip(tmp_path)
+    messages = [{"role": "user", "content": [{"type": "video", "video": str(video_path)}]}]
+    images, videos, audios = MiniCPMORLHFDataset._process_multi_modal_info(messages, image_patch_size=14, config=None)
+    assert images is None and audios is None
+    assert len(videos) == 1
+    frames, metadata = videos[0]
+    assert frames.ndim == 4 and frames.shape[0] >= 1
+    assert metadata["total_num_frames"] >= frames.shape[0]
+
+
+def _video_clip(tmp_path):
+    """Render a one-second two-frame clip the loader can decode."""
+    import av
+    import numpy as np
+
+    path = tmp_path / "clip.mp4"
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=2)
+        stream.width = 8
+        stream.height = 8
+        stream.pix_fmt = "yuv420p"
+        for _ in range(2):
+            for packet in stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return path
+
+
+def test_minicpm_loader_rejects_mixed_image_and_video_rows(tmp_path):
+    video_path = _video_clip(tmp_path)
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "video", "video": str(video_path)}, {"type": "image", "image": "/tmp/a.png"}],
+        }
+    ]
+    with pytest.raises(ValueError, match="cannot mix real images with video frames"):
         MiniCPMORLHFDataset._process_multi_modal_info(messages, image_patch_size=14, config=None)
 
 
@@ -127,12 +161,10 @@ def test_minicpm_loader_resamples_to_the_configured_rate(tmp_path):
 
 
 def test_qwen_dataset_keeps_qwen_resolution_order():
-    # QwenOmniRLHFDataset still delegates to qwen_omni_utils (skipped when the
-    # extra is absent); its patch lives in that method, not in a shared base.
-    try:
-        import qwen_omni_utils  # noqa: F401
-    except ImportError:
-        pytest.skip("qwen-omni-utils not installed")
+    # QwenOmniRLHFDataset still delegates to qwen_omni_utils (installed by the
+    # audio extra); its patch lives in that method, not in a shared base.
+    import qwen_omni_utils  # noqa: F401
+
     messages = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
     images, videos, audios = QwenOmniRLHFDataset._process_multi_modal_info(messages, image_patch_size=14, config=None)
     # Newer qwen_omni_utils returns None instead of [] for absent modalities.

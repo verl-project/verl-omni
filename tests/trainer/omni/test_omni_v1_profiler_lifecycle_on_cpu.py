@@ -26,6 +26,13 @@ from verl_omni.trainer.omni.ray_omni_trainer_separate_async import OmniPPOTraine
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
 
 
+@pytest.fixture(autouse=True)
+def ray_get(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    get = Mock(return_value=None)
+    monkeypatch.setattr("verl_omni.trainer.perf_profiler_trigger.ray.get", get)
+    return get
+
+
 def _trainer(cls: type[OmniPPOTrainer] = OmniPPOTrainerSync, *, continuous: bool = False) -> OmniPPOTrainer:
     trainer = object.__new__(cls)
     trainer.config = OmegaConf.create({"global_profiler": {"steps": [1, 2, 4], "profile_continuous_steps": continuous}})
@@ -58,8 +65,8 @@ def test_static_windows_and_finish_hook(continuous: bool, starts: list[int]) -> 
         role = {"role": "train"} if group is trainer.actor_rollout_wg else {}
         assert group.start_profile.call_args_list == [call(**role, profile_step=step) for step in starts]
         assert group.stop_profile.call_args_list == [call(run_command=step == 4) for step in starts]
-    assert trainer.llm_server_manager.start_profile.call_count == len(starts)
-    assert trainer.llm_server_manager.stop_profile.call_count == len(starts)
+    assert trainer.llm_server_manager.start_profile.remote.call_count == len(starts)
+    assert trainer.llm_server_manager.stop_profile.remote.call_count == len(starts)
 
 
 @pytest.mark.parametrize("steps, limit", [([1, 2, 3], 2), ([1, 2, 4], 3)])
@@ -87,7 +94,7 @@ def test_filter_before_deduplicating_worker_aliases(roles: set[str] | None, expe
     kwargs = {"role": "train"} if expected == "train" else {}
     group.start_profile.assert_called_once_with(profile_step=1, **kwargs)
     group.stop_profile.assert_called_once_with(run_command=False)
-    assert trainer.llm_server_manager.start_profile.called == (roles is None)
+    assert trainer.llm_server_manager.start_profile.remote.called == (roles is None)
 
 
 @pytest.mark.parametrize("cls", [OmniPPOTrainerSync, OmniPPOTrainerColocateAsync])
@@ -95,17 +102,16 @@ def test_rollout_stops_at_sample_end(cls: type[OmniPPOTrainer]) -> None:
     trainer = _trainer(cls)
     trainer._start_profiling()
     trainer.on_sample_end()
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
     trainer.actor_rollout_wg.stop_profile.assert_not_called()
     trainer._stop_profiling()
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
 
 
 def test_separate_async_leaves_rollout_to_step_end() -> None:
     trainer = _trainer(OmniPPOTrainerSeparateAsync)
     trainer.trainer_mode = "omni_separate_async"
     trainer.hybrid_rollout_config = SimpleNamespace(enable_switch=False)
-    trainer.standalone_server_manager = Mock()
     trainer.standalone_checkpoint_manager = Mock()
     trainer.standalone_checkpoint_manager.update_weights.return_value = {}
     trainer.timing_raw = {}
@@ -115,17 +121,16 @@ def test_separate_async_leaves_rollout_to_step_end() -> None:
     for group in groups:
         group.start_profile.assert_called_once()
         group.stop_profile.assert_not_called()
-    for manager in (trainer.llm_server_manager, trainer.standalone_server_manager):
-        assert manager.mock_calls == [call.start_profile(), call.stop_profile()]
+    # One rollout-manager actor owns the standalone pool as well.
+    assert trainer.llm_server_manager.mock_calls == [call.start_profile.remote(), call.stop_profile.remote()]
     trainer._stop_profiling()
     for group in groups:
         group.stop_profile.assert_called_once_with(run_command=False)
-    for manager in (trainer.llm_server_manager, trainer.standalone_server_manager):
-        manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
 
 
 @pytest.mark.parametrize("failure", ["start", "step", "stop"])
-def test_failure_drains_targets_and_preserves_first_error(failure: str) -> None:
+def test_failure_drains_targets_and_preserves_first_error(failure: str, ray_get: Mock) -> None:
     trainer = _trainer(continuous=failure == "step")
     trainer.config.global_profiler.steps = [1, 2] if failure == "step" else [1]
     calls = Mock()
@@ -134,10 +139,10 @@ def test_failure_drains_targets_and_preserves_first_error(failure: str) -> None:
         calls.attach_mock(group.stop_profile, name)
     error = RuntimeError(failure)
     if failure == "start":
-        trainer.llm_server_manager.start_profile.side_effect = error
+        ray_get.side_effect = [error, None]
     trainer.critic_wg.stop_profile.side_effect = error if failure == "stop" else ValueError("cleanup failed")
     if failure == "stop":
-        trainer.llm_server_manager.stop_profile.side_effect = ValueError("rollout stop failed")
+        ray_get.side_effect = [None, ValueError("rollout stop failed")]
     with pytest.raises(RuntimeError) as raised:
         trainer._start_profiling()
         try:
@@ -146,6 +151,11 @@ def test_failure_drains_targets_and_preserves_first_error(failure: str) -> None:
         finally:
             trainer._stop_profiling()
 
+    manager = trainer.llm_server_manager
+    assert ray_get.call_args_list == [
+        call(manager.start_profile.remote.return_value),
+        call(manager.stop_profile.remote.return_value),
+    ]
     assert raised.value is error
     finish = failure == "stop"
     assert calls.mock_calls == [
@@ -153,7 +163,7 @@ def test_failure_drains_targets_and_preserves_first_error(failure: str) -> None:
         call.ref(run_command=finish),
         call.actor(run_command=finish),
     ]
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
     assert not trainer._has_active_profile_targets() and not trainer._profile_window_active
 
 
@@ -174,7 +184,7 @@ def test_fit_drains_continuous_window_after_validation_failure(monkeypatch: pyte
         trainer.fit(Mock())
     assert raised.value is error
     trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=False)
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
     assert not trainer._has_active_profile_targets()
 
 
@@ -196,5 +206,5 @@ def test_exhausted_step_skips_finish_command(monkeypatch: pytest.MonkeyPatch) ->
         pytest.fail("Expected DataLoaderExhausted")
 
     trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=False)
-    trainer.llm_server_manager.stop_profile.assert_called_once_with()
+    trainer.llm_server_manager.stop_profile.remote.assert_called_once_with()
     assert not trainer.prev_step_profile and not trainer._has_active_profile_targets()

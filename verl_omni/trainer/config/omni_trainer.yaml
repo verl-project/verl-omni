@@ -23,6 +23,14 @@ actor_rollout_ref:
     # Use vLLM-Omni as the rollout backend for omni models.
     name: vllm_omni
 
+    # vLLM-Omni engine arguments.
+    engine_kwargs:
+
+      vllm_omni:
+
+        # Stage start-up budget in seconds; vLLM 0.35.0's FlashInfer JIT compiles on first use.
+        stage_init_timeout: 1800
+
   # Actor config.
   actor:
 
@@ -77,12 +85,27 @@ global_profiler:
 # Trainer configuration.
 trainer:
 
+  # Unified determinism policy for rollout, reward, actor engines, and data loading.
+  determinism:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl_omni.trainer.config.DeterminismConfig
+
+    # Enable the unified policy; derives component flags and seeds before Ray starts.
+    enable: false
+
+    # Master seed shared by deterministic components; required when enable=true.
+    seed: null
+
   # Port range for torch distributed rendezvous, sliced per worker group. Leave null for ephemeral
   # ports; set it only to isolate concurrent training jobs on one machine.
   ray_master_port_range: null
 
   # V1 trainer settings.
   v1:
+
+    # Retain generated validation audio for up to trainer.log_val_generations sessions.
+    log_val_audio: false
 
     # Use the omni trainer mode for omni models.
     trainer_mode: omni_sync

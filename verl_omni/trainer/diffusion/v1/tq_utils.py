@@ -25,7 +25,7 @@ import transfer_queue as tq
 from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 from verl.protocol import DataProto
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_FIELD_PREFIX
 from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS
@@ -176,14 +176,17 @@ def diffusion_tq_batch_to_dataproto(
     batch_meta: KVBatchMeta,
     pad_token_id: int = 0,
     select_fields: list[str] | None = None,
+    preserve_key_order: bool = False,
 ) -> DataProto:
     """Read TQ rows and assemble a diffusion ``DataProto``.
 
     Args:
-        batch_meta: ``KVBatchMeta`` returned by ``ReplayBuffer.sample``.
+        batch_meta: ``KVBatchMeta`` returned by the data actor's ``sample``.
         pad_token_id: Padding token id for variable-length prompt token tensors.
         select_fields: Optional TQ fields to retrieve. ``None`` preserves the
             full-payload behavior required by training and validation.
+        preserve_key_order: Read rows in ``batch_meta.keys`` order. Composite AR
+            rows are requested already ordered by prompt and trace.
 
     Returns:
         ``DataProto`` whose ``batch`` carries the retrieved diffusion tensors and
@@ -191,8 +194,11 @@ def diffusion_tq_batch_to_dataproto(
     """
     if not batch_meta.keys:
         return DataProto(batch=TensorDict({}, batch_size=0), non_tensor_batch={})
-    sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
-    keys = [batch_meta.keys[i] for i in sort_idx]
+    if preserve_key_order:
+        keys = list(batch_meta.keys)
+    else:
+        sort_idx = sort_diffusion_tq_meta_keys(batch_meta)
+        keys = [batch_meta.keys[i] for i in sort_idx]
     partition_id = batch_meta.partition_id
 
     data = tq.kv_batch_get(

@@ -1,6 +1,6 @@
 # Named Reward Models
 
-Last updated: 12/18/2026
+Last updated: 12/28/2026
 
 This guide describes how to configure and extend named model-backed rewards
 under `reward.models` in `verl-omni`. For the general Reward Loop interface and
@@ -552,7 +552,7 @@ Each native model entry is one deployment. Different checkpoints or lifecycle
 policies require different named deployments; multiple reward functions may
 share one deployment through their `model` field. For accelerator placement, every
 `placement.devices` entry creates one complete replica of that deployment.
-Experimental FSDP2 PickScore support uses `placement.replica_groups: [[0, 1]]`
+Experimental FSDP2 PickScore and CLIPScore support uses `placement.replica_groups: [[0, 1]]`
 for one sharded replica across two GPUs. Each additional pair uses two other GPU bundles.
 This requires a dedicated single-node reward pool and synchronous V1 diffusion training. See the
 [FSDP2 reward model design](../advanced/fsdp2_reward_models.md) for configuration,
@@ -874,6 +874,7 @@ reward:
     max_inflight: 8
     timeout: null
     extra_fields: null
+    prefer_local_workers: false
 ```
 
 With the defaults above, streaming runs when all of the following hold.
@@ -887,6 +888,23 @@ With the defaults above, streaming runs when all of the following hold.
 Other named configurations use batch scoring. Set `enabled=false` to force batch
 scoring or `true` to require streaming and check eligibility before allocating
 workers. Legacy rewards keep their existing routing.
+
+Set `prefer_local_workers=true` to require named streaming and use the submitting
+agent's Ray node to route reward payloads. Each scorer group receives one request
+per sample. The agent selects a replica with the fewest scoring requests outstanding
+from that agent and prefers its own node among ties. When the local replicas have
+more outstanding requests, a remote replica can score the sample.
+
+On the first sample, the agent probes replica locations in parallel and caches
+the results. Each probe has its own one-second timeout. If an initial probe times
+out, the replica's location stays unknown and the agent retries once in the
+background with the same timeout. Scoring uses the locations already known, and
+replicas with unknown locations remain eligible without a local preference. A
+successful retry updates the location for subsequent requests. The scoring
+timeout starts after the initial probes. Cancelling a sample during initial
+discovery prevents its scoring requests from being submitted. Other samples can
+continue waiting for the same probes. Closing the client cancels unfinished
+probes and retries.
 
 To opt in with a custom manager, extend `DiffusionAgentLoopManagerTQ` and provide
 `create` and `raise_if_reward_failed`. Custom workers need `raise_if_reward_failed`
@@ -956,7 +974,7 @@ workload benefits.
 ## Current limitations
 
 - Flat native placement creates full replicas. Experimental FSDP2 support is
-  limited to one frozen PickScore deployment with two GPU ranks per replica; see the
+  limited to one frozen PickScore or CLIPScore deployment with two GPU ranks per replica; see the
   [design document](../advanced/fsdp2_reward_models.md). Tensor parallelism is
   not supported.
 - Native routing defaults to a static even split; optional microbatch dispatch
