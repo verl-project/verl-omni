@@ -704,7 +704,7 @@ remain float32 across concurrent step-execution requests.
 
 The canonical regression test is:
 
-[`tests/workers/rollout/rollout_vllm/test_vllm_omni_generate.py`](../../tests/workers/rollout/rollout_vllm/test_vllm_omni_generate.py)
+[`tests/workers/rollout/vllm/test_vllm_omni_generate.py`](../../tests/workers/rollout/vllm/test_vllm_omni_generate.py)
 
 Run parity checks between `step_execution=False` and `step_execution=True` for:
 

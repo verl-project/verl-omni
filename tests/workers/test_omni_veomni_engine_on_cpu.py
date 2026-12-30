@@ -59,9 +59,10 @@ def _check_smoke_expert_group(rank, rendezvous):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires the CPU Gloo backend")
 def test_backend_smoke_builds_a_shared_expert_group(tmp_path, monkeypatch):
-    pytest.importorskip("veomni")
+    assert torch.distributed.is_gloo_available(), "requires the CPU Gloo backend"
+    import veomni  # noqa: F401
+
     monkeypatch.syspath_prepend(str(_ROOT / "tests/special_e2e"))
     torch.multiprocessing.spawn(_check_smoke_expert_group, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
 

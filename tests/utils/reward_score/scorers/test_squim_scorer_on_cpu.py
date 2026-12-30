@@ -17,8 +17,6 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("torchaudio")
-
 from verl_omni.utils.reward_score.scorers import squim as squim_module
 from verl_omni.utils.reward_score.scorers.registry import get_scorer_cls, peek_registered_scorers
 from verl_omni.utils.reward_score.scorers.squim import (

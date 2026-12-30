@@ -74,11 +74,11 @@ from verl_omni.pipelines.utils import (
     prepare_model_inputs,
     prepare_noisy_latents,
 )
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
-from verl_omni.utils.fsdp_utils import apply_fsdp2
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
+from verl_omni.workers.engine.fsdp.diffusion_compile import _maybe_compile_repeated_blocks
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
@@ -501,9 +501,13 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
-
-        return optimizer
+        adapter = DiffusionModelBase.get_class(self.model_config)
+        groups = adapter.get_optimizer_param_groups(module, self.model_config)
+        if groups is None:
+            return build_optimizer(module.parameters(), self.optimizer_config)
+        if self.engine_config.strategy == "fsdp" and not self.engine_config.use_orig_params:
+            raise ValueError("Optimizer parameter groups require use_orig_params=True under FSDP1 or use FSDP2")
+        return build_optimizer(groups, self.optimizer_config)
 
     def _build_lr_scheduler(self, optimizer):
         from verl.utils.tensor.torch_functional import (
@@ -718,35 +722,59 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         return output
 
     @staticmethod
-    def _unpad_nested_embeds(embeds: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Convert a jagged nested tensor pair (embeds, mask) to dense padded tensors."""
+    def _unpad_nested_embeds(
+        embeds: torch.Tensor, mask: torch.Tensor | None, key: str = "prompt_embeds"
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Restore dense embeddings and their mask, if supplied."""
+        lengths = embeds.offsets().diff()
+        if mask is not None:
+            if not isinstance(mask, torch.Tensor) or not mask.is_nested:
+                raise ValueError(f"Nested {key} requires a nested {key}_mask.")
+            if not torch.equal(lengths, mask.offsets().diff()):
+                raise ValueError(f"Nested {key} and {key}_mask must have matching per-sample lengths.")
+
         batch_size = embeds.size(0)
-        max_seq_len = max(embeds.offsets().diff())
-        embed_dim = embeds.size(-1)
-        embeds = torch.nested.to_padded_tensor(embeds, padding=0, output_size=(batch_size, max_seq_len, embed_dim))
-        mask = torch.nested.to_padded_tensor(mask, padding=0, output_size=(batch_size, max_seq_len))
+        max_seq_len = lengths.max().item()
+        embeds = torch.nested.to_padded_tensor(
+            embeds, padding=0, output_size=(batch_size, max_seq_len, embeds.size(-1))
+        )
+        if mask is not None:
+            mask = torch.nested.to_padded_tensor(mask, padding=0, output_size=(batch_size, max_seq_len))
         return embeds, mask
 
     @staticmethod
-    def _pad_embeds_for_sp(embeds: torch.Tensor, mask: torch.Tensor, sp_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pad sequence dimension of (embeds, mask) to a multiple of sp_size."""
-        seq_len = embeds.size(1)
-        aligned_seq_len = (seq_len + sp_size - 1) // sp_size * sp_size
-        if aligned_seq_len > seq_len:
-            pad_len = aligned_seq_len - seq_len
+    def _pad_embeds_for_sp(
+        embeds: torch.Tensor, mask: torch.Tensor | None, sp_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Pad the sequence dimension to a multiple of sp_size and mask added tokens."""
+        pad_len = -embeds.size(1) % sp_size
+        if pad_len:
+            if mask is None:
+                mask = embeds.new_ones(embeds.shape[:2], dtype=torch.bool)
             embeds = torch.nn.functional.pad(embeds, (0, 0, 0, pad_len))
             mask = torch.nn.functional.pad(mask, (0, pad_len))
         return embeds, mask
 
-    def _unpad_condition_rows(self, micro_batch: TensorDict) -> None:
-        """Restore globally padded condition rows to the minibatch-local length.
+    def _prepare_prompt_tensor(
+        self, embeds: torch.Tensor | None, mask: torch.Tensor | None, key: str
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not isinstance(embeds, torch.Tensor):
+            return embeds, mask
+        if embeds.is_nested:
+            embeds, mask = self._unpad_nested_embeds(embeds, mask, key)
+        elif isinstance(mask, torch.Tensor) and mask.is_nested:
+            raise ValueError(f"Dense {key} requires a dense {key}_mask.")
+        if self.use_ulysses_sp:
+            embeds, mask = self._pad_embeds_for_sp(embeds, mask, self.ulysses_sequence_parallel_size)
+        return embeds, mask
 
-        Condition reference rows are padded to a global length and converted to
-        jagged nested tensors by ``embeds_padding_2_no_padding``. Architecture
-        adapters slice these rows with ``[:, :count]``, which is unsupported on a
-        nested tensor's jagged dim-0, so restore them to dense padded tensors and
-        validate the declared row counts against the validity mask.
+    def _unpad_condition_rows(self, micro_batch: TensorDict) -> None:
+        """Restore dense condition rows in place and check the declared row counts.
+
+        Adapters slice rows with ``[:, :count]``, which the jagged dimension produced
+        by ``embeds_padding_2_no_padding`` does not support.
         """
+        restored = {}
         for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
             values = micro_batch.get(key, None)
             if not isinstance(values, torch.Tensor):
@@ -754,11 +782,13 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             mask_key = f"{key}_mask"
             mask = micro_batch.get(mask_key, None)
             if values.is_nested:
-                if not isinstance(mask, torch.Tensor) or not mask.is_nested:
+                if mask is None:
                     raise ValueError(f"Nested {key} requires a nested {mask_key}.")
-                values, mask = self._unpad_nested_embeds(values, mask)
-                micro_batch[key] = values
-                micro_batch[mask_key] = mask
+                values, mask = self._unpad_nested_embeds(values, mask, key)
+                restored[key] = values
+                restored[mask_key] = mask
+            elif isinstance(mask, torch.Tensor) and mask.is_nested:
+                raise ValueError(f"Dense {key} requires a dense {mask_key}.")
 
             count_key = key.replace("_rows", "_row_count")
             counts = micro_batch.get(count_key, None)
@@ -769,6 +799,9 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                     raise ValueError(
                         f"{mask_key} valid rows {valid.tolist()} do not match {count_key} {declared.tolist()}."
                     )
+
+        # Validate every modality before updating the batch.
+        micro_batch.update(restored)
 
     @abstractmethod
     def forward_backward_batch(
@@ -1301,28 +1334,14 @@ class PPODiffusersFSDPEngine(DiffusersFSDPEngine):
         """
         latents = micro_batch["all_latents"]
         timesteps = micro_batch["all_timesteps"]
-        prompt_embeds = micro_batch.get("prompt_embeds", None)
-        prompt_embeds_mask = micro_batch.get("prompt_embeds_mask", None)
-        negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
-        negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask", None)
-        sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
-
-        if isinstance(prompt_embeds, torch.Tensor) and prompt_embeds.is_nested:
-            prompt_embeds, prompt_embeds_mask = self._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
-
-        if isinstance(prompt_embeds, torch.Tensor) and sp_size > 1:
-            prompt_embeds, prompt_embeds_mask = self._pad_embeds_for_sp(prompt_embeds, prompt_embeds_mask, sp_size)
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and negative_prompt_embeds.is_nested:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._unpad_nested_embeds(
-                negative_prompt_embeds, negative_prompt_embeds_mask
-            )
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and sp_size > 1:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._pad_embeds_for_sp(
-                negative_prompt_embeds, negative_prompt_embeds_mask, sp_size
-            )
-
+        prompt_embeds, prompt_embeds_mask = self._prepare_prompt_tensor(
+            tu.get(micro_batch, "prompt_embeds"), tu.get(micro_batch, "prompt_embeds_mask"), "prompt_embeds"
+        )
+        negative_prompt_embeds, negative_prompt_embeds_mask = self._prepare_prompt_tensor(
+            tu.get(micro_batch, "negative_prompt_embeds"),
+            tu.get(micro_batch, "negative_prompt_embeds_mask"),
+            "negative_prompt_embeds",
+        )
         self._unpad_condition_rows(micro_batch)
         return prepare_model_inputs(
             module=self.module,
@@ -1408,7 +1427,8 @@ class DPODiffusersFSDPEngine(DiffusersFSDPEngine):
         negative_prompt_embeds_mask: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Apply common nested-tensor and sequence-parallel padding to prompt embeds."""
-        sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
+        if not isinstance(prompt_embeds, torch.Tensor):
+            raise TypeError("DPO requires a prompt_embeds tensor.")
         if not isinstance(prompt_embeds_mask, torch.Tensor):
             prompt_embeds_mask = None
         if not isinstance(negative_prompt_embeds, torch.Tensor):
@@ -1416,22 +1436,12 @@ class DPODiffusersFSDPEngine(DiffusersFSDPEngine):
         if not isinstance(negative_prompt_embeds_mask, torch.Tensor):
             negative_prompt_embeds_mask = None
 
-        if prompt_embeds.is_nested:
-            prompt_embeds, prompt_embeds_mask = self._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
-
-        if sp_size > 1:
-            prompt_embeds, prompt_embeds_mask = self._pad_embeds_for_sp(prompt_embeds, prompt_embeds_mask, sp_size)
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and negative_prompt_embeds.is_nested:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._unpad_nested_embeds(
-                negative_prompt_embeds, negative_prompt_embeds_mask
-            )
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and sp_size > 1:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._pad_embeds_for_sp(
-                negative_prompt_embeds, negative_prompt_embeds_mask, sp_size
-            )
-
+        prompt_embeds, prompt_embeds_mask = self._prepare_prompt_tensor(
+            prompt_embeds, prompt_embeds_mask, "prompt_embeds"
+        )
+        negative_prompt_embeds, negative_prompt_embeds_mask = self._prepare_prompt_tensor(
+            negative_prompt_embeds, negative_prompt_embeds_mask, "negative_prompt_embeds"
+        )
         return prompt_embeds, prompt_embeds_mask, negative_prompt_embeds, negative_prompt_embeds_mask
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
@@ -1572,6 +1582,9 @@ class DPODiffusersFSDPEngine(DiffusersFSDPEngine):
 class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
     """Diffusers FSDP engine for direct-preference / forward-process objectives (e.g. DiffusionNFT)."""
 
+    _old_module: torch.nn.Module | None = None
+    _reference_module: torch.nn.Module | None = None
+
     def __init__(
         self,
         model_config: DiffusionModelConfig,
@@ -1582,12 +1595,115 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         DiffusionModelBase.get_class(model_config).validate_engine_config(engine_config)
         super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
 
+    def initialize(self) -> None:
+        """Keep the optimizer on the current policy and shard the frozen policies separately."""
+        adapter_class = DiffusionModelBase.get_class(self.model_config)
+        if self._is_lora or not getattr(adapter_class, "uses_old_prediction", True):
+            return super().initialize()
+
+        settings = resolve_lora_config(self.model_config)
+        if settings.enabled or settings.adapters != ("default", "old"):
+            raise ValueError("Full-weight training requires policy_state_adapters=[default, old] without LoRA.")
+        if self.engine_config.strategy != "fsdp2" or self.use_ulysses_sp:
+            raise ValueError("Full-weight policy snapshots require FSDP2 without sequence parallelism.")
+        if self.engine_config.param_offload and not self.engine_config.offload_policy:
+            raise ValueError("Use FSDP2 offload_policy for full-weight policy snapshots.")
+
+        super().initialize()
+        # The trainer copies current into old before restoring any saved policy state.
+        self._old_module = self._build_frozen_policy()
+        if adapter_class.uses_reference_prediction:
+            self._reference_module = self._build_frozen_policy()
+            self._reference_module.load_state_dict(self.module.state_dict())
+        # The reference is rebuilt from the base model. The lagging rollout policy cannot be inferred from current.
+        self._old_checkpoint_manager = FSDPCheckpointManager(
+            model=self._old_module,
+            checkpoint_config=CheckpointConfig(save_contents=["model"], load_contents=["model"]),
+        )
+
+    def save_checkpoint(
+        self,
+        local_path: str,
+        hdfs_path: Optional[str] = None,
+        global_step: int = 0,
+        max_ckpt_to_keep: Optional[int] = None,
+        **kwargs,
+    ) -> None:
+        if self._old_module is not None and self.checkpoint_manager.should_save_model:
+            self._old_checkpoint_manager.save_checkpoint(
+                local_path=os.path.join(local_path, "old_policy"), global_step=global_step
+            )
+        super().save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep, **kwargs)
+
+    def load_checkpoint(
+        self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
+    ) -> None:
+        super().load_checkpoint(local_path, hdfs_path, del_local_after_load, **kwargs)
+        if self._old_module is not None and self.checkpoint_manager.should_load_model:
+            self._old_checkpoint_manager.load_checkpoint(
+                local_path=os.path.join(local_path, "old_policy"), del_local_after_load=del_local_after_load
+            )
+
+    def _build_frozen_policy(self) -> torch.nn.Module:
+        module = self._build_module().requires_grad_(False).eval()
+        policy = self._build_fsdp_module(module)
+        # Frozen policies have no backward pass to release the root's gathered weights.
+        policy.set_reshard_after_forward(True)
+        return policy
+
+    def copy_adapter(self, source: str = "default", target: str = "old") -> None:
+        """Handle the trainer's policy copy for either PEFT or full weights."""
+        if self._old_module is None:
+            return super().copy_adapter(source, target)
+        self.ema_update_adapter(source, target, decay=0.0)
+
+    @torch.no_grad()
+    def ema_update_adapter(self, source: str = "default", target: str = "old", decay: float = 0.0) -> None:
+        """Refresh old weights on each rank without gathering the full transformer."""
+        if self._old_module is None:
+            return super().ema_update_adapter(source, target, decay)
+        if (source, target) != ("default", "old") or not 0.0 <= decay <= 1.0:
+            raise ValueError("Full weights require default -> old with decay in [0, 1].")
+        current = self.module.state_dict()
+        if decay == 0.0:
+            self._old_module.load_state_dict(current)
+            return
+        for name, weight in self._old_module.state_dict().items():
+            source_weight = current[name]
+            if isinstance(weight, DTensor):
+                weight, source_weight = weight.to_local(), source_weight.to_local()
+            if weight.is_floating_point():
+                weight.lerp_(source_weight, 1.0 - decay)
+            else:
+                weight.copy_(source_weight)
+
+    def get_per_tensor_param(
+        self, layered_summon: bool = False, base_sync_done: bool = False, adapter_name: str | None = None, **kwargs
+    ) -> tuple[Iterator[tuple[str, torch.Tensor]], dict | None]:
+        """Select the rollout policy before the full-weight exporter reads its state dict."""
+        if self._old_module is None or adapter_name in (None, "default"):
+            return super().get_per_tensor_param(layered_summon, base_sync_done, adapter_name, **kwargs)
+        if adapter_name != "old":
+            raise ValueError(f"Unknown full-weight rollout policy: {adapter_name!r}")
+        return export_lora_for_sync(
+            self._old_module,
+            model_config=self.model_config,
+            base_sync_done=base_sync_done,
+            is_diffusers=True,
+            key_prefix="transformer.",
+        )
+
     def _configure_gradient_checkpointing(self, module):
         DiffusionModelBase.get_class(self.model_config).configure_gradient_checkpointing(module, self.engine_config)
 
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
     ) -> list[TensorDict]:
+        custom_output = DiffusionModelBase.get_class(self.model_config).forward_backward_batch(
+            self, data, loss_function, forward_only
+        )
+        if custom_output is not None:
+            return custom_output
         return self._run_forward_backward_batch(data, loss_function, forward_only, timesteps_key="train_timesteps")
 
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
@@ -1599,24 +1715,14 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
         negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
         negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask", None)
-        sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
-
-        if prompt_embeds.is_nested:
-            prompt_embeds, prompt_embeds_mask = self._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
-
-        if sp_size > 1:
-            prompt_embeds, prompt_embeds_mask = self._pad_embeds_for_sp(prompt_embeds, prompt_embeds_mask, sp_size)
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and negative_prompt_embeds.is_nested:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._unpad_nested_embeds(
-                negative_prompt_embeds, negative_prompt_embeds_mask
-            )
-
-        if isinstance(negative_prompt_embeds, torch.Tensor) and sp_size > 1:
-            negative_prompt_embeds, negative_prompt_embeds_mask = self._pad_embeds_for_sp(
-                negative_prompt_embeds, negative_prompt_embeds_mask, sp_size
-            )
-
+        if not isinstance(prompt_embeds, torch.Tensor):
+            raise TypeError("NFT requires a prompt_embeds tensor.")
+        prompt_embeds, prompt_embeds_mask = self._prepare_prompt_tensor(
+            prompt_embeds, prompt_embeds_mask, "prompt_embeds"
+        )
+        negative_prompt_embeds, negative_prompt_embeds_mask = self._prepare_prompt_tensor(
+            negative_prompt_embeds, negative_prompt_embeds_mask, "negative_prompt_embeds"
+        )
         self._unpad_condition_rows(micro_batch)
         model_inputs, negative_model_inputs = prepare_model_inputs(
             module=self.module,
@@ -1642,42 +1748,45 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         )
 
         adapter_class = DiffusionModelBase.get_class(self.model_config)
-        with self.use_adapter(adapter_class.old_policy_adapter), torch.no_grad():
-            old_prediction = forward(
-                module=self.module,
-                model_config=self.model_config,
-                model_inputs=model_inputs,
-                negative_model_inputs=negative_model_inputs,
+        predictions = {}
+        if getattr(adapter_class, "uses_old_prediction", True):
+            old_context = (
+                self.use_adapter(adapter_class.old_policy_adapter) if self._old_module is None else nullcontext()
             )
-            old_prediction = (
-                old_prediction.detach()
-                if isinstance(old_prediction, torch.Tensor)
-                else tuple(prediction.detach() for prediction in old_prediction)
-            )
+            with old_context, torch.no_grad():
+                old_prediction = forward(
+                    module=self.module if self._old_module is None else self._old_module,
+                    model_config=self.model_config,
+                    model_inputs=model_inputs,
+                    negative_model_inputs=negative_model_inputs,
+                )
+                predictions["old_prediction"] = (
+                    old_prediction.detach()
+                    if isinstance(old_prediction, torch.Tensor)
+                    else tuple(prediction.detach() for prediction in old_prediction)
+                )
 
-        forward_prediction = forward(
+        predictions["forward_prediction"] = forward(
             module=self.module,
             model_config=self.model_config,
             model_inputs=model_inputs,
             negative_model_inputs=negative_model_inputs,
         )
 
-        predictions = {"old_prediction": old_prediction, "forward_prediction": forward_prediction}
         if adapter_class.uses_reference_prediction:
-            with torch.no_grad():
-                with self.disable_adapter():
-                    ref_forward_prediction = adapter_class.forward_reference(
-                        module=self.module,
-                        model_config=self.model_config,
-                        model_inputs=model_inputs,
-                        negative_model_inputs=negative_model_inputs,
-                    )
-                    predictions["ref_forward_prediction"] = (
-                        ref_forward_prediction.detach()
-                        if isinstance(ref_forward_prediction, torch.Tensor)
-                        else tuple(prediction.detach() for prediction in ref_forward_prediction)
-                    )
-        self._set_adapter("default")
+            ref_context = self.disable_adapter() if self._reference_module is None else nullcontext()
+            with torch.no_grad(), ref_context:
+                ref_forward_prediction = adapter_class.forward_reference(
+                    module=self.module if self._reference_module is None else self._reference_module,
+                    model_config=self.model_config,
+                    model_inputs=model_inputs,
+                    negative_model_inputs=negative_model_inputs,
+                )
+                predictions["ref_forward_prediction"] = (
+                    ref_forward_prediction.detach()
+                    if isinstance(ref_forward_prediction, torch.Tensor)
+                    else tuple(prediction.detach() for prediction in ref_forward_prediction)
+                )
 
         model_output = self.prepare_model_outputs(output=(predictions, loss_context), micro_batch=micro_batch)
 
@@ -1694,7 +1803,9 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
-            prediction = forward_prediction if isinstance(forward_prediction, torch.Tensor) else forward_prediction[0]
+            prediction = predictions["forward_prediction"]
+            if not isinstance(prediction, torch.Tensor):
+                prediction = prediction[0]
             loss = torch.tensor(1.0, device=prediction.device)
             metrics = {}
 
@@ -1741,7 +1852,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, DiffusersFSDPEngine)
-        self.engine.optimizer_zero_grad()
+        if self.zero_grad_on_exit or exc_type is not None:
+            self.engine.optimizer_zero_grad()
         super().__exit__(exc_type, exc_value, traceback)
 
 
@@ -1785,7 +1897,7 @@ class CompositeARFSDPEngineWithLMHead(FSDPEngineWithLMHead):
 
         verl's ``FSDPEngine._build_fsdp_module`` calls upstream
         ``verl.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2`` without ``ignored_names``. For FSDP2
-        we temporarily point that call at ``verl_omni.utils.fsdp_utils.apply_fsdp2``
+        we temporarily point that call at ``verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2``
         with names from ``DiffusionModelARBase.get_fsdp_ignored_module_names``.
         FSDP1 keeps the parent path unchanged.
         """
@@ -1799,7 +1911,7 @@ class CompositeARFSDPEngineWithLMHead(FSDPEngineWithLMHead):
 
         import verl.workers.engine.fsdp.transformer_impl as transformer_impl
 
-        from verl_omni.utils.fsdp_utils import apply_fsdp2 as omni_apply_fsdp2
+        from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2 as omni_apply_fsdp2
 
         def apply_fsdp2_with_ignored(model, fsdp_kwargs, config):
             return omni_apply_fsdp2(model, fsdp_kwargs, config, ignored_names=ignored_names)

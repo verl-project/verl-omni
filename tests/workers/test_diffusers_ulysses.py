@@ -33,6 +33,11 @@ from verl.utils.distributed.device import get_device_name as _platform_device_na
 # Hub FA kernels don't fetch on the torch-2.13 CI stack (no flash-attn2 build; hf-mirror breaks flash-attn3).
 _ulysses_backends = ["native"]
 
+# The smoke lanes run this file under torchrun with the lane's device count, so parametrize exactly the
+# SP degrees this world size can execute; no instance is ever skipped for want of GPUs.
+_WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "2"))
+_sp_sizes = [sp for sp in (2, 4) if sp <= _WORLD_SIZE] or [2]
+
 # Same list as ENABLED_GPU_DEVICES in tests/utils/gpu_test_topology.py (this file also runs as a torchrun
 # script, where that package is not importable). Other devices run on CPU as before.
 _ENABLED_GPU_DEVICES = ("cuda", "xpu")
@@ -68,11 +73,10 @@ def initialize_global_process_group(timeout_second: int = 36000):
 _DEFAULT_MODEL_PATH = os.path.expanduser("~/models/tiny-random/Qwen-Image")
 
 
-def _skip_or_fail(reason: str) -> None:
-    """Keep optional GPU skips from hiding failures in an explicitly selected NPU run."""
-    if os.environ.get("DEVICE_NAME") == "npu" or get_device_name() == "npu":
+def _require_precondition(ok: bool, reason: str) -> None:
+    """Environment gaps fail the run; a smoke lane must never report a skipped test."""
+    if not ok:
         pytest.fail(reason)
-    pytest.skip(reason)
 
 
 def sync_model_parameters_global(module):
@@ -87,10 +91,10 @@ def _load_config_for_sp(sp_size: int) -> dict:
     model_path = _DEFAULT_MODEL_PATH
     if os.environ.get("DEVICE_NAME") == "npu" or get_device_name() == "npu":
         model_path = os.path.expanduser(os.environ.get("MODEL_PATH", model_path))
-    if not os.path.isdir(model_path):
-        _skip_or_fail(
-            f"Tiny Qwen-Image model not found at {model_path!r}. Provide the model or adjust _DEFAULT_MODEL_PATH."
-        )
+    _require_precondition(
+        os.path.isdir(model_path),
+        f"Tiny Qwen-Image model not found at {model_path!r}. Provide the model or adjust _DEFAULT_MODEL_PATH.",
+    )
 
     cfg = AutoModel.load_config(model_path, subfolder="transformer")
 
@@ -110,7 +114,7 @@ def _load_config_for_sp(sp_size: int) -> dict:
 # =============================================================================
 
 
-@pytest.mark.parametrize("sp_size", [2, 4])
+@pytest.mark.parametrize("sp_size", _sp_sizes)
 @pytest.mark.parametrize("backend", _ulysses_backends)
 def test_diffusers_ulysses_fwd(sp_size, backend):
     """
@@ -121,8 +125,7 @@ def test_diffusers_ulysses_fwd(sp_size, backend):
         initialize_global_process_group()
 
     world_size = torch.distributed.get_world_size()
-    if world_size < sp_size:
-        _skip_or_fail(f"Requires ≥ {sp_size} devices, found {world_size}")
+    assert world_size >= sp_size, f"Requires ≥ {sp_size} devices, found {world_size}"
 
     dp_size = world_size // sp_size
     _diffusers_ulysses_fwd(sp_size=sp_size, dp_size=dp_size, backend=backend)
@@ -130,10 +133,7 @@ def test_diffusers_ulysses_fwd(sp_size, backend):
 
 def _diffusers_ulysses_fwd(sp_size: int, dp_size: int, backend: str):
     """Load a tiny diffusers model and check SP ≡ non-SP forward numerically."""
-    try:
-        from diffusers import AutoModel, ContextParallelConfig
-    except ImportError:
-        _skip_or_fail("diffusers package is not installed")
+    from diffusers import AutoModel, ContextParallelConfig
 
     assert get_torch_device().device_count() >= sp_size, f"Need at least {sp_size} GPUs for sp_size={sp_size}"
 
@@ -228,7 +228,7 @@ def _diffusers_ulysses_fwd(sp_size: int, dp_size: int, backend: str):
 # =============================================================================
 
 
-@pytest.mark.parametrize("sp_size", [2, 4])
+@pytest.mark.parametrize("sp_size", _sp_sizes)
 @pytest.mark.parametrize("backend", _ulysses_backends)
 def test_diffusers_ulysses_fwd_bwd(sp_size, backend):
     """
@@ -239,8 +239,7 @@ def test_diffusers_ulysses_fwd_bwd(sp_size, backend):
         initialize_global_process_group()
 
     world_size = torch.distributed.get_world_size()
-    if world_size < sp_size:
-        _skip_or_fail(f"Requires ≥ {sp_size} devices, found {world_size}")
+    assert world_size >= sp_size, f"Requires ≥ {sp_size} devices, found {world_size}"
 
     dp_size = world_size // sp_size
     _diffusers_ulysses_fwd_bwd(sp_size=sp_size, dp_size=dp_size, backend=backend)
@@ -248,10 +247,7 @@ def test_diffusers_ulysses_fwd_bwd(sp_size, backend):
 
 def _diffusers_ulysses_fwd_bwd(sp_size: int, dp_size: int, backend: str):
     """Load a tiny diffusers model and compare SP vs non-SP forward+backward."""
-    try:
-        from diffusers import AutoModel, ContextParallelConfig
-    except ImportError:
-        _skip_or_fail("diffusers package is not installed")
+    from diffusers import AutoModel, ContextParallelConfig
 
     assert get_torch_device().device_count() >= sp_size, f"Need at least {sp_size} GPUs for sp_size={sp_size}"
 
@@ -407,7 +403,7 @@ def _minimax_h3_inputs(task: str, device: str, aligned: bool) -> dict[str, torch
 
 
 @pytest.mark.parametrize("aligned", [True, False])
-@pytest.mark.parametrize("sp_size", [2, 4])
+@pytest.mark.parametrize("sp_size", _sp_sizes)
 @pytest.mark.parametrize("backend", _ulysses_backends)
 def test_minimax_h3_standard_ulysses_all_tasks_fwd_bwd(sp_size, backend, aligned):
     """H3 standard Ulysses with masked SP padding must match serial unpadded execution."""
@@ -415,8 +411,7 @@ def test_minimax_h3_standard_ulysses_all_tasks_fwd_bwd(sp_size, backend, aligned
         initialize_global_process_group()
 
     world_size = torch.distributed.get_world_size()
-    if world_size < sp_size:
-        _skip_or_fail(f"Requires ≥ {sp_size} devices, found {world_size}")
+    assert world_size >= sp_size, f"Requires ≥ {sp_size} devices, found {world_size}"
     dp_size = world_size // sp_size
     device = get_device_name()
 
@@ -493,7 +488,7 @@ def test_minimax_h3_standard_ulysses_all_tasks_fwd_bwd(sp_size, backend, aligned
 # =============================================================================
 
 
-@pytest.mark.parametrize("sp_size", [2, 4])
+@pytest.mark.parametrize("sp_size", _sp_sizes)
 @pytest.mark.parametrize("backend", _ulysses_backends)
 def test_diffusers_ulysses_fwd_bwd_fsdp(sp_size, backend):
     """
@@ -508,8 +503,7 @@ def test_diffusers_ulysses_fwd_bwd_fsdp(sp_size, backend):
         initialize_global_process_group()
 
     world_size = torch.distributed.get_world_size()
-    if world_size < sp_size:
-        _skip_or_fail(f"Requires ≥ {sp_size} devices, found {world_size}")
+    assert world_size >= sp_size, f"Requires ≥ {sp_size} devices, found {world_size}"
 
     dp_size = world_size // sp_size
     _diffusers_ulysses_fwd_bwd_fsdp(sp_size=sp_size, dp_size=dp_size, backend=backend)
@@ -524,14 +518,11 @@ def _diffusers_ulysses_fwd_bwd_fsdp(sp_size: int, dp_size: int, backend: str):
     FSDP's automatic reduce-scatter removes the need for a manual all-reduce
     when comparing gradients.
     """
-    try:
-        from diffusers import AutoModel, ContextParallelConfig
-        from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformerBlock
-        from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
-    except ImportError:
-        _skip_or_fail("diffusers package is not installed")
-
     import functools
+
+    from diffusers import AutoModel, ContextParallelConfig
+    from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformerBlock
+    from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 
     assert get_torch_device().device_count() >= sp_size, f"Need at least {sp_size} GPUs for sp_size={sp_size}"
 

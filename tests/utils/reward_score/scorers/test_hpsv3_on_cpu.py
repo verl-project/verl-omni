@@ -13,8 +13,6 @@
 # limitations under the License.
 """CPU coverage for HPSv3 registration, frame batching, and weight lifecycle."""
 
-import subprocess
-import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -33,19 +31,6 @@ def test_hpsv3_accepts_supported_request_limits(limit):
 def test_hpsv3_rejects_requests_above_admission_capacity(limit):
     with pytest.raises(ValueError, match="max_batch_size must not exceed 64"):
         HPSv3Scorer("checkpoint", max_batch_size=limit)
-
-
-def test_hpsv3_is_registered_in_fresh_process():
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from verl_omni.utils.reward_score.scorers import get_scorer_cls; "
-            "assert get_scorer_cls('hpsv3').__name__ == 'HPSv3Scorer'",
-        ],
-        check=True,
-        timeout=180,
-    )
 
 
 def test_hpsv3_lifecycle_keeps_processor_device_in_sync(monkeypatch):

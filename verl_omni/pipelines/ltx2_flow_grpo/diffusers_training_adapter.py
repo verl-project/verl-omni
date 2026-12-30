@@ -87,8 +87,31 @@ class LTX23FlowGRPO(DiffusionI2IModelBase):
         if missing:
             raise KeyError(f"LTX-2.3 FlowGRPO rollout is missing required fields: {missing}.")
 
-        current = latents[:, step]
-        timestep = timesteps[:, step]
+        return cls.joint_model_inputs(
+            model_config,
+            latents[:, step],
+            timesteps[:, step],
+            prompt_embeds,
+            negative_prompt_embeds,
+            negative_prompt_embeds_mask,
+            micro_batch,
+            use_cfg=(model_config.pipeline.guidance_scale or 1.0) > 1.0,
+        )
+
+    @classmethod
+    def joint_model_inputs(
+        cls,
+        model_config: DiffusionModelConfig,
+        current: torch.Tensor,
+        timestep: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        negative_prompt_embeds: Optional[torch.Tensor],
+        negative_prompt_embeds_mask: Optional[torch.Tensor],
+        micro_batch: TensorDict,
+        *,
+        use_cfg: bool,
+    ) -> tuple[dict, Optional[dict]]:
+        """Positive and, with CFG, negative transformer inputs for one unified ``[video | audio]`` state."""
         video_seq_len = _single_int(micro_batch["video_seq_len"], "video_seq_len")
         video_latents = current[:, :video_seq_len]
         audio_latents = current[:, video_seq_len:]
@@ -124,8 +147,7 @@ class LTX23FlowGRPO(DiffusionI2IModelBase):
             "audio_encoder_attention_mask": None,
         }
 
-        guidance_scale = model_config.pipeline.guidance_scale or 1.0
-        if guidance_scale <= 1.0:
+        if not use_cfg:
             return model_inputs, None
         if negative_prompt_embeds is None or negative_prompt_embeds_mask is None:
             raise ValueError("LTX-2.3 CFG requires negative prompt embeddings and attention masks.")

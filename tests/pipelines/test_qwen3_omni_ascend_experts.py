@@ -26,9 +26,9 @@ def _assert_bf16_close(actual, expected):
 
 @pytest.mark.parametrize("top_k", [1, 2])
 def test_ascend_grouped_mm_matches_eager_values_and_gradients(top_k):
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("Requires an Ascend NPU")
+    import torch_npu  # noqa: F401
+
+    assert torch.npu.is_available(), "Requires an Ascend NPU"
 
     from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeTextConfig
     from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerTextExperts

@@ -63,7 +63,7 @@ def test_v1_video_dump_reuses_shared_export_and_honors_max_samples(monkeypatch, 
         exported.append((output.clone(), output_path, kwargs))
         Path(output_path).write_bytes(b"video")
 
-    monkeypatch.setattr(ray_diffusion_trainer, "_export_video", fake_export)
+    monkeypatch.setattr(ray_diffusion_trainer, "export_video", fake_export)
     trainer = _trainer(global_steps=7)
     outputs = torch.randint(256, (2, 4, 3, 8, 8), dtype=torch.uint8)
 
@@ -250,7 +250,7 @@ def test_v0_rollout_dump_rejects_conflicting_tool_media(key, tool_value):
 def test_validation_logger_failures_are_best_effort(monkeypatch, tmp_path, caplog, trainer_cls, failure):
     import wandb
 
-    import verl_omni.utils.tracking as tracking
+    import verl_omni.utils.logger.tracking as tracking
 
     caplog.set_level(logging.WARNING, logger=tracking.logger.name)
     trainer = SimpleNamespace(global_steps=7)

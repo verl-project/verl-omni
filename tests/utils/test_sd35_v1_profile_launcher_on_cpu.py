@@ -27,8 +27,7 @@ SCRIPT = ROOT / "examples/flowgrpo_trainer/sd35/profile_sd35_medium_ocr_lora_v1.
 @pytest.fixture
 def launch(tmp_path, monkeypatch):
     bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("Bash is required to exercise the launcher")
+    assert bash is not None, "Bash is required to exercise the launcher"
     capture = tmp_path / "argv"
     trainer = tmp_path / "python3"
     trainer.write_text('#!/usr/bin/env bash\nprintf "%s\\0" "$@" > "$CAPTURE_FILE"\nexit "${TRAINER_EXIT_CODE:-0}"\n')

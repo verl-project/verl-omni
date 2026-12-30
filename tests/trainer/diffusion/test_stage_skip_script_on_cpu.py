@@ -23,8 +23,7 @@ import pytest
 @pytest.fixture
 def launcher(tmp_path):
     bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("The stage-skip launcher requires Bash")
+    assert bash is not None, "The stage-skip launcher requires Bash"
     script = tmp_path / "examples/stage_skip/run_sd35_medium_ocr_replay.sh"
     script.parent.mkdir(parents=True)
     source = Path(__file__).parents[3] / "examples/stage_skip" / script.name

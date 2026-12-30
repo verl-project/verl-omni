@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/22/2026.
+Last updated: 12/28/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -178,7 +178,7 @@ t5:   {path: tokenizer_3, max_length: 256}   # feeds T5; align max_length with p
 
 **Rollout transport**
 
-[`vLLMOmniHttpServer`](../../verl_omni/workers/rollout/vllm_rollout/vllm_omni_async_server.py)
+[`vLLMOmniHttpServer`](../../verl_omni/workers/rollout/vllm/vllm_omni_async_server.py)
 places `extra_prompt_ids` / `negative_extra_prompt_ids` inside the diffusion
 prompt's `extra_args`, alongside the top-level canonical `prompt_ids`. Media and
 `mm_processor_kwargs` stay at the top level: the pinned MiniMax/Bagel runtime reads
@@ -361,11 +361,15 @@ class MyModel(DiffusionModelBase):
 
 ### 3.1 (Optional) `configure_trainable_params`
 
-Override this hook to selectively set ``requires_grad`` for non-LoRA
-full-weight training.  The engine calls it after module build, before
-FSDP wrapping, when ``lora_rank=0``.  When LoRA is enabled this hook
-is **not** called — ``requires_grad`` is managed by the LoRA adapter
-instead.  The default is a no-op (all params trainable).
+For full fine-tuning, Diffusers and VeOmni call
+`configure_trainable_params` after building the model and before sharding it.
+The default hook leaves the model unchanged. Override it to freeze layers
+with `requires_grad_(False)`. With LoRA, the adapter controls which parameters
+are trainable and the engines skip this hook.
+
+A frozen layer can still apply dropout during training. To keep a submodule
+in evaluation mode, call its `eval()` method in `configure_train_mode`. Both
+engines call this hook after `module.train()`.
 
 ### 3.2 `build_scheduler` and `set_timesteps`
 
@@ -390,8 +394,9 @@ inputs. The typical steps are:
 1. Slice `latents[:, step]` and `timesteps[:, step]` for the current
    denoising step.
 2. Apply per-model timestep rescaling.
-3. Convert padded prompt embeddings + mask to whatever format your
-   transformer expects.
+3. Both engines restore nested prompt embeddings and masks to dense tensors
+   before calling the adapter. Convert them to the format your transformer
+   expects. Handle missing prompts and masks as `None` when your model supports them.
 4. Build the **positive** input dict and, if CFG is enabled, the
    **negative** input dict (same latent + timestep, negative text
    features).
@@ -678,6 +683,13 @@ and
 5. Run the existing SDE loop once on the packed batch, then split the
    output with `split_diffusion_output_by_request` when the input was a
    `DiffusionRequestBatch`.
+
+Declare `uses_seed_groups = True` on a pipeline, and on a loss, that is only valid
+with `rollout.seed_group_size` (V1 sync). Groups are refused with any other pipeline or loss. Training requests share `extra_args.initial_seed`
+within a group. Use it for initial noise, derive a separate stream for any shared
+window, and reserve each request's `seed` for branch noise. Validation is ungrouped.
+Reject batches with `initial_seed` on only some requests or conflicting grouped
+SDE settings before using the first row. Seeds and sampled steps may differ.
 
 For launch knobs and measured speedups, see
 [`rollout_batching.md`](../start/rollout_batching.md).

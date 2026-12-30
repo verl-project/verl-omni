@@ -69,15 +69,7 @@ If work is duplicate/trivial busywork, **do not proceed**. Return a short explan
 
 ### Environment setup
 
-```bash
-# GPU
-uv pip install "vllm==$(sed -n 's/.*"vllm==\([0-9][0-9A-Za-z.]*\)".*/\1/p' pyproject.toml | head -n 1)" --torch-backend=auto
-uv pip install -e ".[gpu,dev]" --torch-backend=auto
-
-pre-commit install
-```
-
-See [`docs/start/install.md`](docs/start/install.md) for optional extras.
+Set up the environment as described in [`docs/start/install.md`](docs/start/install.md), then run `pre-commit install`.
 
 ### Where new code lives
 
@@ -87,6 +79,7 @@ yours beside it, following its layout. Homes that are easy to miss:
 | You are adding                                                 | Home                                                                                   |
 | -------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | Model kernels, modeling patches                                | `verl_omni/models/` — per model source, matching the sibling module's surface          |
+| Shared helper, or a utility only one subsystem uses           | shared: a `verl_omni/utils/<domain>/` package, never a module at the `utils/` root; one subsystem: next to its owner (`trainer/utils/`, `workers/engine/<backend>/`, `workers/rollout/<backend>/`) |
 | Importable helper the trainer, a worker or an agent loop needs | `verl_omni/tools/` — the shared core cannot import a pipeline package                  |
 | Standalone CLI, diagnostic or consistency tool                 | repo-root `tools/<tool>/` with its own README — `examples/` holds launch recipes only |
 | Runnable training recipe                                       | `examples/<algo>_trainer/<model>/`                                                     |

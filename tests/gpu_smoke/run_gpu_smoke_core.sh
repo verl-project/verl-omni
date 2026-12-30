@@ -14,13 +14,12 @@ run_test 0 "diffusion agent loop" \
 
 run_test 1 "vllm-omni rollout" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
-    python3 -m pytest -s tests/workers/rollout/rollout_vllm/test_vllm_omni_generate.py
+    python3 -m pytest -s tests/workers/rollout/vllm/test_vllm_omni_generate.py
 
 run_test 2 "diffusers FSDP engine" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     python3 -m pytest -s tests/workers/test_diffusers_fsdp_engine.py
 
-# Skips itself if the optional `veomni` backend is not installed (importorskip).
 run_test 3 "diffusers VeOmni engine" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     python3 -m pytest -s tests/workers/test_diffusers_veomni_engine.py
@@ -41,8 +40,9 @@ run_test 7 "OmniAgentLoopWorker image_gen tool agent loop" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     python3 -m pytest -s tests/agent_loop/test_omni_agent_loop_worker_gpu.py
 
-# Ulysses sequence-parallel equivalence tests (needs torchrun; sp=4 cases
-# self-skip on 2 GPUs, non-native backends self-skip without `kernels`).
+# Ulysses sequence-parallel equivalence tests (torchrun; the file parametrizes
+# SP degrees to the torchrun world size, so this 2-GPU lane runs sp=2 and a
+# 4-GPU lane would additionally run sp=4).
 run_test 8 "diffusers ulysses sp" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     torchrun --nproc_per_node="${NUM_GPUS}" --local-ranks-filter=0 tests/workers/test_diffusers_ulysses.py
@@ -54,5 +54,14 @@ run_test 9 "trainable FSDP2 snapshot restore" \
 run_test 10 "Qwen3-Omni vLLM fused MoE experts" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     python3 -m pytest -s tests/models/test_qwen3_omni_vllm_fused_moe_experts_gpu.py
+
+# Boogu-Image is a GPU-image stack: these adapter tests run only in this lane.
+run_test 11 "Boogu-Image adapter tests" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
+    python3 -m pytest -q -p no:cacheprovider --timeout=300 \
+        tests/model_merger/test_boogu_image_merger.py \
+        tests/model_merger/test_boogu_image_lora_fusion.py \
+        tests/utils/test_boogu_image_flops_counter.py \
+        tests/utils/test_fsdp_lora_collection_gpu.py
 
 gpu_smoke_summary

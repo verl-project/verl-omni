@@ -40,9 +40,9 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     offload_fsdp_model_to_cpu,
 )
 
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.fsdp_utils import apply_fsdp2
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import OmniModelConfig
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.engine.lora_adapter_mixin import (
     LoRAAdapterMixin,
     apply_lora_dtype,
@@ -72,6 +72,13 @@ class OmniFSDPEngine(LoRAAdapterMixin, FSDPEngineWithLMHead):
                 f"OmniModelBase.prepare_model_inputs must return a dict, got {type(model_inputs).__name__}."
             )
         return model_inputs, output_args
+
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func, **kwargs):
+        """Run verl's output preparation, then the adapter's ``adapt_model_outputs`` hook."""
+        model_output = super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func, **kwargs)
+        return self.model_adapter_cls.adapt_model_outputs(
+            model_output, output, output_args, micro_batch, self.model_config
+        )
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         from verl.utils.tensor.torch_dtypes import PrecisionType

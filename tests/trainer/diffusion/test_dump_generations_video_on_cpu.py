@@ -30,10 +30,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-# ``export_to_video`` (and its ffmpeg backend) is only needed for the video
-# branch; skip the whole module rather than hard-fail where it is absent.
-pytest.importorskip("diffusers")
-
 import verl_omni.trainer.diffusion.ray_diffusion_trainer as ray_diffusion_trainer
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
 
@@ -118,7 +114,7 @@ class TestDumpGenerations:
                 raise subprocess.CalledProcessError(1, ["ffmpeg"])
             Path(output_path).write_bytes(b"video")
 
-        monkeypatch.setattr(ray_diffusion_trainer, "_export_video", fake_export)
+        monkeypatch.setattr(ray_diffusion_trainer, "export_video", fake_export)
         _dump(tmp_path, outputs)
 
         rows = _read_jsonl(tmp_path)

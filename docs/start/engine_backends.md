@@ -69,14 +69,18 @@ to disable fused AdamW for the actor.
 floating-point weights sent to rollout. Before sharding, the engine looks up
 the module types returned by the base transformer's
 `get_ignore_modules_in_mixed_precision()`. It exports their floating-point
-weights in FP32. If the method is absent or returns no types, all floating-point
-weights use `model_dtype`. This export policy leaves training precision unchanged.
+weights in FP32. If the method is absent or returns no types, floating-point
+parameters use `model_dtype`. This export policy leaves training precision unchanged.
 
 If rollout needs a different selection, override
 `DiffusionModelBase.veomni_export_fp32_module_names` in the model adapter.
 Return exact module paths before `veomni_export_weight_keys` renames the keys.
 For example, `{"dit.proj"}` selects `dit.proj.weight` and `dit.proj.bias` but
-excludes `dit.proj.child.weight`. Return `set()` to disable FP32 exceptions.
+excludes `dit.proj.child.weight`. Return `set()` to disable module-level FP32 exceptions.
+
+Full-model and LoRA base exports also preserve persistent FP32 buffers in
+`state_dict`, even when the module selection is empty. Non-persistent buffers
+are excluded. Adapter-only syncs omit base model buffers.
 
 ## Qwen3-Omni Thinker kernel dependencies
 

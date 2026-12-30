@@ -27,7 +27,7 @@ from verl.protocol import DataProto
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
 
 from verl_omni.pipelines.rollout_media import ArtifactContractError
-from verl_omni.utils.asyncio_utils import await_owned, settle_owned
+from verl_omni.utils.misc.asyncio_utils import await_owned, settle_owned
 from verl_omni.workers.config.reward import (
     accelerator_workers_enabled,
     get_reward_model_entries,
@@ -87,6 +87,10 @@ class OmniRewardLoopWorker(RewardLoopWorker):
                 self.engine_reward_executors,
                 self.native_reward_executors,
             )
+
+    def get_score_node_id(self) -> str:
+        """Report the actual Ray node receiving this worker's scoring payloads."""
+        return ray.get_runtime_context().get_node_id()
 
     async def compute_score_batch(self, data: DataProto) -> list[dict]:
         """Keep sample work inside its RPC lifetime, including on failure."""

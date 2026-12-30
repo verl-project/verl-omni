@@ -60,13 +60,13 @@ from verl.trainer.ppo.utils import Role
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import marked_timer
 
+from verl_omni.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import resolve_poll_interval
 from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
     register_diffusion_trainer,
 )
-from verl_omni.utils.config import is_diffusion_step_execution_enabled
-from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
+from verl_omni.utils.misc.config import is_diffusion_step_execution_enabled
 from verl_omni.workers.config.reward import reward_role_required
 from verl_omni.workers.detach_actor_worker import DiffusionDetachActorWorker
 from verl_omni.workers.rollout.diffusion_llm_server import DiffusionWholeSampleRetryLLMServerClient
@@ -171,6 +171,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         self._step_wait_samples = 0
         self._sample_start = time.perf_counter()
         self._step_threshold = 0
+        self._after_reclaim = False
         self._wait_seconds = 0.0
         self._wait_samples = 0
         self._to_rollout_costs: deque[float] = deque(maxlen=config.switch_cost_window_size)
@@ -363,6 +364,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         self._step_sample_wait_seconds = 0.0
         self._step_wait_samples = 0
         self._step_threshold = 0
+        self._after_reclaim = False
         if self.hybrid_rollout_config.enable_switch:
             self.timing_raw["switch_wait"] = 0.0
         if self.current_mode != HybridEngineMode.ROLLOUT:
@@ -375,6 +377,8 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         sampleable_count = self._get_sampleable_count(self.global_steps)
         if sampleable_count >= self._step_threshold:
             self._timed_switch_to_trainer()
+            # The threshold covers at least one mini-batch. Sampling still polls for the actual keys.
+            self._after_reclaim = True
 
     def _timed_switch_to_trainer(self) -> None:
         """Switch Hybrid back to training and record the full remove/abort/sleep cost."""
@@ -385,11 +389,20 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             self._to_trainer_costs.append(time.perf_counter() - switch_start)
 
     def on_sample_begin(self):
-        if self.hybrid_rollout_config.enable_switch:
+        if self.hybrid_rollout_config.enable_switch and not self._after_reclaim:
             sampleable = self._get_sampleable_count(self.global_steps)
             mini_batch_size = self.config.data.train_batch_size // self.parameter_sync_step
             self._step_wait_samples += max(0, mini_batch_size - sampleable)
         self._sample_start = time.perf_counter()
+
+    def _sample_replay(self, *, partition_id: str, batch_size: int, prompts=None) -> tuple[KVBatchMeta, dict]:
+        if partition_id != "train" or not self.hybrid_rollout_config.enable_switch or not self._after_reclaim:
+            return super()._sample_replay(partition_id=partition_id, batch_size=batch_size, prompts=prompts)
+        self._after_reclaim = False
+        batch, metrics, _ = ray.get(
+            self.streaming_dataloader.sample_after_reclaim.remote(self.global_steps, batch_size, prompts)
+        )
+        return batch, metrics
 
     def on_sample_end(self):
         self._step_sample_wait_seconds += time.perf_counter() - self._sample_start
@@ -409,6 +422,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         with marked_timer("switch_wait", self.timing_raw, color="yellow"):
             eviction_metrics = self._wait_for_sampleable(self.global_steps, self._step_threshold)
         self._timed_switch_to_trainer()
+        self._after_reclaim = True
         return eviction_metrics
 
     def _switch_threshold(self) -> int:

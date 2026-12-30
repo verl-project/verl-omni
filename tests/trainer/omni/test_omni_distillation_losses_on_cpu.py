@@ -49,6 +49,7 @@ class TestLogitsProcessorDispatch:
             config=None,
             data_format=None,
             response_rows=None,
+            student_logit_scale=1.0,
         ):
             assert response_rows is None
             called["called"] = True
@@ -160,6 +161,7 @@ class TestMultiTeacherRouting:
             config=None,
             data_format=None,
             response_rows=None,
+            student_logit_scale=1.0,
         ):
             assert response_rows is None
             received["key_ids"] = teacher_key_ids
@@ -218,6 +220,7 @@ def test_nitrobrew_only_projects_rows_predicting_responses(mode, multi_teacher, 
         teachers["b"] = torch.randn(23, 8, generator=generator)
     data = {
         "teacher_hidden_states": torch.nested.as_nested_tensor(hidden.split([5, 2, 3]), layout=torch.jagged),
+        "temperature": torch.tensor([0.7, 1.0, 1.3]),
         "teacher_unembeds": teachers,
         "teacher_key_to_id": {key: i for i, key in enumerate(teachers)},
         "teacher_key": ["a", "a", "b" if multi_teacher else "a"],

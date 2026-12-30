@@ -14,7 +14,7 @@
 """
 Preprocess the R2I-Bench dataset to parquet format for DualGRPO training.
 You can obtain the raw dataset (xxx.csv) from:
-https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts
+https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts
 
 Usage::
 
@@ -103,7 +103,7 @@ if __name__ == "__main__":
     if local_dataset_path is None:
         raise NotImplementedError(
             "It is not existed in huggingface hub. "
-            "Please get dataset from https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts"
+            "Please get dataset from https://github.com/jkkjjj/r2i-bench/tree/main/data/prompts"
         )
 
     # load all csv files

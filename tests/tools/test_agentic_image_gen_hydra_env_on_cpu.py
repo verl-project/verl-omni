@@ -23,6 +23,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 import verl_omni
+from verl_omni.utils.agentic.agentic_image_judge_parse import good_enough_threshold
 from verl_omni.utils.agentic.config import (
     agentic_get,
     agentic_get_bool,
@@ -30,7 +31,6 @@ from verl_omni.utils.agentic.config import (
     bind_agentic_image_gen,
     clear_agentic_image_gen,
 )
-from verl_omni.utils.agentic_image_judge_parse import good_enough_threshold
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 
