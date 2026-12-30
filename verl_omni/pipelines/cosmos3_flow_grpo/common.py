@@ -716,12 +716,16 @@ def validate_cosmos3_lora_target_modules(target_modules: Any) -> list[str]:
                 "frozen understanding layers, lm_head, and unused heads. "
                 f"Use a subset of {sorted(COSMOS3_LORA_TARGET_MODULES)}."
             )
-        modules = [target_modules]
-    elif isinstance(target_modules, Sequence | set | frozenset):
+        raise ValueError(
+            "Cosmos3 FlowGRPO requires target_modules as a sequence of module names, not a string "
+            f"({target_modules!r}); PEFT treats a string as a full-path regex. "
+            f"Use target_modules=[{target_modules!r}] instead."
+        )
+    if isinstance(target_modules, Sequence | set | frozenset):
         modules = list(target_modules)
     else:
         raise TypeError(
-            f"Cosmos3 target_modules must be a string or sequence of strings, got {type(target_modules).__name__}."
+            f"Cosmos3 target_modules must be a sequence or set of strings, got {type(target_modules).__name__}."
         )
 
     if not modules:

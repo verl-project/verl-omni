@@ -377,7 +377,7 @@ def test_cfg_window_boundaries_and_base_fps_mrope_scaling():
 def test_lora_allowlist_and_regex_remapping():
     assert validate_cosmos3_lora_target_modules(["add_q_proj", "to_add_out"]) == ["add_q_proj", "to_add_out"]
 
-    for bad in ("all-linear", ["to_q"], ["gate_proj"], ["lm_head"], []):
+    for bad in ("all-linear", "add_q_proj", "mlp_moe_gen.gate_proj", ["to_q"], ["gate_proj"], ["lm_head"], []):
         with pytest.raises(ValueError):
             validate_cosmos3_lora_target_modules(bad)
 
