@@ -1,6 +1,6 @@
 # FlowRDM
 
-Last updated: 12/25/2026
+Last updated: 12/29/2026
 
 FlowRDM (*Flow Model Post-Training as Representation Distribution Matching*,
 [paper](https://arxiv.org/abs/2612.16508),
@@ -53,7 +53,10 @@ $$
   Unless overridden by `flowrdm_fixed_bandwidths`, each entry's bandwidth
   $\sigma_m$ is set on the first active rollout round to
   `flowrdm_bandwidth_multiplier` times the median pairwise within-group
-  Euclidean feature distance and frozen for the rest of training.
+  Euclidean feature distance and frozen for the rest of training. Resuming
+  with optimizer state restores these bandwidths. If the checkpoint predates
+  the first active round or lacks the cache, estimation waits for the next
+  active round.
 - **Linear kernel (`flowrdm_kernel=linear`)**:
   $\kappa(u, v) = \langle u, v \rangle$, giving the shared group direction
   $d_i^{(m)} = \sum_{k=1}^{K} \alpha_k f_k^{(m)}$. Combined with the identity
@@ -90,7 +93,7 @@ $t$ and gated by DiffusionART's reference-SDE outward-drift trust-region mask
 $w(s_t)$:
 
 $$
-\mathcal{L}(s_t) = w(s_t) \cdot \mathrm{MSE}\!\left(v_\theta(s_t),\, v_{\text{old}}(s_t) - \eta \, g_i\right).
+\mathcal{L}(s_t) = t \cdot w(s_t) \cdot \mathrm{MSE}\!\left(v_\theta(s_t),\, v_{\text{old}}(s_t) - \eta \, g_i\right).
 $$
 
 Splitting each rollout batch into two disjoint mini-batches
@@ -118,7 +121,7 @@ clean endpoints and rewards and require no DiT feature forward. When
 the FSDP2 actor workers, so `StableDiffusion3FlowRDM.forward_backward_batch`
 disables LoRA adapters to compute chunked features and VJP pull-backs on the
 device, all-gathers group features across data-parallel ranks when needed,
-freezes first-round Gaussian bandwidths, populates per-sample guidance, and
+freezes Gaussian bandwidths on the first active round, populates per-sample guidance, and
 then runs the standard `NFTDiffusersFSDPEngine` micro-batch/timestep loop.
 
 `FlowRDMLoss.validate_trainer_config` enforces the invariants required for the

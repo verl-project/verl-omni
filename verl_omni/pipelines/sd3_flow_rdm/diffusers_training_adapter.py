@@ -21,8 +21,8 @@ from typing import Any, Optional
 import torch
 from diffusers import ModelMixin
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.py_functional import append_to_dict
+from verl.utils.misc.py_functional import append_to_dict
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.sd3_flow_grpo.diffusers_training_adapter import StableDiffusion3FlowGRPO
@@ -45,6 +45,20 @@ class StableDiffusion3FlowRDM(StableDiffusion3FlowGRPO):
     """
 
     uses_reference_prediction: bool = False
+
+    @classmethod
+    def configure_optimizers(cls, engine: Any) -> None:
+        """Persist the frozen bandwidths with each rank's optimizer checkpoint."""
+        engine._flowrdm_bandwidths = {}
+
+        def save_bandwidths(_optimizer, state_dict):
+            state_dict["flowrdm_bandwidths"] = engine._flowrdm_bandwidths.copy()
+
+        def load_bandwidths(_optimizer, state_dict):
+            engine._flowrdm_bandwidths = dict(state_dict.get("flowrdm_bandwidths", {}))
+
+        engine.optimizer.register_state_dict_post_hook(save_bandwidths)
+        engine.optimizer.register_load_state_dict_pre_hook(load_bandwidths)
 
     @classmethod
     def forward_backward_batch(

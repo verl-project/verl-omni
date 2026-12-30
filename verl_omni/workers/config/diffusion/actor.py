@@ -169,7 +169,7 @@ class DiffusionLossConfig(BaseConfig):
             )
         for name in ("flowrdm_bandwidth_multiplier", "flowrdm_step_size"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be a finite positive float, got {value!r}.")
         for name in ("flowrdm_feature_chunk", "flowrdm_pull_back_chunk"):
             value = getattr(self, name)
@@ -183,7 +183,7 @@ class DiffusionLossConfig(BaseConfig):
         if not isinstance(bandwidths, Mapping) or not bandwidths:
             raise ValueError("flowrdm_fixed_bandwidths must be a non-empty mapping when set.")
         for key, value in bandwidths.items():
-            if not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, (int, float)):
+            if not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, int | float):
                 raise ValueError(
                     f"flowrdm_fixed_bandwidths must map string keys to finite positive floats, got {key!r}: {value!r}."
                 )

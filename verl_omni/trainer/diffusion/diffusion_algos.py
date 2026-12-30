@@ -3158,7 +3158,7 @@ class FlowRDMLoss(DiffusionLossFn):
         if (
             value is None
             or isinstance(value, bool)
-            or not isinstance(value, (int, float))
+            or not isinstance(value, int | float)
             or not math.isfinite(float(value))
             or float(value) <= 0.0
         ):
@@ -3671,7 +3671,7 @@ class FlowRDMLoss(DiffusionLossFn):
         if (
             timestep_fraction is None
             or isinstance(timestep_fraction, bool)
-            or not isinstance(timestep_fraction, (int, float))
+            or not isinstance(timestep_fraction, int | float)
             or not math.isfinite(float(timestep_fraction))
             or float(timestep_fraction) != 1.0
         ):

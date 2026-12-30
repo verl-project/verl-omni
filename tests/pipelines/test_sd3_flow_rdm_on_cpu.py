@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.sd3_flow_rdm.features import (
     SD3_CLIP_TOKENS,
@@ -486,7 +486,7 @@ def test_dp_gathered_directions_match_single_rank(monkeypatch: pytest.MonkeyPatc
         seq_len=84,
         seed=71,
         group_ids=[5, 5, 5, 5],
-        rewards=[-0.8, 0.2, 0.9, 2.4],
+        rewards=[-0.8, -0.8, 2.4, 2.4],
     )
     tu.assign_non_tensor(full_batch, flowrdm_feature_chunk=2, flowrdm_pull_back_chunk=1)
 
@@ -558,6 +558,42 @@ def test_dp_gathered_directions_match_single_rank(monkeypatch: pytest.MonkeyPatc
     for key, expected in single_metrics.items():
         assert metrics0[key] == pytest.approx(expected, abs=1e-6)
         assert metrics1[key] == pytest.approx(expected, abs=1e-6)
+
+
+def test_gaussian_bandwidth_waits_for_active_group_and_survives_resume() -> None:
+    from verl_omni.pipelines.sd3_flow_rdm import StableDiffusion3FlowRDM
+
+    def make_engine():
+        engine = FakeEngine(nn.Linear(1, 1))
+        engine.optimizer = torch.optim.AdamW(engine.module.parameters())
+        StableDiffusion3FlowRDM.configure_optimizers(engine)
+        return engine
+
+    batch = _make_sd3_batch(batch_size=2, rewards=[1.0, 1.0])
+    batch["latents_clean"] = torch.tensor([0.0, 2.0]).view(2, 1, 1, 1)
+    tu.assign_non_tensor(batch, flowrdm_representation_mode="latent")
+    engine = make_engine()
+    guidance, anchor, metrics = compute_flowrdm_guidance(engine, batch)
+    assert not guidance.any() and not anchor.any()
+    assert metrics == {"flowrdm/active_groups": 0.0, "flowrdm/directed_samples": 0.0, "flowrdm/guidance_rms": 0.0}
+
+    resumed = make_engine()
+    resumed.optimizer.load_state_dict(engine.optimizer.state_dict())
+    batch["flowrdm_rewards"][1] = 2.0
+    batch["latents_clean"].mul_(10)
+    _, _, metrics = compute_flowrdm_guidance(resumed, batch)
+    assert metrics["flowrdm/bandwidth/latent"] == pytest.approx(10.0)
+
+    restored = make_engine()
+    restored.optimizer.load_state_dict(resumed.optimizer.state_dict())
+    batch["latents_clean"].mul_(3)
+    _, _, metrics = compute_flowrdm_guidance(restored, batch)
+    assert metrics["flowrdm/bandwidth/latent"] == pytest.approx(10.0)
+
+    tu.assign_non_tensor(batch, flowrdm_fixed_bandwidths={"latent": 1.75})
+    batch["flowrdm_rewards"].fill_(1.0)
+    _, _, metrics = compute_flowrdm_guidance(restored, batch)
+    assert metrics["flowrdm/bandwidth/latent"] == pytest.approx(1.75)
 
 
 def test_multi_entry_weighting_and_engine_bandwidth_cache(monkeypatch: pytest.MonkeyPatch) -> None:

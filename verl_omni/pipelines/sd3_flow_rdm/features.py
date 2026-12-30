@@ -28,8 +28,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_id, get_device_name, is_device_available
+from verl.utils.distributed.device import get_device_id, get_device_name, is_device_available
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.sd3_flow_grpo.diffusers_training_adapter import StableDiffusion3FlowGRPO
 from verl_omni.trainer.diffusion.diffusion_algos import FlowRDMLoss
@@ -391,7 +391,7 @@ def _resolve_bandwidths(
             if key not in fixed_bandwidths:
                 raise ValueError(f"flowrdm_fixed_bandwidths is missing entry {key!r}.")
             raw = fixed_bandwidths[key]
-            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or float(raw) <= 0:
+            if isinstance(raw, bool) or not isinstance(raw, int | float) or not math.isfinite(raw) or float(raw) <= 0:
                 raise ValueError(f"flowrdm_fixed_bandwidths[{key!r}] must be a finite positive float, got {raw!r}.")
             resolved[key] = float(raw)
         return resolved
@@ -564,6 +564,26 @@ def compute_flowrdm_guidance(
     latent_entry = latent_entries[0] if latent_entries else None
     text_entries = [entry for entry in resolved_entries if entry.block is not None]
 
+    get_dp_group = getattr(engine, "get_data_parallel_group", None)
+    dp_group = get_dp_group() if callable(get_dp_group) else None
+    local_group_id = data["flowrdm_group_id"].detach().to(device=exec_device, dtype=torch.long).reshape(-1)
+    local_rewards = data["flowrdm_rewards"].detach().to(device=exec_device, dtype=torch.float32).reshape(-1)
+    global_group_id, start, end = _gather_across_dp(local_group_id, dp_group)
+    global_rewards, _, _ = _gather_across_dp(local_rewards, dp_group)
+    unique_groups, window_group_id = torch.unique(global_group_id, sorted=True, return_inverse=True)
+    group_count = int(unique_groups.numel())
+    alpha, active = FlowRDMLoss.centered_weights(global_rewards, window_group_id, group_count)
+    active_count = int(active.sum().item())
+    if kernel == "gaussian" and fixed_bandwidths is None and active_count == 0:
+        guidance = torch.zeros_like(latents_clean, dtype=torch.float32)
+        anchor = torch.zeros(latents_clean.shape[0], dtype=torch.bool, device=out_device)
+        metrics = {"flowrdm/active_groups": 0.0, "flowrdm/directed_samples": 0.0, "flowrdm/guidance_rms": 0.0}
+        cache = getattr(engine, "_flowrdm_bandwidths", {})
+        for entry in resolved_entries:
+            if entry.key in cache:
+                metrics[f"flowrdm/bandwidth/{entry.key}"] = cache[entry.key]
+        return guidance, anchor, metrics
+
     local_features: dict[str, torch.Tensor] = {}
     if latent_entry is not None:
         local_features[latent_entry.key] = latents_clean.detach().to(device=exec_device, dtype=torch.float32).flatten(1)
@@ -583,20 +603,9 @@ def compute_flowrdm_guidance(
             )
         )
 
-    get_dp_group = getattr(engine, "get_data_parallel_group", None)
-    dp_group = get_dp_group() if callable(get_dp_group) else None
-    local_group_id = data["flowrdm_group_id"].detach().to(device=exec_device, dtype=torch.long).reshape(-1)
-    local_rewards = data["flowrdm_rewards"].detach().to(device=exec_device, dtype=torch.float32).reshape(-1)
-
-    global_group_id, start, end = _gather_across_dp(local_group_id, dp_group)
-    global_rewards, _, _ = _gather_across_dp(local_rewards, dp_group)
     global_features = {
         entry.key: _gather_across_dp(local_features[entry.key], dp_group)[0] for entry in resolved_entries
     }
-
-    unique_groups, window_group_id = torch.unique(global_group_id, sorted=True, return_inverse=True)
-    group_count = int(unique_groups.numel())
-    alpha, active = FlowRDMLoss.centered_weights(global_rewards, window_group_id, group_count)
     bandwidths = _resolve_bandwidths(
         engine,
         global_features,
@@ -655,8 +664,8 @@ def compute_flowrdm_guidance(
     has_direction = global_guidance.flatten(1).square().sum(dim=1) > 0.0
     global_anchor = active.to(device=exec_device)[window_group_id] & (~has_direction)
 
-    metrics: dict[str, float] = {
-        "flowrdm/active_groups": float(int(active.sum().item())),
+    metrics = {
+        "flowrdm/active_groups": float(active_count),
         "flowrdm/directed_samples": float(int(has_direction.sum().item())),
         "flowrdm/guidance_rms": (
             float(global_guidance.double().square().mean().sqrt().item()) if global_guidance.numel() > 0 else 0.0
