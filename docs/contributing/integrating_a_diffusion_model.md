@@ -841,7 +841,8 @@ If you are copy-pasting more than a few lines from another model's
 adapter, prefer one of:
 
 - Extending [`workers/utils/diffusion.py`](../../verl_omni/workers/utils/diffusion.py)
-  with a generic helper.
+  with a generic helper — it is a core file (VO028): land the helper as its own
+  prerequisite PR, not inside an adapter PR.
 - Adding a method to `DiffusionModelBase` or `VllmOmniPipelineBase` so
   future models do not re-discover the contract.
 - Promoting a helper to a shared module once a second model needs it.

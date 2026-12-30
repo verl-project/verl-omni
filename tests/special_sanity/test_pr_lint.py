@@ -1279,7 +1279,7 @@ def test_vo019_baseline_rename_last_caller_removal_and_staged_mode(tmp_path: Pat
         ("verl_omni/pipelines/dpo_demo/__init__.py", {WORKER_PATH}),
         ("verl_omni/pipelines/dpo_demo.txt", set()),
         ("verl_omni/pipelines/dpo_demo.py", set()),
-        ("verl_omni/workers/utils/diffusion.py", set()),
+        ("verl_omni/pipelines/model_base.py", set()),
         ("verl_omni/pipelines/schedulers/base.py", set()),
         (MECHANISM_PATH, set()),
         ("tests/workers/test_engine_on_cpu.py", set()),

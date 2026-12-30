@@ -13,7 +13,7 @@
 # limitations under the License.
 """Helpers for the vLLM-Omni rollout worker.
 
-Import the helper modules directly (``utils.colocate``, ``utils.npu``, ``utils.pooling``, ``utils.zmq``,
+Import the helper modules directly (``utils.colocate``, ``utils.omni``, ``utils.npu``, ``utils.pooling``, ``utils.zmq``,
 ``utils.delta_apply``); this package stays light so the pure-torch helpers do not pull in ``vllm_omni``.
 """
 

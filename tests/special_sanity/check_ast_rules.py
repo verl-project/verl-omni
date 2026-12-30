@@ -20,7 +20,7 @@ from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import PurePosixPath
 
-CORE_DIRECTORIES = ("verl_omni/trainer/", "verl_omni/workers/", "verl_omni/agent_loop/")
+CORE_DIRECTORIES = ("verl_omni/trainer/", "verl_omni/workers/", "verl_omni/agent_loop/", "verl_omni/protocol/")
 SHARED_PIPELINE_MODULES = {
     "diffusion_rollout_output",
     "model_base",
@@ -200,7 +200,7 @@ def _import_boundaries(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str
     in_pipelines = package[:2] == ("verl_omni", "pipelines")
     pipeline = package[2] if in_pipelines and len(package) > 2 else None
     shared_pipeline = in_pipelines and (pipeline or source_path.stem) in SHARED_PIPELINE_MODULES
-    is_core = path.startswith((*CORE_DIRECTORIES, "verl_omni/protocol/")) or shared_pipeline
+    is_core = path.startswith(CORE_DIRECTORIES) or shared_pipeline
     is_adapter = pipeline is not None and not shared_pipeline
     is_rollout = path.startswith("verl_omni/workers/rollout/") or (
         is_adapter
