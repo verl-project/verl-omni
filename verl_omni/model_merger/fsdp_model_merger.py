@@ -892,7 +892,10 @@ class FSDPModelMerger(BaseModelMerger):
         model_root = base / component if index is not None else base
         if model_root.is_symlink():
             raise ValueError("Component directory symlinks are unsupported")
-        component_config = read_json(model_root / "config.json")
+        config_path = model_root / "config.json"
+        component_config = (
+            {} if pipeline_output and index is None and not config_path.is_file() else read_json(config_path)
+        )
         architecture = _resolve_architecture(
             index, component_config, pipeline_output=pipeline_output, has_lora=has_lora
         )

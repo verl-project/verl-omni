@@ -13,6 +13,7 @@
 # limitations under the License.
 """Native BAGEL generation checkpoint layout, independent of FSDP shard recovery."""
 
+import traceback
 from collections.abc import Iterable
 from dataclasses import asdict
 from math import isqrt
@@ -23,7 +24,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from .utils import read_json, tensor_spec, weight_files, write_json, write_weights
+from .utils import read_json, verify_and_release_weights, weight_files, write_json, write_weights
 
 EMA = "ema.safetensors"
 AE = "ae.safetensors"
@@ -57,6 +58,43 @@ def bagel_weight_files(root: Path) -> dict[str, Path]:
     return dict.fromkeys(keys, root / EMA)
 
 
+def _validate_llm_config(config, training: dict, llm: dict) -> None:
+    """Check the native inference config against the settings used by the generation actor."""
+    # Only use defaults shared by the training and inference loaders.
+    inference = {"rms_norm_eps": 1e-6, "max_position_embeddings": 32768, **llm}
+    for key in (
+        "hidden_size",
+        "intermediate_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "vocab_size",
+        "rms_norm_eps",
+        "rope_theta",
+        "max_position_embeddings",
+    ):
+        if inference.get(key) != getattr(config, key):
+            raise ValueError(f"BAGEL llm_config.json disagrees with training: {key}")
+    if llm.get("tie_word_embeddings", False) != training.get("tie_word_embeddings", False):
+        raise ValueError("BAGEL llm_config.json disagrees with training: tie_word_embeddings")
+    if llm.get("hidden_act", "silu") != "silu":
+        raise ValueError("BAGEL generation requires a SiLU activation")
+
+    # Training implements unscaled RoPE. Transformers can override the flat theta
+    # with either spelling of the nested inference settings.
+    for key in ("rope_scaling", "rope_parameters"):
+        rope = llm.get(key)
+        if rope is None:
+            continue
+        if (
+            not isinstance(rope, dict)
+            or rope.get("rope_theta", config.rope_theta) != config.rope_theta
+            or rope.get("type", "default") != "default"
+            or rope.get("rope_type", "default") != "default"
+        ):
+            raise ValueError(f"BAGEL llm_config.json disagrees with training: {key}")
+
+
 def bagel_schema(base: Path, actor_config: Path) -> tuple[dict[str, tuple[int, ...]], dict[str, str]]:
     """Require a complete generation actor, even if its base is also missing the same key."""
     from verl_omni.pipelines.bagel_flow_grpo.bagel_model import (
@@ -67,11 +105,14 @@ def bagel_schema(base: Path, actor_config: Path) -> tuple[dict[str, tuple[int, .
     )
 
     keys = bagel_weight_files(base)
-    config = BagelTrainingConfig.from_model_path(str(base))
-    llm = read_json(base / "llm_config.json")
     root = read_json(base / "config.json")
-    if not root.get("visual_gen", True) or not root.get("llm_config"):
+    training = root.get("llm_config")
+    if not root.get("visual_gen", True) or not isinstance(training, dict) or not training:
         raise ValueError("Expected a native BAGEL generation config")
+    if not isinstance(root.get("vae_config", {}), dict):
+        raise ValueError("Expected a BAGEL VAE config object")
+    config = BagelTrainingConfig.from_model_path(str(base))
+    _validate_llm_config(config, training, read_json(base / "llm_config.json"))
     with safe_open(base / EMA, framework="pt") as archive:
         # Both the training loader and vLLM-Omni infer the effective grid from the native table.
         pos_key = "latent_pos_embed.pos_embed"
@@ -84,9 +125,6 @@ def bagel_schema(base: Path, actor_config: Path) -> tuple[dict[str, tuple[int, .
         expected = asdict(config)
         if read_json(actor_config) != expected:
             raise ValueError("Expected a matching BagelForTraining config; BagelForSFT export is unsupported")
-        for key in expected.keys() & (root["llm_config"].keys() | llm.keys()):
-            if llm.get(key) != expected[key]:
-                raise ValueError(f"BAGEL llm_config.json disagrees with training: {key}")
         with torch.device("meta"):
             shapes = {key: tuple(t.shape) for key, t in BagelForTraining(config).state_dict().items()}
         # Derive the canonical native names from the actor, not from potentially misplaced base keys.
@@ -122,21 +160,25 @@ def write_bagel_weights(
         with safe_open(base / EMA, framework="pt") as archive:
             metadata = archive.metadata()
             state = {k: archive.get_tensor(k) for k in archive.keys() if k not in trained}
-        for path in Path(scratch).glob("*.safetensors"):
-            state.update(load_file(path))
-        if (base / INDEX).is_file():
-            index = read_json(base / INDEX)
-            with safe_open(base / AE, framework="pt") as ae:
-                total = sum(t.nbytes for t in state.values()) + sum(ae.get_tensor(k).nbytes for k in ae.keys())
-            index.setdefault("metadata", {})["total_size"] = total
-            write_json(root / INDEX, index)
-        save_file(state, root / EMA, metadata=metadata)
-        specs = {}
-        with safe_open(root / EMA, framework="pt") as output:
-            # Release each mapped shard as soon as its last tensor has been verified.
-            for key in list(state):
-                value = state.pop(key)
-                if not torch.equal(output.get_tensor(key), value):
-                    raise ValueError(f"BAGEL round-trip failed for {key}")
-                specs[key] = tensor_spec(value)
-        return specs
+        try:
+            for path in Path(scratch).glob("*.safetensors"):
+                state.update(load_file(path))
+            if (base / INDEX).is_file():
+                index = read_json(base / INDEX)
+                if index.get("metadata") is None:
+                    index["metadata"] = {}
+                if not isinstance(index["metadata"], dict):
+                    raise ValueError("Expected a BAGEL index metadata object")
+                with safe_open(base / AE, framework="pt") as ae:
+                    total = sum(t.nbytes for t in state.values()) + sum(ae.get_tensor(k).nbytes for k in ae.keys())
+                index["metadata"]["total_size"] = total
+                write_json(root / INDEX, index)
+            save_file(state, root / EMA, metadata=metadata)
+            return verify_and_release_weights(root / EMA, state)
+        except Exception as error:
+            # safetensors can retain mapped tensors in its writer frame after an I/O error.
+            # Release the locals before removing the shards, preserving the original traceback.
+            traceback.clear_frames(error.__traceback__)
+            raise
+        finally:
+            state.clear()

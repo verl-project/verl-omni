@@ -48,7 +48,7 @@ against the native model and restores unfused generation weights to
 not establish EMA provenance. The vision tower, connector, LM head,
 `ae.safetensors`, native configs, tokenizer and processor come from the base.
 A combined weight index is updated if present. Standalone transformer output,
-LoRA fusion and `BagelForSFT` checkpoints are unsupported for this layout.
+LoRA checkpoints and `BagelForSFT` checkpoints are unsupported for this layout.
 
 MiniMax-H3-Image (`MiniMaxH3ImagePipeline`) is also excluded from complete
 pipeline publishing here because its native PDD release uses an audio-free

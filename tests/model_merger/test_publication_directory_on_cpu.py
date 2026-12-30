@@ -115,3 +115,17 @@ def test_syscall_failure_raises_oserror_with_errno(monkeypatch: pytest.MonkeyPat
             pass
     assert info.value.errno == errno.ENOSPC
     assert not (tmp_path / ".out.merge.lock").exists()
+
+
+def test_cleanup_failure_still_releases_lock(monkeypatch, tmp_path):
+    _install(monkeypatch, {"renameat2"})
+    target = tmp_path / "out"
+
+    def busy(path):
+        raise OSError(errno.EBUSY, "busy", str(path))
+
+    monkeypatch.setattr(merger_utils.shutil, "rmtree", busy)
+    with pytest.raises(OSError, match="busy"):
+        with merger_utils.publication_directory(target):
+            raise ValueError("export failed")
+    assert not (tmp_path / ".out.merge.lock").exists()

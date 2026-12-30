@@ -13,13 +13,15 @@
 # limitations under the License.
 """Native BAGEL generation export and compatibility with its training loader."""
 
+import weakref
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from verl_omni.model_merger import ModelMergerConfig, merge_model, validate_artifact
+from verl_omni.model_merger import ModelMergerConfig, bagel, merge_model, validate_artifact
 from verl_omni.model_merger.utils import read_json, write_json
 from verl_omni.pipelines.bagel_flow_grpo.bagel_model import BagelForTraining, BagelTrainingConfig
 from verl_omni.pipelines.bagel_flow_grpo.bagel_sft_model import BagelSFTConfig
@@ -47,7 +49,14 @@ def case(tmp_path):
         "vocab_size": 37,
         "rope_theta": 1_000_000,
     }
-    write_json(base / "config.json", {"model_type": "bagel", "llm_config": llm, "max_latent_size": 8})
+    root = {
+        "model_type": "bagel",
+        "llm_config": llm,
+        "max_latent_size": 8,
+        "start_of_image_id": 35,
+        "end_of_image_id": 36,
+    }
+    write_json(base / "config.json", root)
     write_json(base / "llm_config.json", llm)
     for name in ("vit_config", "tokenizer_config", "preprocessor_config", "tokenizer"):
         write_json(base / f"{name}.json", {"asset": name})
@@ -77,16 +86,17 @@ def case(tmp_path):
     return config, trained
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-def test_native_generation_export(case, indexed):
+@pytest.mark.parametrize("index_fields", [None, {}, {"metadata": None}, {"metadata": {"source": "test"}}])
+def test_native_generation_export(case, index_fields):
     config, trained = case
     base = Path(config.base_model)
     original = load_file(base / "ema.safetensors")
+    indexed = index_fields is not None
     if indexed:
         # Native releases may advertise a smaller grid than the learned position table.
         write_json(base / "config.json", read_json(base / "config.json") | {"max_latent_size": 4})
         config.dtype = "bfloat16"
-        index = {"weight_map": {k: p.name for p in base.glob("*.safetensors") for k in load_file(p)}}
+        index = {**index_fields, "weight_map": {k: p.name for p in base.glob("*.safetensors") for k in load_file(p)}}
         write_json(base / "model.safetensors.index.json", index)
     out = merge_model(config).output_dir
     manifest = validate_artifact(out)
@@ -103,11 +113,121 @@ def test_native_generation_export(case, indexed):
     if indexed:
         published = read_json(out / "model.safetensors.index.json")
         assert published["weight_map"] == index["weight_map"]
+        if index.get("metadata"):
+            assert published["metadata"]["source"] == "test"
         assert published["metadata"]["total_size"] == sum(
             t.nbytes for p in out.glob("*.safetensors") for t in load_file(p).values()
         )
     reloaded = BagelForTraining.from_pretrained(str(out), torch_dtype=torch.float32)
     torch.testing.assert_close(reloaded.state_dict(), {k: v.float() for k, v in expected.items()}, rtol=0, atol=0)
+
+    reference = BagelForTraining(BagelTrainingConfig(**read_json(Path(config.local_dir) / "huggingface/config.json")))
+    reference.load_state_dict(expected)
+    inputs = (
+        torch.ones(1, 4, reference.config.patch_latent_dim),
+        torch.tensor([0.5]),
+        torch.tensor([[1, 2]]),
+        torch.arange(4),
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded.eval()(*inputs), reference.eval()(*inputs), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fail_write", [False, True])
+def test_release_mapped_shards_before_cleanup(case, monkeypatch, fail_write):
+    config, _ = case
+    refs = []
+    live = []
+
+    def save(state, *args, **kwargs):
+        # Like safetensors, keep independent references in the writer frame during I/O.
+        buffers = list(state.values())
+        refs.extend(weakref.ref(t) for t in buffers)
+        if fail_write:
+            raise OSError("injected write failure")
+        save_file(state, *args, **kwargs)
+
+    class Scratch(TemporaryDirectory):
+        def cleanup(self):
+            live.append(sum(ref() is not None for ref in refs))
+            super().cleanup()
+
+    monkeypatch.setattr(bagel, "TemporaryDirectory", Scratch)
+    monkeypatch.setattr(bagel, "save_file", save)
+    if fail_write:
+        with pytest.raises(OSError, match="injected write failure"):
+            merge_model(config)
+    else:
+        merge_model(config)
+    assert refs and live == [0]
+
+
+@pytest.mark.parametrize("fault", ["dtype", "extra"])
+def test_corrupt_native_output_is_not_published(case, monkeypatch, fault):
+    config, _ = case
+
+    def corrupt(state, *args, **kwargs):
+        changed = state.copy()
+        if fault == "dtype":
+            changed["connector.fc1.bias"] = state["connector.fc1.bias"].half()
+        else:
+            changed["unexpected"] = torch.ones(1)
+        save_file(changed, *args, **kwargs)
+
+    monkeypatch.setattr(bagel, "save_file", corrupt)
+    with pytest.raises(ValueError, match="Written artifact round-trip|Written tensor inventory"):
+        merge_model(config)
+    target = Path(config.target_dir)
+    assert not target.exists()
+    assert not list(target.parent.glob(f".{target.name}.merge*"))
+    monkeypatch.setattr(bagel, "save_file", save_file)
+    assert merge_model(config).output_dir == target
+
+
+@pytest.mark.parametrize("key", ["rope_scaling", "rope_parameters"])
+def test_bagel_checks_effective_rotary_config(case, key):
+    config, _ = case
+    path = Path(config.base_model) / "llm_config.json"
+    llm = read_json(path)
+    for override in ({"rope_type": "default", "rope_theta": 3000}, {"type": "linear", "factor": 2.0}):
+        write_json(path, llm | {key: override})
+        with pytest.raises(ValueError, match=key):
+            merge_model(config)
+        assert not Path(config.target_dir).exists()
+
+    write_json(path, llm | {key: {"rope_type": "default", "rope_theta": llm["rope_theta"]}})
+    assert merge_model(config).output_dir == Path(config.target_dir)
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing_rope", "malformed_llm", "mismatched_tie", "activation", "metadata", "transformer", "lora"]
+)
+def test_reject_invalid_bagel_contract(case, fault):
+    config, trained = case
+    base, actor = Path(config.base_model), Path(config.local_dir)
+    root = read_json(base / "config.json")
+    if fault == "missing_rope":
+        del root["llm_config"]["rope_theta"]
+        write_json(base / "llm_config.json", root["llm_config"])
+    elif fault == "malformed_llm":
+        root["llm_config"] = "invalid"
+    elif fault == "activation":
+        write_json(base / "llm_config.json", root["llm_config"] | {"hidden_act": "gelu"})
+    elif fault == "mismatched_tie":
+        write_json(base / "llm_config.json", root["llm_config"] | {"tie_word_embeddings": True})
+    elif fault == "metadata":
+        mapping = {k: p.name for p in base.glob("*.safetensors") for k in load_file(p)}
+        write_json(base / "model.safetensors.index.json", {"metadata": [], "weight_map": mapping})
+    elif fault == "transformer":
+        config.output_format = "transformer"
+    elif fault == "lora":
+        trained["layers.0.self_attn.q_proj.lora_A.weight"] = torch.ones(1, 16)
+        torch.save(trained, actor / "model_world_size_1_rank_0.pt")
+        write_json(actor / "lora_train_meta.json", {})
+    write_json(base / "config.json", root)
+    with pytest.raises(ValueError, match="BAGEL"):
+        merge_model(config)
+    assert not Path(config.target_dir).exists()
 
 
 @pytest.mark.parametrize(
