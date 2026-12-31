@@ -154,6 +154,10 @@ You are the author of everything you post. If an agent drafted your PR
 description, commit messages, replies or code comments, read them properly and
 revise until they are concise and say what you would write yourself.
 
+If a comment, reply, or review used AI assistance, disclose that clearly,
+including after human edits. Name the tool or model only when verified. A post
+written directly by a human stays unmarked. See [AI collaboration](docs/community/ai-collaboration.md).
+
 See
 
 - [`AGENTS.md`](AGENTS.md) for rules that all AI coding agents must follow
