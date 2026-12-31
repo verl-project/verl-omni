@@ -638,7 +638,7 @@ def test_merge_packed_media_stashes_per_example_slice_counts():
             torch.zeros(0, 2, dtype=torch.int32),
             torch.tensor([[1, 1]] * 3, dtype=torch.int32),
         ],
-        "audio_feature_lens": [[], [], []],
+        "audio_feature_lens": [[torch.tensor([10])], [], [torch.tensor([6]), torch.tensor([8])]],
         "image_bound": [[[0, 2]], [], [[2, 5]]],
         "audio_bounds": [[], [], []],
     }
@@ -649,6 +649,9 @@ def test_merge_packed_media_stashes_per_example_slice_counts():
     assert data["packed_vision_slices"] == [2, 0, 3]
     assert len(data["pixel_values"]) == 1  # folded into one pseudo-row
     assert len(data["pixel_values"][0]) == 5
+    # The per-episode clip counts survive the fold for the audio tower's history reset.
+    assert data["packed_audio_clips"] == [1, 0, 2]
+    assert data["audio_feature_lens"] == [[10, 6, 8]]
 
 
 def test_from_pretrained_applies_training_config_invariants(monkeypatch):
