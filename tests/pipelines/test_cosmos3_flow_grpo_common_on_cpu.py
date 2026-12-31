@@ -377,7 +377,7 @@ def test_cfg_window_boundaries_and_base_fps_mrope_scaling():
 def test_lora_allowlist_and_regex_remapping():
     assert validate_cosmos3_lora_target_modules(["add_q_proj", "to_add_out"]) == ["add_q_proj", "to_add_out"]
 
-    for bad in ("all-linear", ["to_q"], ["gate_proj"], ["lm_head"], []):
+    for bad in ("all-linear", "add_q_proj", "mlp_moe_gen.gate_proj", ["to_q"], ["gate_proj"], ["lm_head"], []):
         with pytest.raises(ValueError):
             validate_cosmos3_lora_target_modules(bad)
 
@@ -405,6 +405,86 @@ def test_lora_allowlist_and_regex_remapping():
 
     with pytest.raises(ValueError, match="unsupported tensor key"):
         map_cosmos3_lora_tensors({"transformer.layers.0.self_attn.to_q.lora_A.weight": torch.randn(4, 16)})
+
+
+def test_lora_mlp_moe_gen_allowlist_and_remapping():
+    targets = [
+        "add_q_proj",
+        "add_k_proj",
+        "add_v_proj",
+        "to_add_out",
+        "mlp_moe_gen.gate_proj",
+        "mlp_moe_gen.up_proj",
+        "mlp_moe_gen.down_proj",
+    ]
+    assert validate_cosmos3_lora_target_modules(targets) == targets
+
+    for bad in (
+        ["up_proj"],
+        ["down_proj"],
+        ["mlp.gate_proj"],
+        ["mlp.up_proj"],
+        ["mlp.down_proj"],
+        ["layers.0.mlp.gate_proj"],
+    ):
+        with pytest.raises(ValueError):
+            validate_cosmos3_lora_target_modules(bad)
+
+    diffusers_tensors = {
+        "transformer.base_model.model.layers.0.self_attn.add_q_proj.lora_A.weight": torch.randn(4, 16),
+        "transformer.base_model.model.layers.12.mlp_moe_gen.gate_proj.lora_A.weight": torch.randn(4, 16),
+        "transformer.base_model.model.layers.12.mlp_moe_gen.gate_proj.lora_B.weight": torch.randn(16, 4),
+        "transformer.layers.35.mlp_moe_gen.up_proj.lora_A.weight": torch.randn(4, 16),
+        "transformer.layers.35.mlp_moe_gen.down_proj.lora_B.weight": torch.randn(16, 4),
+    }
+    mapped, new_peft = map_cosmos3_lora_update_to_engine(
+        diffusers_tensors,
+        {
+            "r": 4,
+            "lora_alpha": 8,
+            "target_modules": [
+                "add_q_proj",
+                "mlp_moe_gen.gate_proj",
+                "mlp_moe_gen.up_proj",
+                "mlp_moe_gen.down_proj",
+            ],
+        },
+    )
+    assert set(mapped.keys()) == {
+        "transformer.gen_layers.0.cross_attention.to_q.lora_A.weight",
+        "transformer.gen_layers.12.mlp.gate_proj.lora_A.weight",
+        "transformer.gen_layers.12.mlp.gate_proj.lora_B.weight",
+        "transformer.gen_layers.35.mlp.up_proj.lora_A.weight",
+        "transformer.gen_layers.35.mlp.down_proj.lora_B.weight",
+    }
+    assert new_peft["target_modules"] == [
+        r"cross_attention\.to_q",
+        r"gen_layers\.\d+\.mlp\.gate_proj",
+        r"gen_layers\.\d+\.mlp\.up_proj",
+        r"gen_layers\.\d+\.mlp\.down_proj",
+    ]
+
+    # Confirm generation MLP regexes match gen_layers and NEVER match frozen understanding MLP.
+    gen_mlp_name = "transformer.gen_layers.12.mlp.gate_proj"
+    und_mlp_name = "transformer.language_model.model.layers.12.mlp.gate_proj"
+    bare_mlp_name = "transformer.layers.12.mlp.gate_proj"
+    assert any(re.search(rf"(?:^|\.){pat}$", gen_mlp_name) for pat in new_peft["target_modules"])
+    assert not any(re.search(rf"(?:^|\.){pat}$", und_mlp_name) for pat in new_peft["target_modules"])
+    assert not any(re.search(rf"(?:^|\.){pat}$", bare_mlp_name) for pat in new_peft["target_modules"])
+
+    with pytest.raises(ValueError, match="unsupported tensor key"):
+        map_cosmos3_lora_tensors({"transformer.layers.0.mlp.gate_proj.lora_A.weight": torch.randn(4, 16)})
+
+    _, inferred_peft = map_cosmos3_lora_update_to_engine(diffusers_tensors, None)
+    assert inferred_peft["target_modules"] == [
+        r"cross_attention\.to_q",
+        r"cross_attention\.to_k",
+        r"cross_attention\.to_v",
+        r"cross_attention\.to_out",
+        r"gen_layers\.\d+\.mlp\.gate_proj",
+        r"gen_layers\.\d+\.mlp\.up_proj",
+        r"gen_layers\.\d+\.mlp\.down_proj",
+    ]
 
 
 def test_build_transformer_inputs_shapes_for_t2i_and_i2v():
