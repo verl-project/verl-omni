@@ -35,6 +35,7 @@ start/install_mlu.md
 start/models.md
 start/flowgrpo_quickstart.md
 start/diffusion_v1.md
+start/omni_v1.md
 start/multi_node_training.md
 start/model_merger.md
 start/metrics.md
