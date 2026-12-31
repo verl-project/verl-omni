@@ -329,8 +329,8 @@ def tempflow_advantage(
     all_timesteps: torch.Tensor,
     config: Optional[DictConfig] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Normalize rewards, shape (B, 1), among rows with the same prompt, initial seed and branching timestep."""
-    keys = zip(index, map(int, initial_seed), all_timesteps[:, 0].tolist(), strict=True)
+    """Normalize rewards, shape (B, 1), among rows with the same prompt, initial seed and branching steps."""
+    keys = zip(index, map(int, initial_seed), map(tuple, all_timesteps.tolist()), strict=True)
     groups = defaultdict(list)
     for row, key in enumerate(keys):
         groups[key].append(row)

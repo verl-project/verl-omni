@@ -55,9 +55,11 @@ class SD3TempFlow(StableDiffusion3FlowGRPO):
         start, end = model_config.algo.sde_window_range
         sigmas = scheduler.sigmas[start : end + 1]
         scales = scheduler.diffusion_coefficient(sigmas[:-1], model_config.algo.noise_level) * (-sigmas.diff()).sqrt()
-        eligible = scheduler.timesteps[start:end].to(timesteps.device)
+        matches = timesteps[:, :1] == scheduler.timesteps[start:end].to(timesteps.device)
+        if timesteps.shape[1:] != (1,) or not matches.any(dim=1).all():
+            raise ValueError("TempFlow-GRPO needs one recorded timestep per row, inside sde_window_range.")
         weights = (scales / scales.mean()).to(timesteps.device)
-        return weights[(timesteps == eligible).long().argmax(dim=1, keepdim=True)]
+        return weights[matches.long().argmax(dim=1, keepdim=True)]
 
     @classmethod
     def forward_backward_batch(

@@ -30,7 +30,7 @@ from verl_omni.pipelines.sd3_tempflow_grpo import SD3TempFlow, TempFlowPipelineW
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig, DiffusionRolloutConfig
 from verl_omni.workers.config.diffusion.rollout import DiffusionPipelineConfig, DiffusionRolloutAlgoConfig
 from verl_omni.workers.engine.fsdp import diffusers_impl
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 from verl_omni.workers.utils.losses import diffusion_loss
 
 
@@ -227,6 +227,15 @@ def test_noise_weights(start, end):
         ]
     )
     torch.testing.assert_close(weights[:, 0], scales / scales.mean())
+
+
+@pytest.mark.parametrize("steps", [[0], [4], [1, 2], [1, 2, 3]])
+def test_invalid_timesteps(steps):
+    scheduler = FlowMatchSDEDiscreteScheduler(shift=3.0)
+    settings = _make_settings(1, 4)
+    SD3TempFlow.set_timesteps(scheduler, settings, "cpu")
+    with pytest.raises(ValueError, match="sde_window_range"):
+        SD3TempFlow.noise_weights(scheduler, settings, scheduler.timesteps[steps][None])
 
 
 @pytest.mark.parametrize(("start", "end"), [(0.5, 5), (0, 5.5), (False, 5)])

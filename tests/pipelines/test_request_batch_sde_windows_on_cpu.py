@@ -16,7 +16,9 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 from verl_omni.pipelines.request_batch import make_rollout_generators, sample_per_sample_sde_windows
 
@@ -54,7 +56,9 @@ def test_per_sample_sde_windows_match_serial_and_ignore_pack_order():
 
 
 def test_group_streams():
-    requests = [SimpleNamespace(extra_args={"initial_seed": seed, "sde_window_seed": 0}) for seed in (23, 42, 23)]
+    requests = [
+        OmniDiffusionSamplingParams(extra_args={"initial_seed": seed, "sde_window_seed": 0}) for seed in (23, 42, 23)
+    ]
     batch = SimpleNamespace(sampling_params_list=requests)
     actions = [torch.Generator().manual_seed(seed) for seed in (1, 2, 3)]
     states = [action.get_state() for action in actions]
@@ -70,8 +74,40 @@ def test_group_streams():
     assert all(torch.equal(action.get_state(), state) for action, state in zip(actions, states, strict=True))
 
 
-def test_default_streams():
-    sample = SimpleNamespace(extra_args={})
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"initial_seed": None},
+        {"noise_level": 0.1},
+        {"sde_window_size": 2},
+        {"sde_window_range": [1, 3]},
+        {"sde_type": "cps"},
+        {"logprobs": False},
+        {"num_outputs_per_prompt": 2},
+    ],
+)
+@pytest.mark.parametrize("position", [0, 1])
+def test_mixed_requests(changes, position):
+    shared = {
+        "initial_seed": 23,
+        "noise_level": 0.8,
+        "sde_window_size": 1,
+        "sde_window_range": [0, 6],
+        "sde_type": "sde",
+        "logprobs": True,
+    }
+    requests = [OmniDiffusionSamplingParams(extra_args=dict(shared)) for _ in range(2)]
+    if "num_outputs_per_prompt" in changes:
+        requests[position].num_outputs_per_prompt = 2
+    else:
+        requests[position].extra_args.update(changes)
+    with pytest.raises(ValueError, match="seed group"):
+        make_rollout_generators(SimpleNamespace(sampling_params_list=requests), generator=None, device="cpu")
+
+
+@pytest.mark.parametrize("extra_args", [{}, {"initial_seed": None}])
+def test_default_streams(extra_args):
+    sample = OmniDiffusionSamplingParams(extra_args=extra_args)
     batch = SimpleNamespace(sampling_params_list=[sample])
     actions = [torch.Generator().manual_seed(1)]
     latents, windows, device = make_rollout_generators(batch, generator=actions, device="cpu")

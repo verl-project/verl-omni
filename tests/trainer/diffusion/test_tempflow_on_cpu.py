@@ -27,7 +27,7 @@ from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn, tempflow_advantage
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
 from verl_omni.workers.utils.losses import diffusion_loss
 
@@ -119,6 +119,13 @@ def test_constant_rewards():
     seeds = np.array([10] * 6 + [20])
     advantages, _ = tempflow_advantage(rewards, np.array(["a"] * 7), seeds, torch.ones(7, 1))
     assert torch.count_nonzero(advantages) == 0
+
+
+def test_step_groups():
+    rewards = torch.tensor([[1.0], [2.0], [5.0], [9.0]])
+    steps = torch.tensor([[900.0, 700.0], [900.0, 700.0], [900.0, 500.0], [900.0, 500.0]])
+    advantages, _ = tempflow_advantage(rewards, np.array(["a"] * 4), np.array([10] * 4), steps)
+    torch.testing.assert_close(advantages, torch.tensor([[-1.0], [1.0], [-1.0], [1.0]]), atol=1e-3, rtol=0)
 
 
 @pytest.mark.parametrize("deferred", [False, True])

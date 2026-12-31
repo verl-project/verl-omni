@@ -114,12 +114,17 @@ def make_rollout_generators(
     Requests with an ``initial_seed`` replay it and draw the window from a separate CPU stream derived from it.
     This takes precedence over a round-wide window seed and is independent of latent shape and packing.
     """
-    requests = [sampling.extra_args for sampling in batch.sampling_params_list]
-    if "initial_seed" not in requests[0]:
+    requests = [sampling.extra_args or {} for sampling in batch.sampling_params_list]
+    seeds = [extra_args.get("initial_seed") for extra_args in requests]
+    if all(seed is None for seed in seeds):
         window, window_device = sde_window_generator_for_step(requests[0], fallback=generator, fallback_device=device)
         return generator, window, window_device
 
-    seeds = [extra_args["initial_seed"] for extra_args in requests]
+    settings = ("noise_level", "sde_window_size", "sde_window_range", "sde_type", "logprobs")
+    if None in seeds or any(extra.get(name) != requests[0].get(name) for extra in requests for name in settings):
+        raise ValueError(f"Requests packed with a seed group must all set initial_seed and share {settings}.")
+    if any(sampling.num_outputs_per_prompt > 1 for sampling in batch.sampling_params_list):
+        raise ValueError("Requests of a seed group must keep num_outputs_per_prompt=1.")
     window_seeds = [int(np.random.SeedSequence(seed).generate_state(1)[0]) for seed in seeds]
     latents = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
     return latents, [torch.Generator().manual_seed(seed) for seed in window_seeds], "cpu"
