@@ -112,9 +112,6 @@ class GpuMetricsProfiler:
             ranks=[0],
             save_path=profiler.save_path,
             relocate_results=profiler.get("relocate_results", False),
-            finish_hook_cmd=profiler.get("finish_hook_cmd"),
-            finish_hook_all_ranks=profiler.get("finish_hook_all_ranks", False),
-            finish_hook_ranks=profiler.get("finish_hook_ranks") or [],
         )
         self.actor = (
             ray.remote(DistProfiler)

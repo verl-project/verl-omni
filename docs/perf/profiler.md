@@ -227,6 +227,8 @@ after them.
 Ray). Open them with `nsys-ui`. With `relocate_results=True`, the pinned verl
 collector looks for `worker_process_<pid>.*` for both training workers and
 the GPU metrics actor. Reports with other names remain in the Ray log directory.
+Only training workers run the finish command. If the controller has a node-local
+output directory that no training worker can access, collect its reports separately.
 
 For device-level counters on the V1 controller node, configure a dedicated
 Nsight session alongside the selected profiling steps:

@@ -160,12 +160,15 @@ def mock_gpu_metrics_actor(monkeypatch, trainer, events):
     profiler = trainer.config.global_profiler
     profiler.save_path = "outputs/profile"
     profiler.relocate_results = True
+    profiler.finish_hook_cmd = "upload-profiles"
     profiler.global_tool_config.nsys.gpu_metrics_nsight_options = {
         "capture-range": "cudaProfilerApi",
         "o": "metrics_%p",
     }
 
-    def create_actor(**kwargs):
+    def create_actor(*, config, **kwargs):
+        assert config.relocate_results
+        assert config.finish_hook_cmd is None
         events.append(("metrics", "create"))
         actor = Mock()
         actor.start.remote.side_effect = lambda: events.append(("metrics", "start", trainer.global_steps))
