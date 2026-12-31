@@ -131,6 +131,7 @@ class TestBuildARHfModelConfig:
 
         assert hf_cfg.path == local_te_dir
         assert hf_cfg.load_tokenizer is False
+        assert hf_cfg.use_fused_kernels is False
         assert hf_cfg.override_config == {"attn_implementation": "sdpa"}
         assert hf_cfg.lora_rank == 8
         assert hf_cfg.lora_alpha == 16
