@@ -18,9 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
 
-import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -31,12 +29,6 @@ from verl import DataProto
 from verl.trainer.utils.skip import SkipManager
 from verl.trainer.utils.skip.rollout_skip import RolloutTqSkip
 
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
-    BaseRayDiffusionTrainer,
-    CompositePolicyGradientRayTrainer,
-    DirectPreferenceRayTrainer,
-    PolicyGradientRayTrainer,
-)
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import DiffusionStreamingDataloader
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
@@ -263,14 +255,6 @@ def test_advantage_inert_for_direct_preference(tmp_path, reset_skip_manager):
         init_skip_manager(config)
 
 
-def test_advantage_inert_for_v0_policy_gradient(tmp_path, reset_skip_manager):
-    config = make_config(tmp_path)
-    config.trainer.use_v1 = False  # the V0 trainer computes advantages inline
-    enable_stage(config, "advantage", steps=[1])
-    with pytest.raises(ValueError, match="V0"):
-        init_skip_manager(config)
-
-
 def test_advantage_supported_for_v1_policy_gradient(tmp_path, reset_skip_manager):
     config = make_config(tmp_path)
     enable_stage(config, "advantage", steps=[1])
@@ -353,14 +337,6 @@ def test_misspelled_action_rejected_even_when_disabled(tmp_path, reset_skip_mana
         (PolicyGradientDiffusionTrainerV1, "_compute_advantage", "advantage"),
         (PolicyGradientDiffusionTrainerV1, "_update_actor", "actor_update"),
         (PolicyGradientDiffusionTrainerV1SeparateAsync, "_compute_old_log_prob", "old_log_prob"),
-        (BaseRayDiffusionTrainer, "_compute_reward_colocate", "reward"),
-        (BaseRayDiffusionTrainer, "_update_actor", "actor_update"),
-        (PolicyGradientRayTrainer, "_compute_old_log_prob", "old_log_prob"),
-        (PolicyGradientRayTrainer, "_compute_ref_log_prob", "ref_log_prob"),
-        (CompositePolicyGradientRayTrainer, "_compute_ar_old_log_prob", "old_log_prob"),
-        (CompositePolicyGradientRayTrainer, "_update_ar_actor", "actor_update"),
-        (DirectPreferenceRayTrainer, "_update_actor", "actor_update"),
-        (DirectPreferenceRayTrainer, "_compute_ref_noise_pred", "ref_log_prob"),
     ],
 )
 def test_real_trainer_stage_uses_expected_skip_role(reset_skip_manager, trainer_cls, method_name, role):
@@ -387,19 +363,6 @@ def test_real_trainer_stage_uses_expected_skip_role(reset_skip_manager, trainer_
         trainer.parameter_sync_step = 1
     assert getattr(trainer_cls, method_name)(trainer, _batch()) is sentinel
     assert intercepted == [(1, method_name)]
-
-
-def test_v0_trainer_ignores_leftover_parameter_sync_step(tmp_path, reset_skip_manager, dummy):
-    config = make_config(tmp_path, v1={"separate_async": {"parameter_sync_step": 4}})
-    config.trainer.use_v1 = False
-    enable_stage(config, "old_log_prob", steps=[1, 2], action="repeat")
-    init_skip_manager(config)
-    SkipManager.set_step(1)
-    dummy.compute_old_log_prob(_batch())
-
-    SkipManager.set_step(2)
-    dummy.compute_old_log_prob(_batch())
-    assert dummy.calls == {"old_log_prob": 1}  # step 1 counts as a complete cache
 
 
 def test_failed_dump_raises(tmp_path, reset_skip_manager, dummy, monkeypatch):
@@ -517,95 +480,20 @@ def test_rollout_tq_replay_keeps_record_pass_row_order(tmp_path, reset_skip_mana
     assert [(tag["min_global_steps"], tag["max_global_steps"]) for tag in injected_tags] == [(1, 1)] * 4
 
 
-@pytest.mark.parametrize(("use_v1", "role"), [(False, "rollout"), (True, "rollout_tq")])
-def test_rollout_skip_without_stage_config(tmp_path, reset_skip_manager, use_v1, role):
+def test_rollout_skip_without_stage_config(tmp_path, reset_skip_manager):
     skip = {"rollout": {"enable": False, "steps": []}, "rollout_tq": {"enable": False, "steps": []}}
-    skip[role].update({"enable": True, "steps": [1], "dump_dir": str(tmp_path)})
+    skip["rollout_tq"].update({"enable": True, "steps": [1], "dump_dir": str(tmp_path)})
     config = make_config(tmp_path, skip=skip)
-    config.trainer.use_v1 = use_v1
     del config.omni_skip
     init_skip_manager(config)
-    assert SkipManager.skip_instances[role].is_enabled()
+    assert SkipManager.skip_instances["rollout_tq"].is_enabled()
 
 
-@pytest.mark.parametrize(
-    ("use_v1", "role", "steps", "message"),
-    [
-        (True, "rollout", [1], "Use skip.rollout_tq on V1"),
-        (False, "rollout_tq", [1], "Use skip.rollout on V0"),
-        (False, "rollout", [], "skip.rollout.steps must be non-empty"),
-    ],
-)
-def test_inert_rollout_skip_rejected_without_stage_config(tmp_path, reset_skip_manager, use_v1, role, steps, message):
-    config = make_config(tmp_path, skip={role: {"enable": True, "steps": steps}})
-    config.trainer.use_v1 = use_v1
+def test_inert_rollout_skip_rejected_without_stage_config(tmp_path, reset_skip_manager):
+    config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1]}})
     del config.omni_skip
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="Use skip.rollout_tq on V1"):
         init_skip_manager(config)
-
-
-@pytest.mark.parametrize("trainer_type", ["policy_gradient", "direct_preference"])
-def test_v0_rollout_replays_at_trainer_generation(tmp_path, reset_skip_manager, trainer_type):
-    """A cache hit bypasses the V0 trainer's agent loop."""
-    skip = {"rollout": {"enable": True, "dump_dir": str(tmp_path / DUMP_DIR), "steps": [3], "action": "cache"}}
-    config = make_config(tmp_path, trainer_type=trainer_type, skip=skip)
-    config.trainer.use_v1 = False
-    init_skip_manager(config)
-    SkipManager.set_step(3)
-    rollout = SkipManager.skip_instances["rollout"]
-    assert isinstance(rollout, DiffusionRolloutSkip)
-
-    rollout.prepare_data(step=3, result=DataProto.from_single_dict(data={"responses": torch.ones(1, 4)}))
-    prompts = DataProto.from_single_dict(data={"x": torch.zeros(1, 4)})
-    prompts.non_tensor_batch["uid"] = ["fresh-uid"]
-
-    replayed = BaseRayDiffusionTrainer._generate_sequences(None, prompts)
-    torch.testing.assert_close(replayed.batch["responses"], torch.ones(1, 4))
-    assert replayed.non_tensor_batch["uid"] == ["fresh-uid"]
-
-
-def test_v0_validation_generates_without_reading_or_overwriting_rollout_cache(tmp_path, reset_skip_manager):
-    config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1], "dump_dir": str(tmp_path)}})
-    config.trainer.use_v1 = False
-    init_skip_manager(config)
-    SkipManager.set_step(1)
-    cached = DataProto.from_single_dict(data={"responses": torch.ones(1, 4)})
-    SkipManager.skip_instances["rollout"].prepare_data(step=1, result=cached)
-    fresh = DataProto.from_single_dict(data={"responses": torch.zeros(1, 4)})
-    manager = Mock()
-    manager.generate_sequences.return_value = fresh
-    trainer = SimpleNamespace(async_rollout_manager=manager)
-    prompts = _batch(1)
-
-    replayed = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
-    torch.testing.assert_close(replayed.batch["responses"], cached.batch["responses"])
-    manager.generate_sequences.assert_not_called()
-
-    validation = _batch(1)
-    validation.meta_info["validate"] = True
-    assert BaseRayDiffusionTrainer._generate_sequences(trainer, validation) is fresh
-    manager.generate_sequences.assert_called_once_with(validation)
-
-    replayed = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
-    torch.testing.assert_close(replayed.batch["responses"], cached.batch["responses"])
-
-
-def test_composite_rollout_replay_restamps_each_stream(tmp_path, reset_skip_manager):
-    config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1], "dump_dir": str(tmp_path)}})
-    config.trainer.use_v1 = False
-    config.algorithm.trainer_type = "composite_policy_gradient"
-    config.actor_rollout_ref.rollout = {"m": 1, "n": 2}
-    init_skip_manager(config)
-    SkipManager.set_step(1)
-    manager = SimpleNamespace(generate_sequences=lambda prompts: (_batch(2), _batch(4)))
-    trainer = SimpleNamespace(async_rollout_manager=manager)
-    prompts = _batch(2)
-    BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
-    prompts.non_tensor_batch["uid"] = np.array(["a", "b"], dtype=object)
-    manager.generate_sequences = lambda prompts: pytest.fail("expected a cache hit")
-    ar, diffusion = BaseRayDiffusionTrainer._generate_sequences(trainer, prompts)
-    assert list(ar.non_tensor_batch["uid"]) == ["a", "b"]
-    assert list(diffusion.non_tensor_batch["uid"]) == ["a", "a", "b", "b"]
 
 
 def _write_metrics(path: Path, rows: list[tuple[int, dict]]) -> Path:

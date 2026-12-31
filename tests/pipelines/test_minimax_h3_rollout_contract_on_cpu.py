@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU integration for H3's declared native/decoded outputs and downstream export."""
 
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -242,6 +243,7 @@ def test_named_video_is_exported_to_real_mp4(monkeypatch):
 @pytest.mark.parametrize("layout,shape", [("CTHW", (3, 9, 8, 12)), ("TCHW", (9, 3, 8, 12))])
 def test_dump_consumes_adapter_normalized_preview(layout, shape, monkeypatch, tmp_path):
     from verl_omni.trainer.diffusion import ray_diffusion_trainer as trainer
+    from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
     previews = [
         MediaArtifact(MediaSpec("video", "decoded", layout, fps=24), torch.zeros(shape, dtype=torch.uint8)).normalized(
@@ -256,24 +258,31 @@ def test_dump_consumes_adapter_normalized_preview(layout, shape, monkeypatch, tm
         open(path, "wb").close()
 
     monkeypatch.setattr(trainer, "export_video", export)
-    trainer.BaseRayDiffusionTrainer._dump_generations(
-        SimpleNamespace(global_steps=1),
-        inputs=["a", "b"],
-        outputs=torch.zeros(2, 16, 2, 2),
-        gts=[None, None],
-        scores=[1, 2],
-        reward_extra_infos_dict={},
-        dump_path=str(tmp_path),
-        previews=previews,
-    )
+    context = SimpleNamespace(global_steps=1)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        context._dump_executor = executor
+        context._dump_futures = []
+        context._drain_dump_futures = lambda: None
+        PolicyGradientDiffusionTrainerV1._dump_generations(
+            context,
+            inputs=["a", "b"],
+            outputs=torch.zeros(2, 16, 2, 2),
+            gts=[None, None],
+            scores=[1, 2],
+            reward_extra_infos_dict={},
+            dump_path=str(tmp_path),
+            previews=previews,
+        )
+        for future, _ in context._dump_futures:
+            future.result()
     assert seen == [(9, 3, 8, 12)] * 2
 
 
 def test_dump_rejects_undeclared_extra_batch_axis(tmp_path):
-    from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
+    from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
     with pytest.raises(ValueError, match="requires a rank-5 batch, got rank 6"):
-        BaseRayDiffusionTrainer._dump_generations(
+        PolicyGradientDiffusionTrainerV1._dump_generations(
             SimpleNamespace(global_steps=1),
             inputs=["a"],
             outputs=torch.zeros(1, 1, 5, 3, 8, 12, dtype=torch.uint8),
