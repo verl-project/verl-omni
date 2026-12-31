@@ -100,7 +100,6 @@ def test_training_windows_and_shared_reference_group(continuous, expected):
     trainer.use_reference_policy = True
     trainer.use_teacher_policy = False
     trainer.reward_loop_manager = None
-    trainer.gpu_metrics_profiler = None
     trainer._init_profile_state()
     trainer.total_training_steps = 4
     trainer.steps_per_epoch = 4

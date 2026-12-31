@@ -1197,6 +1197,7 @@ global_profiler:
         capture-range: cudaProfilerApi
         capture-range-end: null
         kill: none
+      gpu_metrics_nsight_options: {}
     torch_memory:
       trace_alloc_max_entries: 100000
       stack_depth: 32

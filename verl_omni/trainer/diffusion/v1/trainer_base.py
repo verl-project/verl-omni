@@ -104,6 +104,7 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
+from verl_omni.trainer.utils.nsight import GpuMetricsProfiler
 from verl_omni.trainer.utils.perf_profiler_trigger import (
     PerfProfilerTriggerController,
     ProfileWindowMixin,
@@ -1067,6 +1068,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
         actor_rollout_resource_pool = self._init_colocated_workers()
         self._init_online_rollout_stack(actor_rollout_resource_pool)
+        self._gpu_metrics_profiler = GpuMetricsProfiler.from_config(self.config.global_profiler)
         self.checkpoint_manager.sleep_replicas()
         self._initialize_policy_adapters()
         self._load_checkpoint()

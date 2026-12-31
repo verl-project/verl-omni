@@ -490,6 +490,9 @@ global_profiler:
         # CUDA graphs will be traced as a whole.
         cuda-graph-trace: "graph"
 
+      # Optional device counters collected on the controller node during V1 profiling windows.
+      gpu_metrics_nsight_options: {}
+
       # Worker-side Nsight Systems options. Must be set when using nsys with profile steps.
       worker_nsight_options:
 

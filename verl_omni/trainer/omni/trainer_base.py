@@ -79,6 +79,7 @@ from verl_omni.trainer.distillation.self_distillation import (
     summarize_self_distillation_metrics,
 )
 from verl_omni.trainer.omni.advantage_gates import apply_advantage_gates
+from verl_omni.trainer.utils.nsight import GpuMetricsProfiler
 from verl_omni.trainer.utils.perf_profiler_trigger import (
     PerfProfilerTriggerController,
     ProfileWindowMixin,
@@ -924,6 +925,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
 
         # 8. initialize teacher loop manager
         self._init_teacher_loop_manager()
+        self._gpu_metrics_profiler = GpuMetricsProfiler.from_config(self.config.global_profiler)
 
         # 9. start the pools that need neither the hybrid pool nor the checkpoint, then the
         # hybrid pool and the checkpoint manager over it
