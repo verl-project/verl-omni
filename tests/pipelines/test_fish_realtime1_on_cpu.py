@@ -155,10 +155,6 @@ def test_full_thinker_gradients(tiny_thinker):
 
 def test_rollout_audio_frame_parity(processor):
     import torch
-    from vllm_omni.model_executor.models.fish_realtime.audio_frontend import (
-        get_feat_extract_output_lengths,
-        samples_needed,
-    )
     from vllm_omni.model_executor.models.fish_realtime.processing import (
         FishRealtimeThinkerMultiModalProcessor,
         FishRealtimeThinkerProcessingInfo,
@@ -167,11 +163,11 @@ def test_rollout_audio_frame_parity(processor):
     config = SimpleNamespace(fish_audio_frontend={})
     ctx = SimpleNamespace(get_hf_config=lambda _: config)
     rollout = SimpleNamespace(info=FishRealtimeThinkerProcessingInfo(ctx))
-    for length in (16001, samples_needed(100) - 1, samples_needed(100), samples_needed(101)):
+    for length, expected_frames, expected_tokens in ((16000, 97, 13), (16001, 101, 14)):
         clip = np.linspace(-0.5, 0.5, length, dtype=np.float32)
         actor = processor("xx<|audio_pad|>", audio=[clip])
         replay = FishRealtimeThinkerMultiModalProcessor._call_hf_processor(rollout, [2, 1], {"audios": [clip]}, {}, {})
         frames = replay.audio_feats_lengths.item()
-        assert actor.audio_lengths.item() == frames
-        assert actor.input_ids.shape[1] == 1 + get_feat_extract_output_lengths(frames)
+        assert actor.audio_lengths.item() == frames == expected_frames
+        assert actor.input_ids[0].tolist() == [2] + [1] * expected_tokens
         torch.testing.assert_close(actor.audio_frames, replay.audio_feats[0], rtol=0, atol=0)

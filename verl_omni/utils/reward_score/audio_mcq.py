@@ -17,6 +17,7 @@ import unicodedata
 from typing import Any
 
 _ANSWER_PATTERN = re.compile(r"<answer\s*>(.*?)</answer\s*>", flags=re.IGNORECASE | re.DOTALL)
+_FISH_ANSWER_TAG = re.compile(r"<\s*/?\s*answer\b", re.IGNORECASE)
 
 
 def _normalize_answer(value: Any) -> str:
@@ -88,10 +89,10 @@ def compute_score_fish_thinking(solution_str: str, ground_truth: Any, **kwargs: 
         final = solution_str
     think_valid = bool(end and reasoning.strip() and "<think>" not in solution_str and "</think>" not in final)
     answer, _, indices = _ground_truth_fields(ground_truth)
-    matches = _ANSWER_PATTERN.findall(final)
-    format_valid = len(matches) == 1 and bool(_normalize_answer(matches[0]))
-    candidate = matches[0] if format_valid else final
-    predicted = _normalize_answer(candidate)
+    tags = _FISH_ANSWER_TAG.findall(final)
+    match = _ANSWER_PATTERN.search(final) if len(tags) == 2 else None
+    predicted = _normalize_answer(match.group(1) if match else final)
+    format_valid = match is not None and bool(predicted)
     expected = _normalize_answer(answer)
     labels = {chr(ord("a") + index) for index in indices}
     labeled = re.fullmatch(r"\(?([a-z])[.):]\s*(.*)", predicted)
@@ -99,6 +100,8 @@ def compute_score_fish_thinking(solution_str: str, ground_truth: Any, **kwargs: 
     if labeled and not correct:
         label, text = labeled.groups()
         correct = label in labels and (not text or _normalize_answer(text) == expected)
+    if tags and not format_valid:
+        correct = False
     return {
         "score": 0.8 * correct + 0.15 * format_valid + 0.05 * think_valid,
         "acc": float(correct),

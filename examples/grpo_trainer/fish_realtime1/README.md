@@ -46,10 +46,14 @@ bash examples/grpo_trainer/fish_realtime1/run_fish_realtime1_grpo_audiomcq.sh \
     trainer.test_freq=2 data.max_response_length=256
 ```
 
-For the 100-step run, configure W&B and choose a fresh checkpoint directory.
+To reproduce the 100-step AudioMCQ run, configure W&B and choose a fresh checkpoint
+directory. The run used two data loader workers and skipped prompt length filtering.
+For other datasets, keep the launcher's default filtering enabled by omitting
+`data.filter_overlong_prompts=false`.
 
 ```bash
 bash examples/grpo_trainer/fish_realtime1/run_fish_realtime1_grpo_audiomcq.sh \
+    data.filter_overlong_prompts=false data.dataloader_num_workers=2 \
     trainer.default_local_dir=/data/checkpoints/fish-full
 ```
 
@@ -63,7 +67,8 @@ rollout and actor log probabilities on response tokens.
 The Fish template opens the thinking block. The scorer awards 0.05 for closing it after
 nonempty reasoning, 0.15 for a single nonempty answer tag, and 0.80 for correct content.
 It accepts an option letter, the choice text, or a matching label and text such as
-`B. A teenage girl`. A bare correct answer can earn content credit.
+`B. A teenage girl`. A bare correct answer can earn content credit. Extra, nested or
+incomplete answer tags in the final response forfeit both format and content credit.
 
 For the validation accuracy curve, select
 `val-core/Harland/AudioMCQ-StrongAC-GeminiCoT/acc/mean@1` in W&B.
