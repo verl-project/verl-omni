@@ -417,6 +417,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
         model_cls = DiffusionModelBase.get_class(self.model_config)
         preserve_fp32_modules = model_cls.preserve_fp32_modules()
+        cast_forward_inputs = bool(model_cls.fsdp_cast_forward_inputs())
 
         # Adapters may declare frozen subtrees to keep unsharded (fsdp2 only).
         ignored_names = list(model_cls.get_fsdp_ignored_module_names(self.model_config))
@@ -438,7 +439,12 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         # fp32 islands force ``param_dtype=None``.
         if param_dtype is None and getattr(self.model_config, "lora_dtype", None) is not None:
             set_lora_input_casting(module, enabled=True)
-        mixed_precision = MixedPrecision(param_dtype=param_dtype, reduce_dtype=reduce_dtype, buffer_dtype=buffer_dtype)
+        mixed_precision = MixedPrecision(
+            param_dtype=param_dtype,
+            reduce_dtype=reduce_dtype,
+            buffer_dtype=buffer_dtype,
+            cast_root_forward_inputs=cast_forward_inputs,
+        )
 
         auto_wrap_policy = get_fsdp_wrap_policy(
             module=module,
@@ -483,7 +489,9 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             # - ref: CPUOffloadPolicy(pin_memory=True)
             assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
             mp_policy = MixedPrecisionPolicy(
-                param_dtype=param_dtype, reduce_dtype=reduce_dtype, cast_forward_inputs=True
+                param_dtype=param_dtype,
+                reduce_dtype=reduce_dtype,
+                cast_forward_inputs=cast_forward_inputs,
             )
             offload_policy = None
             if self.engine_config.offload_policy or self.engine_config.forward_only:
@@ -503,6 +511,9 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
         else:
             raise NotImplementedError(f"Unknown strategy {self.engine_config.strategy}")
+
+        if param_dtype is not None:
+            module._verl_fsdp_param_dtype = param_dtype
 
         if torch.distributed.get_world_size() == 1 and fsdp_version(module) == 1:
             FSDP.set_state_dict_type(
