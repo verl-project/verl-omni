@@ -1,6 +1,6 @@
 # Diffusion consistency checking
 
-Last updated: 12/25/2026
+Last updated: 12/29/2026
 
 These tools compare saved training and rollout evidence. They separate numerical
 log-probability differences from a declared scheduler-input contract violation;
@@ -8,8 +8,9 @@ module/operator localization uses the existing [#620 workflow](../../docs/perf/d
 
 | Entry | Purpose |
 | --- | --- |
-| `check_diffusion_consistency.py` | Validate pinned metadata and MSProbe dumps, then compare saved log probabilities on CPU. The existing `scripts/check_diffusion_consistency.py` command forwards here. |
+| `check_diffusion_consistency.py` | Validate pinned metadata and MSProbe dumps, then compare saved log probabilities on CPU. |
 | `replay_diffusion_trainer_capture.py` | Read shared trainer capture events and compare every saved driver row/timestep; diagnose recognized timestep/sigma contracts in saved engine probes. |
+| `compare_rollout_artifacts.py` | Compare decoded JPEGs, normalized per-sample records and dump order against a single-step fixture. |
 | `compare_tq_rollout.py` | Compare two independent V1 diffusion TransferQueue receipts for tensor equality and raw put submission order. |
 | `compare_step1_training.py` | Compare two saved step-1 training batches and their optimizer updates against an independent fixture on CPU. |
 | [SD3.5 recipe](sd3/README.md) | Collect a fixed real rollout/actor first-forward pair, retain independent pins and replay it on CPU. |
@@ -30,6 +31,53 @@ pairs/probes; it does not establish complete engine coverage, model-weight
 identity or an automatic cross-backend module mapping. For fused/split modules,
 retain paired MSProbe dumps and use the shared localization workflow rather than
 adding a second model-specific mapping registry here.
+
+### Compare V1 rollout images and records
+
+For one saved step, use separate, fresh `trainer.rollout_data_dir` directories
+with `trainer.rollout_data_save_freq=1` and `trainer.rollout_data_max_samples=null`.
+Wait for both dumps to finish. Run the offline check with Python and Pillow.
+
+Define `fixture.json` from the planned inputs and sampling configuration,
+independently of both dumps. For two prompts and two samples per prompt use
+the following layout.
+
+```json
+{
+  "step": 1,
+  "prompts": [
+    {"position": [0, 0], "input": "red boat", "slots": [[0, 0], [1, 0]]},
+    {"position": [0, 1], "input": "orange cat", "slots": [[0, 0], [1, 0]]}
+  ]
+}
+```
+
+Set `input` to the exact text from decoding the planned prompt tokens with
+`skip_special_tokens=True`. Tokenization can change case, spaces or punctuation.
+Each decoded input must identify one `[gen_batch_seq, prompt_index]` position.
+Each slot supplies the `[session, output]` suffix of the V1 `uid`. The prompt
+and slot lists define the expected JSONL order.
+
+```bash
+python tools/consistency_checking/compare_rollout_artifacts.py \
+    run-a/rollouts run-b/rollouts --fixture fixture.json
+```
+
+The tool reads `<step>.jsonl` and resolves each `output` under the supplied
+root as `<step>/<index>.jpg`, so moved dumps work. Each row must reference a
+distinct numbered JPEG. Unreferenced `.jpg` files in that step invalidate the
+dump. A random UID prefix must identify exactly one prompt within a run.
+Shared prefixes across runs indicate reused evidence.
+The JSON report compares decoded RGB pixels and dimensions, ignoring JPEG
+metadata. It compares all remaining fields (including `score` and `gts`) by
+row without tolerance and checks each dump's order separately.
+
+- `0 exact` requires full coverage, equal records and images, and fixture order.
+- `1 mismatch` reports changed fields, dimensions or the first differing pixel
+  per image in fixture order. Check `order_matches_fixture` for order-only drift.
+- `3 incomplete` takes precedence for invalid evidence, including missing,
+  duplicate or ambiguous rows, nonfinite values and unreadable images.
+  Inspect `issues` before interpreting the counts of exact pairs.
 
 ### Compare independent V1 diffusion rollouts
 

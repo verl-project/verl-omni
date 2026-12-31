@@ -41,9 +41,9 @@ from verl.utils.tensor.model import create_random_mask
 from verl.utils.tensor.padding import left_right_2_no_padding
 from verl.workers.config import TrainingWorkerConfig
 
-from verl_omni.pipelines.utils import build_scheduler
 from verl_omni.workers.config import DiffusionModelConfig, FSDPDiffusionActorConfig
 from verl_omni.workers.engine_workers import TrainingWorker
+from verl_omni.workers.utils.diffusion import build_scheduler
 from verl_omni.workers.utils.losses import diffusion_loss
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
@@ -92,7 +92,7 @@ def create_composite_training_config(
         "+ar.override_config.attn_implementation=sdpa",  # new, default is FA2
         "use_remove_padding=True",  # new, AR sp must apply
     ]
-    from verl_omni.utils.diffusion_attention import fa_available
+    from verl_omni.trainer.utils.diffusion_attention import fa_available
 
     if cp > 1 or not fa_available():
         model_overrides.append("attn_backend=native")

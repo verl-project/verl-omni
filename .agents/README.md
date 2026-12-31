@@ -44,7 +44,7 @@ thing, the guide wins and the file links to it.
 | [add-pipeline](skills/add-pipeline/SKILL.md)         | routing a model / algorithm integration to the right guide under `docs/contributing/` |
 | [add-reward-score](skills/add-reward-score/SKILL.md) | a new reward scorer plus the config overrides that select it    |
 | [run-cpu-tests](skills/run-cpu-tests/SKILL.md)       | CPU CI deltas over `testing_guide.md`, in-process Hydra/mock idioms, and `--durations` checks |
-| [self-review](skills/code-review/SKILL.md)           | report-only review: purpose, code quality, goal completeness, and validation/accountability; severity separate from category |
+| [code-review](skills/code-review/SKILL.md)           | report-only self-review and review of others: necessity-first, verl-omni correctness checks, compact posted findings |
 | [profile](skills/profile/SKILL.md)                  | select a profiler and capture the relevant processes/workload |
 | [perf-tuning](skills/perf-tuning/SKILL.md)          | measured, regression-safe workflow for speeding up a Python/PyTorch hot path |
 | [rl-insight-tune](skills/rl-insight-tune/SKILL.md)   | tune verl-omni configuration using RL-Insight metrics and timelines |

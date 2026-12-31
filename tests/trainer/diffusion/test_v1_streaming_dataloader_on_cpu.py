@@ -28,7 +28,7 @@ from verl.utils.tensor import tensordict_utils as tu
 import verl_omni.trainer.data_actor_runtime_env as runtime_env_module
 import verl_omni.trainer.diffusion.v1.streaming_dataloader as sd
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
     DiffusionStreamingDataloader,
     DiffusionStreamingDataloaderActor,
@@ -546,7 +546,7 @@ def test_upstream_skip_config_strips_the_v0_rollout_keys():
     from omegaconf.errors import ConfigKeyError
     from verl.trainer.utils.skip import SkipManager
 
-    from verl_omni.utils.skip.manager import upstream_skip_config
+    from verl_omni.trainer.utils.skip.manager import upstream_skip_config
 
     cfg = _make_config(drop_incomplete_groups=False)
     cfg.trainer.use_v1 = True

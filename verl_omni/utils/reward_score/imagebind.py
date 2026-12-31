@@ -127,7 +127,7 @@ def _preprocess_audio(audio, source_rate: int, device: str) -> torch.Tensor:
 
 
 def _to_tchw(video) -> torch.Tensor:
-    from verl_omni.pipelines.rollout_media import MediaArtifact
+    from verl_omni.protocol.rollout_media import MediaArtifact
 
     if isinstance(video, MediaArtifact):
         if (video.spec.modality, video.spec.representation) != ("video", "decoded"):
@@ -217,7 +217,7 @@ def _aggregate_similarities(similarities: dict[str, float], weights: Mapping[str
 
 
 def _select_media(ground_truth: str, extra_info: dict, mode: str):
-    from verl_omni.pipelines.rollout_media import select_artifact
+    from verl_omni.protocol.rollout_media import select_artifact
 
     if mode not in _SUPPORTED_MODES:
         raise ValueError(f"Unknown ImageBind mode {mode!r}; expected one of: {', '.join(_SUPPORTED_MODES)}.")

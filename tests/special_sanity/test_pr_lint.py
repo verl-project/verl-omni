@@ -389,7 +389,7 @@ def test_one_pr_reports_all_layers_and_turns_green_after_fixes(tmp_path: Path) -
     base = _commit(tmp_path)
     changes = {
         CORE_PATH: ('if model == "qwen_image":\n    model.run()\n', "model.run()\n"),
-        "verl_omni/utils/example.py": (
+        "verl_omni/utils/misc/example.py": (
             "from verl_omni.tools.other import _helper\n_helper()\n",
             "from verl_omni.tools.other import helper\nhelper()\n",
         ),
@@ -517,6 +517,8 @@ def test_live_repo_baseline_respects_precision_bounds() -> None:
         "EX002",
         "EX004",
         "EX007",
+        "VO034",
+        "VO035",
     }
     unexpected = {code: counts[code] for code in sorted(zero_false_positive_rules) if counts[code]}
     assert not unexpected, f"Unexpected live-repo hits: {unexpected}"
@@ -698,15 +700,15 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
         b"def test_flag():\n    assert build_flag() == 'foo'\n",
     ),
     "VO018": (
-        "verl_omni/utils/custom.py",
+        "verl_omni/utils/misc/custom.py",
         b'__all__ = ["scale"]\ndef scale(x):\n    """Scale input."""\n    return x\n',
-        "verl_omni/utils/custom.py",
+        "verl_omni/utils/misc/custom.py",
         b'__all__ = ["scale"]\ndef scale(x: float) -> float:\n    """Scale input."""\n    return x\n',
     ),
     "VO019": (
-        "verl_omni/utils/demo.py",
+        "verl_omni/utils/misc/demo.py",
         b"def _unused_helper() -> None:\n    pass\n",
-        "verl_omni/utils/demo.py",
+        "verl_omni/utils/misc/demo.py",
         b"def _unused_helper() -> None:\n    pass\n\ndef run() -> None:\n    _unused_helper()\n",
     ),
     "VO020": (
@@ -810,15 +812,15 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
         b'#!/usr/bin/env bash\nset -euo pipefail\npython3 -m verl_omni.trainer.main_diffusion "$@"\n',
     ),
     "VO030": (
-        "verl_omni/utils/demo.py",
+        "verl_omni/utils/misc/demo.py",
         b"import asyncio\n\n_QUEUE = asyncio.Queue()\n",
-        "verl_omni/utils/demo.py",
+        "verl_omni/utils/misc/demo.py",
         b"import asyncio\n\ndef build_queue() -> asyncio.Queue[int]:\n    return asyncio.Queue()\n",
     ),
     "VO031": (
-        "verl_omni/utils/demo.py",
+        "verl_omni/utils/misc/demo.py",
         b"_DEAD = 1\n",
-        "verl_omni/utils/demo.py",
+        "verl_omni/utils/misc/demo.py",
         b"def run() -> int:\n    return 1\n",
     ),
     "VO032": (
@@ -843,10 +845,22 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
         b"            raise ValueError(self.mode)\n",
     ),
     "VO033": (
-        "verl_omni/utils/demo.py",
+        "verl_omni/utils/misc/demo.py",
         b"_IMAGE_FACTOR = 28\n\n\ndef resize(x: int) -> int:\n    return x * _IMAGE_FACTOR\n",
-        "verl_omni/utils/demo.py",
+        "verl_omni/utils/misc/demo.py",
         b"def resize(x: int) -> int:\n    return x * 28\n",
+    ),
+    "VO034": (
+        "verl_omni/utils/demo_helper.py",
+        b"VALUE = 1\n",
+        "verl_omni/utils/misc/demo_helper.py",
+        b"VALUE = 1\n",
+    ),
+    "VO035": (
+        "verl_omni/new_package/demo.py",
+        b"VALUE = 1\n",
+        "verl_omni/utils/misc/demo.py",
+        b"VALUE = 1\n",
     ),
 }
 
@@ -919,7 +933,7 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
     if code in {"VO019", "VO031", "VO032", "VO033"}:
         assert shutil.which("ruff") is not None, "The CI workflow supplies pinned Ruff."
         _git(tmp_path, "init", "-q")
-        init_file = tmp_path / "verl_omni/utils/__init__.py"
+        init_file = tmp_path / "verl_omni/utils/misc/__init__.py"
         init_file.parent.mkdir(parents=True, exist_ok=True)
         init_file.write_text("", encoding="utf-8")
         base = _commit(tmp_path)
@@ -1164,7 +1178,7 @@ def test_package_init_adapter_import_and_shell_pr_ref_caught_end_to_end(tmp_path
 
 def test_vo019_detects_unused_private_and_unexported_functions_across_repo(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
-    pkg = tmp_path / "verl_omni/utils"
+    pkg = tmp_path / "verl_omni/utils/misc"
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text("def _init_helper() -> None:\n    pass\n", encoding="utf-8")
     base = _commit(tmp_path)
@@ -1213,7 +1227,7 @@ def test_vo019_detects_unused_private_and_unexported_functions_across_repo(tmp_p
     test_file = tmp_path / "tests/utils/test_parity_on_cpu.py"
     test_file.parent.mkdir(parents=True)
     test_file.write_text(
-        "from verl_omni.utils.parity import _dead_private\ndef test_dead():\n    _dead_private()\n",
+        "from verl_omni.utils.misc.parity import _dead_private\ndef test_dead():\n    _dead_private()\n",
         encoding="utf-8",
     )
     head = _commit(tmp_path)
@@ -1223,7 +1237,7 @@ def test_vo019_detects_unused_private_and_unexported_functions_across_repo(tmp_p
 
 def test_vo019_baseline_rename_last_caller_removal_and_staged_mode(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
-    pkg = tmp_path / "verl_omni/utils"
+    pkg = tmp_path / "verl_omni/utils/misc"
     pkg.mkdir(parents=True)
     legacy = pkg / "legacy.py"
     legacy.write_text(
@@ -1234,7 +1248,7 @@ def test_vo019_baseline_rename_last_caller_removal_and_staged_mode(tmp_path: Pat
 
     # Unrelated edit + rename preserves suppression for _old_dead, while removing last caller catches _orphaned.
     moved = pkg / "renamed.py"
-    _git(tmp_path, "mv", "verl_omni/utils/legacy.py", "verl_omni/utils/renamed.py")
+    _git(tmp_path, "mv", "verl_omni/utils/misc/legacy.py", "verl_omni/utils/misc/renamed.py")
     moved.write_text(
         "# shift comment\ndef _old_dead() -> None:\n    pass\n"
         "def _orphaned() -> None:\n    pass\n"
@@ -1250,7 +1264,7 @@ def test_vo019_baseline_rename_last_caller_removal_and_staged_mode(tmp_path: Pat
     # Staged mode (via write-tree) also detects newly added unused helpers.
     staged = pkg / "staged.py"
     staged.write_text("def _staged_dead() -> None:\n    pass\n", encoding="utf-8")
-    _git(tmp_path, "add", "verl_omni/utils/staged.py")
+    _git(tmp_path, "add", "verl_omni/utils/misc/staged.py")
     staged_res = subprocess.run(
         [sys.executable, str(CHECKER)], cwd=tmp_path, env=_staged_env(), capture_output=True, text=True
     )
@@ -1265,7 +1279,7 @@ def test_vo019_baseline_rename_last_caller_removal_and_staged_mode(tmp_path: Pat
         ("verl_omni/pipelines/dpo_demo/__init__.py", {WORKER_PATH}),
         ("verl_omni/pipelines/dpo_demo.txt", set()),
         ("verl_omni/pipelines/dpo_demo.py", set()),
-        ("verl_omni/pipelines/utils.py", set()),
+        ("verl_omni/pipelines/model_base.py", set()),
         ("verl_omni/pipelines/schedulers/base.py", set()),
         (MECHANISM_PATH, set()),
         ("tests/workers/test_engine_on_cpu.py", set()),
@@ -1350,12 +1364,12 @@ def test_vo027_reports_every_backend_file_once_two_backends_change(
         (FSDP_ENGINE_PATH, {FSDP_ENGINE_PATH}),
         (CORE_PATH, {CORE_PATH}),
         ("verl_omni/agent_loop/single_turn_agent_loop.py", {"verl_omni/agent_loop/single_turn_agent_loop.py"}),
-        ("verl_omni/workers/rollout/vllm_rollout/utils.py", {"verl_omni/workers/rollout/vllm_rollout/utils.py"}),
+        ("verl_omni/workers/rollout/vllm/utils/__init__.py", {"verl_omni/workers/rollout/vllm/utils/__init__.py"}),
         ("verl_omni/workers/config/diffusion/model.py", set()),
         ("verl_omni/trainer/config/_generated_diffusion_trainer.yaml", set()),
         ("verl_omni/trainer/diffusion/diffusion_algos.py", set()),
         ("verl_omni/trainer/omni/omni_algos.py", set()),
-        ("verl_omni/utils/example.py", set()),
+        ("verl_omni/utils/misc/example.py", set()),
         ("verl_omni/pipelines/model_base.py", set()),
         ("verl_omni/pipelines/schedulers/base.py", set()),
         ("tests/workers/test_engine_on_cpu.py", set()),
@@ -1895,18 +1909,18 @@ def test_vo030_flags_import_time_asyncio_and_mutated_module_containers_with_scop
         "        cache[k] = 1\n"
         "    return inner\n"
     )
-    assert list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(shadow_safe_src))) == []
+    assert list(module_global_file_findings("verl_omni/utils/misc/demo.py", ast.parse(shadow_safe_src))) == []
 
 
 def test_vo031_vo033_dead_globals_and_single_use_constants(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
-    for rel in ("verl_omni/__init__.py", "verl_omni/utils/__init__.py"):
+    for rel in ("verl_omni/__init__.py", "verl_omni/utils/misc/__init__.py"):
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("", encoding="utf-8")
 
-    (tmp_path / "verl_omni/utils/constants.py").write_text("DEFAULT_SIZE = 512\n", encoding="utf-8")
-    consumer = tmp_path / "verl_omni/utils/consumer.py"
+    (tmp_path / "verl_omni/utils/misc/constants.py").write_text("DEFAULT_SIZE = 512\n", encoding="utf-8")
+    consumer = tmp_path / "verl_omni/utils/misc/consumer.py"
     consumer.write_text(
         "from .constants import DEFAULT_SIZE\n\ndef read_size() -> int:\n    return DEFAULT_SIZE\n",
         encoding="utf-8",
@@ -1915,15 +1929,15 @@ def test_vo031_vo033_dead_globals_and_single_use_constants(tmp_path: Path) -> No
 
     # Deleting the last consumer flags unchanged constants.py; comment/local mention does not keep _LIMIT alive.
     consumer.unlink()
-    (tmp_path / "verl_omni/utils/limits.py").write_text("_LIMIT = 32\n", encoding="utf-8")
-    (tmp_path / "verl_omni/utils/comment_only.py").write_text(
+    (tmp_path / "verl_omni/utils/misc/limits.py").write_text("_LIMIT = 32\n", encoding="utf-8")
+    (tmp_path / "verl_omni/utils/misc/comment_only.py").write_text(
         "# _LIMIT\n\ndef local_only() -> int:\n    _LIMIT = 10\n    return _LIMIT\n",
         encoding="utf-8",
     )
     # Legitimate module-level bindings must stay clean: exported API, multi-use private constant,
     # compiled regex, long multiline prompt template, and mutable default-arg constant.
     long_prompt = ("Line of prompt guidance for visual alignment.\\n" * 6).strip()
-    (tmp_path / "verl_omni/utils/domain.py").write_text(
+    (tmp_path / "verl_omni/utils/misc/domain.py").write_text(
         "import re\n"
         '__all__ = ["SUPPORTED_MODEL_TYPES", "run", "frames_for"]\n'
         'SUPPORTED_MODEL_TYPES = ("image", "video", "audio")\n'
@@ -1940,7 +1954,7 @@ def test_vo031_vo033_dead_globals_and_single_use_constants(tmp_path: Path) -> No
         encoding="utf-8",
     )
     # Single-use unexported constants (in body, as immutable default arg, or single-element set) fail VO033.
-    (tmp_path / "verl_omni/utils/slop.py").write_text(
+    (tmp_path / "verl_omni/utils/misc/slop.py").write_text(
         '_ENGINES = {"engine"}\n'
         "_IMAGE_FACTOR = 28\n"
         "_RETRIES = 3\n"
@@ -1956,12 +1970,12 @@ def test_vo031_vo033_dead_globals_and_single_use_constants(tmp_path: Path) -> No
 
     res = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=tmp_path, capture_output=True, text=True)
     assert res.returncode == 1, res.stdout + res.stderr
-    assert "verl_omni/utils/constants.py" in res.stdout and "DEFAULT_SIZE" in res.stdout and "VO031" in res.stdout
-    assert "verl_omni/utils/limits.py" in res.stdout and "_LIMIT" in res.stdout and "VO031" in res.stdout
-    assert "verl_omni/utils/slop.py" in res.stdout and "_ENGINES" in res.stdout and "VO033" in res.stdout
-    assert "verl_omni/utils/slop.py" in res.stdout and "_IMAGE_FACTOR" in res.stdout and "VO033" in res.stdout
-    assert "verl_omni/utils/slop.py" in res.stdout and "_RETRIES" in res.stdout and "VO033" in res.stdout
-    assert "verl_omni/utils/domain.py" not in res.stdout
+    assert "verl_omni/utils/misc/constants.py" in res.stdout and "DEFAULT_SIZE" in res.stdout and "VO031" in res.stdout
+    assert "verl_omni/utils/misc/limits.py" in res.stdout and "_LIMIT" in res.stdout and "VO031" in res.stdout
+    assert "verl_omni/utils/misc/slop.py" in res.stdout and "_ENGINES" in res.stdout and "VO033" in res.stdout
+    assert "verl_omni/utils/misc/slop.py" in res.stdout and "_IMAGE_FACTOR" in res.stdout and "VO033" in res.stdout
+    assert "verl_omni/utils/misc/slop.py" in res.stdout and "_RETRIES" in res.stdout and "VO033" in res.stdout
+    assert "verl_omni/utils/misc/domain.py" not in res.stdout
 
 
 def test_vo032_vo033_config_combined_diagnostic_and_prod_consumers(tmp_path: Path) -> None:
@@ -1970,7 +1984,7 @@ def test_vo032_vo033_config_combined_diagnostic_and_prod_consumers(tmp_path: Pat
         "verl_omni/__init__.py",
         "verl_omni/workers/__init__.py",
         "verl_omni/workers/config/__init__.py",
-        "verl_omni/utils/__init__.py",
+        "verl_omni/utils/misc/__init__.py",
         "verl_omni/utils/reward_score/__init__.py",
     ):
         file_path = tmp_path / rel
@@ -2082,7 +2096,7 @@ def test_vo030_respects_lexical_import_scope_and_deferred_lambda_factories() -> 
         "    from asyncio import Lock\n"
         "    return Lock()\n"
     )
-    assert list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(clean_src))) == []
+    assert list(module_global_file_findings("verl_omni/utils/misc/demo.py", ast.parse(clean_src))) == []
 
     # Eagerly evaluated lambda default argument, immediately invoked lambda, generator outer iterable,
     # unaliased asyncio submodule import, nested subscript writes/mutations, multi-target assign/delete,
@@ -2112,7 +2126,7 @@ def test_vo030_respects_lexical_import_scope_and_deferred_lambda_factories() -> 
         "    _COMP_LIST.append(1)\n"
         "    _COMP_SET.add(1)\n"
     )
-    hits = list(module_global_file_findings("verl_omni/utils/demo.py", ast.parse(eager_and_nested_src)))
+    hits = list(module_global_file_findings("verl_omni/utils/misc/demo.py", ast.parse(eager_and_nested_src)))
     flagged = {msg.split("'")[1] for _ln, _code, msg in hits}
     assert flagged == {
         "FACTORY",
@@ -2133,7 +2147,7 @@ def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matchi
     _git(tmp_path, "init", "-q")
     for rel in (
         "verl_omni/__init__.py",
-        "verl_omni/utils/__init__.py",
+        "verl_omni/utils/misc/__init__.py",
         "verl_omni/workers/__init__.py",
         "verl_omni/workers/config/__init__.py",
     ):
@@ -2142,13 +2156,13 @@ def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matchi
         p.write_text("", encoding="utf-8")
 
     # Base: constants.py (no __all__) consumed via fully qualified import, plus an invalid relative import in base.
-    consts = tmp_path / "verl_omni/utils/constants.py"
+    consts = tmp_path / "verl_omni/utils/misc/constants.py"
     consts.write_text("DEFAULT_SIZE = 512\nKEEP_PUBLIC = 1\n", encoding="utf-8")
-    fq_consumer = tmp_path / "verl_omni/utils/fq_consumer.py"
+    fq_consumer = tmp_path / "verl_omni/utils/misc/fq_consumer.py"
     fq_consumer.write_text(
-        "import verl_omni.utils.constants\n\n"
+        "import verl_omni.utils.misc.constants\n\n"
         "def read_size() -> int:\n"
-        "    return verl_omni.utils.constants.DEFAULT_SIZE\n",
+        "    return verl_omni.utils.misc.constants.DEFAULT_SIZE\n",
         encoding="utf-8",
     )
     bad_rel = tmp_path / "verl_omni/bad_rel.py"
@@ -2163,11 +2177,11 @@ def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matchi
     fq_consumer.unlink()
     consts.write_text("# comment\nDEFAULT_SIZE = 512\nKEEP_PUBLIC = 1\n", encoding="utf-8")
     bad_rel.unlink()
-    (tmp_path / "verl_omni/utils/forward_ref.py").write_text(
+    (tmp_path / "verl_omni/utils/misc/forward_ref.py").write_text(
         'from pathlib import Path\n_Path = Path\ndef read(path: "_Path") -> str:\n    return str(path)\n',
         encoding="utf-8",
     )
-    (tmp_path / "verl_omni/utils/dynamic_all.py").write_text(
+    (tmp_path / "verl_omni/utils/misc/dynamic_all.py").write_text(
         '__all__ = list(("LIMIT", "get_limit"))\nLIMIT = 32\ndef get_limit() -> int:\n    return LIMIT\n',
         encoding="utf-8",
     )
@@ -2187,18 +2201,18 @@ def test_vo031_vo033_edge_cases_quoted_annotations_dynamic_all_and_module_matchi
 
     res = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=tmp_path, capture_output=True, text=True)
     assert res.returncode == 1, res.stdout + res.stderr
-    assert "verl_omni/utils/constants.py" in res.stdout and "DEFAULT_SIZE" in res.stdout and "VO031" in res.stdout
+    assert "verl_omni/utils/misc/constants.py" in res.stdout and "DEFAULT_SIZE" in res.stdout and "VO031" in res.stdout
     assert "KEEP_PUBLIC" not in res.stdout
     assert "verl_omni/workers/config/target.py" in res.stdout and "MODES" in res.stdout and "VO032" in res.stdout
-    assert "verl_omni/utils/forward_ref.py" not in res.stdout
-    assert "verl_omni/utils/dynamic_all.py" not in res.stdout
+    assert "verl_omni/utils/misc/forward_ref.py" not in res.stdout
+    assert "verl_omni/utils/misc/dynamic_all.py" not in res.stdout
 
 
 def test_vo031_vo033_reassignments_tables_alias_reuse_renames_and_trainer_config(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-q")
     for rel in (
         "verl_omni/__init__.py",
-        "verl_omni/utils/__init__.py",
+        "verl_omni/utils/misc/__init__.py",
         "verl_omni/trainer/__init__.py",
         "verl_omni/trainer/config/__init__.py",
     ):
@@ -2207,22 +2221,22 @@ def test_vo031_vo033_reassignments_tables_alias_reuse_renames_and_trainer_config
         p.write_text("", encoding="utf-8")
 
     # Base: old_consts.py consumed by old_consumer.py; limits.py consumed via an alias reused in another function.
-    old_consts = tmp_path / "verl_omni/utils/old_consts.py"
+    old_consts = tmp_path / "verl_omni/utils/misc/old_consts.py"
     old_consts.write_text("ORPHAN_AFTER_RENAME = 99\n", encoding="utf-8")
-    old_consumer = tmp_path / "verl_omni/utils/old_consumer.py"
+    old_consumer = tmp_path / "verl_omni/utils/misc/old_consumer.py"
     old_consumer.write_text(
-        "from verl_omni.utils.old_consts import ORPHAN_AFTER_RENAME\n"
+        "from verl_omni.utils.misc.old_consts import ORPHAN_AFTER_RENAME\n"
         "def read_old() -> int:\n"
         "    return ORPHAN_AFTER_RENAME\n",
         encoding="utf-8",
     )
-    (tmp_path / "verl_omni/utils/other_mod.py").write_text("OTHER = 1\n", encoding="utf-8")
-    (tmp_path / "verl_omni/utils/alias_user.py").write_text(
-        "import verl_omni.utils.shared_limits as mod\n"
+    (tmp_path / "verl_omni/utils/misc/other_mod.py").write_text("OTHER = 1\n", encoding="utf-8")
+    (tmp_path / "verl_omni/utils/misc/alias_user.py").write_text(
+        "import verl_omni.utils.misc.shared_limits as mod\n"
         "def read_limit() -> int:\n"
         "    return mod._SHARED_LIMIT\n"
         "def read_other() -> int:\n"
-        "    import verl_omni.utils.other_mod as mod\n"
+        "    import verl_omni.utils.misc.other_mod as mod\n"
         "    return mod.OTHER\n",
         encoding="utf-8",
     )
@@ -2230,12 +2244,12 @@ def test_vo031_vo033_reassignments_tables_alias_reuse_renames_and_trainer_config
 
     # Rename defining module while deleting its last consumer -> VO031 must follow the rename.
     old_consumer.unlink()
-    old_consts.rename(tmp_path / "verl_omni/utils/renamed_consts.py")
+    old_consts.rename(tmp_path / "verl_omni/utils/misc/renamed_consts.py")
     # Consumer reuses alias `mod` across functions -> _SHARED_LIMIT stays alive.
-    (tmp_path / "verl_omni/utils/shared_limits.py").write_text("_SHARED_LIMIT = 42\n", encoding="utf-8")
+    (tmp_path / "verl_omni/utils/misc/shared_limits.py").write_text("_SHARED_LIMIT = 42\n", encoding="utf-8")
     # Public non-_ constants without __all__, lookup tables, top-level compound/match reassignments,
     # and dynamically reflected own-file constants stay clean.
-    (tmp_path / "verl_omni/utils/safe_patterns.py").write_text(
+    (tmp_path / "verl_omni/utils/misc/safe_patterns.py").write_text(
         "from types import MappingProxyType\n"
         "PUBLIC_FACTOR = 28\n"
         'PUBLIC_ENGINES = {"engine"}\n'
@@ -2289,9 +2303,9 @@ def test_vo031_vo033_reassignments_tables_alias_reuse_renames_and_trainer_config
 
     res = subprocess.run([sys.executable, str(CHECKER), base, head], cwd=tmp_path, capture_output=True, text=True)
     assert res.returncode == 1, res.stdout + res.stderr
-    assert "verl_omni/utils/renamed_consts.py" in res.stdout and "ORPHAN_AFTER_RENAME" in res.stdout
+    assert "verl_omni/utils/misc/renamed_consts.py" in res.stdout and "ORPHAN_AFTER_RENAME" in res.stdout
     assert "VO031" in res.stdout
-    assert "verl_omni/utils/shared_limits.py" not in res.stdout
-    assert "verl_omni/utils/safe_patterns.py" not in res.stdout
+    assert "verl_omni/utils/misc/shared_limits.py" not in res.stdout
+    assert "verl_omni/utils/misc/safe_patterns.py" not in res.stdout
     assert "verl_omni/trainer/config/demo.py" in res.stdout and "TRAIN_MODES" in res.stdout and "VO032" in res.stdout
     assert "verl_omni/trainer/config/demo.py" in res.stdout and "_DEFAULT_MODE" in res.stdout and "VO033" in res.stdout

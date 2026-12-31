@@ -206,7 +206,7 @@ The kernel never builds that tensor.
 2. **The unembedding is distributed to the actor.** `h @ W.T` needs the
    teacher's `lm_head` weight, so the driver reads it once out of the teacher
    checkpoint's safetensors — `thinker.lm_head.weight`, falling back to a tied
-   embedding (`verl_omni/utils/lm_head.py`) — without loading a full HF model,
+   embedding (`verl_omni/trainer/omni/lm_head.py`) — without loading a full HF model,
    and pushes one bf16 CPU matrix per teacher to every actor rank. The actor's
    `update_actor` factors them into each micro-batch as `teacher_unembeds` /
    `teacher_key_to_id`.

@@ -2,27 +2,31 @@ name: drop_ci_labels
 
 on:
   pull_request_target:
-    types: [synchronize, reopened, closed, unlabeled]
+    types: [opened, synchronize, reopened, closed, labeled, unlabeled]
 
-concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{
-    github.event.action == 'closed' && 'closed' ||
-    (github.event.action == 'unlabeled' && contains(github.event.label.name, 'ci') && 'unlabeled') ||
-    (github.event.action == 'unlabeled' && github.run_id) ||
-    'sync'
-    }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-  issues: write
-  pull-requests: write
-  actions: write
+permissions: {}
 
 jobs:
   drop_label:
-    if: github.event.action != 'unlabeled' || contains(github.event.label.name, 'ci')
+    if: >-
+      github.event.action == 'synchronize' ||
+      github.event.action == 'reopened' ||
+      github.event.action == 'closed' ||
+      (github.event.action == 'unlabeled' && contains(github.event.label.name, 'ci'))
+    concurrency:
+      group: >-
+        ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{
+        ((github.event.action == 'synchronize' || github.event.action == 'reopened') && 'sync') ||
+        (github.event.action == 'closed' && 'closed') ||
+        (github.event.action == 'unlabeled' && contains(github.event.label.name, 'ci') && 'unlabeled') ||
+        github.run_id
+        }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      actions: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -251,3 +255,102 @@ jobs:
             fi
           done <<< "${runs}"
           exit "${failed}"
+
+  sync_ci_status:
+    needs: drop_label
+    if: >-
+      !cancelled() &&
+      (needs.drop_label.result == 'success' || needs.drop_label.result == 'skipped') &&
+      github.event.pull_request.state == 'open' &&
+      (github.event.action == 'opened' ||
+       github.event.action == 'synchronize' ||
+       github.event.action == 'reopened' ||
+       (github.event.action == 'unlabeled' && contains(github.event.label.name, 'ci')) ||
+       (github.event.action == 'labeled' &&
+        (github.event.label.name == 'ready-for-ci' ||
+         github.event.label.name == 'ci-core' ||
+         github.event.label.name == 'ci-e2e-omni' ||
+         github.event.label.name == 'ci-e2e-diffusion' ||
+         github.event.label.name == 'ci-npu' ||
+         github.event.label.name == 'ci-npu-core' ||
+         github.event.label.name == 'ci-npu-e2e' ||
+         github.event.label.name == 'ci-doc')))
+    concurrency:
+      group: >-
+        ${{ github.workflow }}-label-gate-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{
+        ((needs.drop_label.result == 'success' || needs.drop_label.result == 'skipped') &&
+        github.event.pull_request.state == 'open' &&
+        (github.event.action == 'opened' ||
+        github.event.action == 'synchronize' ||
+        github.event.action == 'reopened' ||
+        (github.event.action == 'unlabeled' && contains(github.event.label.name, 'ci')) ||
+        (github.event.action == 'labeled' &&
+        (github.event.label.name == 'ready-for-ci' ||
+        github.event.label.name == 'ci-core' ||
+        github.event.label.name == 'ci-e2e-omni' ||
+        github.event.label.name == 'ci-e2e-diffusion' ||
+        github.event.label.name == 'ci-npu' ||
+        github.event.label.name == 'ci-npu-core' ||
+        github.event.label.name == 'ci-npu-e2e' ||
+        github.event.label.name == 'ci-doc'))) && 'gate') || github.run_id
+        }}
+      cancel-in-progress: true
+    permissions:
+      pull-requests: read
+      statuses: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Sync ci/label-gate commit status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/blob/main/docs/contributing/ci_cd.md#test-ci-starts-only-after-a-maintainer-opts-in
+        run: |
+          if [[ -z "${HEAD_SHA}" ]]; then
+            echo "::error::Missing pull request head SHA for #${PR_NUMBER}."
+            exit 1
+          fi
+          if ! pr_body="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"; then
+            echo "::error::Failed to fetch pull request #${PR_NUMBER} state."
+            exit 1
+          fi
+          live_state="$(jq -r '.state' <<< "${pr_body}")"
+          live_head="$(jq -r '.head.sha' <<< "${pr_body}")"
+          if [[ "${live_state}" != "open" || "${live_head}" != "${HEAD_SHA}" ]]; then
+            echo "Pull request #${PR_NUMBER} is ${live_state} at ${live_head}; skipping ci/label-gate status update."
+            exit 0
+          fi
+          matched_label="$(jq -r '
+            [
+              "ready-for-ci",
+              "ci-core",
+              "ci-e2e-omni",
+              "ci-e2e-diffusion",
+              "ci-npu",
+              "ci-npu-core",
+              "ci-npu-e2e",
+              "ci-doc"
+            ] as $admitted |
+            ([.labels[]?.name | ascii_downcase]) as $live |
+            ($admitted | map(select(. as $cand | $live | index($cand) != null)) | first) // ""
+          ' <<< "${pr_body}")"
+          if [[ -n "${matched_label}" ]]; then
+            status_state="success"
+            status_description="CI opt-in label applied (${matched_label})"
+          else
+            status_state="pending"
+            status_description="Waiting for a maintainer to add ready-for-ci or a CI label"
+          fi
+          if ! err="$(
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+              -f state="${status_state}" \
+              -f context="ci/label-gate" \
+              -f description="${status_description}" \
+              -f target_url="${TARGET_URL}" 2>&1
+          )"; then
+            echo "::error::Failed to post ci/label-gate status (${status_state}) on ${HEAD_SHA}: ${err}"
+            exit 1
+          fi
+          echo "Posted ci/label-gate=${status_state} on ${HEAD_SHA}: ${status_description}"

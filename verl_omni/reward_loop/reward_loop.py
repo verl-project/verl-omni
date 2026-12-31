@@ -26,8 +26,8 @@ from verl.experimental.reward_loop.reward_loop import RewardLoopWorker
 from verl.protocol import DataProto
 from verl.trainer.ppo.reward import resolve_reward_manager_cls
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError
-from verl_omni.utils.asyncio_utils import await_owned, settle_owned
+from verl_omni.protocol.rollout_media import ArtifactContractError
+from verl_omni.utils.misc.asyncio_utils import await_owned, settle_owned
 from verl_omni.workers.config.reward import (
     accelerator_workers_enabled,
     get_reward_model_entries,

@@ -42,7 +42,7 @@ from vllm_omni.lora.manager import DiffusionLoRAManager
 from tests.special_e2e.minimax_h3_lora_sync_tp2 import _TINY_H3, _old_adapter_payload, _vllm_transformer_config
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import MiniMaxH3RolloutWeightSyncMixin
 from verl_omni.pipelines.minimax_h3_flow_grpo.weight_sync import MiniMaxH3WeightSyncMixin
-from verl_omni.utils.vllm_omni import OmniTensorLoRARequest, VLLMOmniHijack
+from verl_omni.workers.rollout.vllm.utils.omni import OmniTensorLoRARequest, VLLMOmniHijack
 
 
 class _NativePipeline(torch.nn.Module):

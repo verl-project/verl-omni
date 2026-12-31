@@ -20,9 +20,10 @@ from tests.models.test_magi2_transformer_on_cpu import _check_sink_attention, _c
 from tests.utils.gpu_test_topology import enabled_gpu_count
 from verl_omni.models.magi2.attention import attention_with_sinks
 
-pytestmark = pytest.mark.skipif(
-    get_device_name() != "cuda" or not enabled_gpu_count(), reason="MAGI-2 uses vLLM's CUDA FlashAttention"
-)
+
+@pytest.fixture(autouse=True)
+def _require_cuda() -> None:
+    assert get_device_name() == "cuda" and enabled_gpu_count(), "MAGI-2 requires vLLM's CUDA FlashAttention"
 
 
 def test_flash_attention_sink_gradients() -> None:

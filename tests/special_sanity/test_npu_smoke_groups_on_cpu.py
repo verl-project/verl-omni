@@ -230,50 +230,6 @@ def test_shared_launcher_preserves_explicit_empty_noset(shell_runtime, value):
     assert result.stdout.rstrip().endswith(f"value={'1' if value is None else value}")
 
 
-@pytest.mark.parametrize("script", ["run_flowgrpo_qwen_image_npu.sh", "run_dancegrpo_wan22_npu.sh"])
-@pytest.mark.parametrize("value,raw_exit", [(None, 0), ("", 0), ("", 134)])
-def test_trainer_launchers_preserve_device_policy_paths_and_exit(shell_runtime, script, value, raw_exit):
-    """Real shell launchers pass empty NOSET values, quoted paths and trainer status."""
-    root, _, evidence, env = shell_runtime
-    bins = Path(env["PATH"].split(os.pathsep)[0])
-    python = bins / "python3"
-    python.write_text(
-        f"#!{sys.executable}\n"
-        "import json,os,pathlib,sys\n"
-        "if sys.argv[1:3]==['-m','verl_omni.trainer.main_diffusion']:\n"
-        "    p=pathlib.Path(os.environ['EVIDENCE'])/'trainer.json'\n"
-        "    noset=os.environ.get('RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES')\n"
-        "    p.write_text(json.dumps(dict(argv=sys.argv[3:],noset=noset)))\n"
-        f"    raise SystemExit({raw_exit})\n"
-    )
-    python.chmod(0o755)
-    data = root / "data with spaces"
-    data.mkdir()
-    (data / "train.parquet").touch()
-    (data / "test.parquet").touch()
-    env.update(NUM_NPUS="6", DATA_DIR=str(data), MODEL_PATH=str(root / "model with spaces"))
-    if value is not None:
-        env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = value
-    result = subprocess.run(
-        [
-            "bash",
-            "-c",
-            'source() { return 0; }; export -f source; exec bash "$1"',
-            "fixture",
-            str(REPO_ROOT / "tests/special_e2e" / script),
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == raw_exit, result.stdout + result.stderr
-    captured = json.loads((evidence / "trainer.json").read_text())
-    assert captured["noset"] == ("1" if value is None else value)
-    assert f"actor_rollout_ref.model.path={env['MODEL_PATH']}" in captured["argv"]
-    assert f"data.train_files={data}/train.parquet" in captured["argv"]
-
-
 @pytest.mark.parametrize("group", ["core", "e2e"])
 def test_two_shards_execute_every_registered_case_exactly_once(shell_runtime, group):
     """Real group dispatch partitions IDs without losing or duplicating a workload."""

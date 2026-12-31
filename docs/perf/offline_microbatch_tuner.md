@@ -2,7 +2,7 @@
 
 Last updated: 12/29/2026
 
-`scripts/tune_microbatch.py` compares a finite list of microbatch sizes for one **offline, trusted, single-process worker**. It does not change an active trainer, choose a model, construct a batch, launch Ray or distributed jobs, or perform a warmup itself. The worker owns model setup, any warmup and restore, measured updates, and the numerical witnesses. Use the same frozen workload, initial trainable state, optimizer state and random state for every candidate.
+`tools/offline_microbatch_tuner/tune_microbatch.py` compares a finite list of microbatch sizes for one **offline, trusted, single-process worker**. It does not change an active trainer, choose a model, construct a batch, launch Ray or distributed jobs, or perform a warmup itself. The worker owns model setup, any warmup and restore, measured updates, and the numerical witnesses. Use the same frozen workload, initial trainable state, optimizer state and random state for every candidate.
 
 ## Plan and workload identity
 
@@ -23,7 +23,7 @@ The identity can contain any nonempty string keys with string values. Record exa
 Choose a trusted worker command that accepts `--request PATH --result PATH`, then provide a new output path:
 
 ```bash
-python scripts/tune_microbatch.py \
+python tools/offline_microbatch_tuner/tune_microbatch.py \
   --plan /path/to/plan.json \
   --workload /path/to/workload.json \
   --output /path/to/new-search \
@@ -54,18 +54,18 @@ The worker should perform one warmup update, restore its initial trainable/optim
 
 Malformed JSON, missing or extra result fields, nonfinite values, nonzero exits, declared OOM/failure, mismatched workload or initial state, and numerical differences exclude a trial. A failed baseline prevents later candidates from being recommended. The CLI can still exit zero after recording excluded trials, including when `recommendation` is null: **inspect `aggregate.json` and require the intended valid-trial count before acting on a recommendation**. A valid result is an exploratory component comparison for the declared worker; it is not a full training throughput or convergence claim.
 
-The CPU test at `tests/utils/test_offline_microbatch_tuner_on_cpu.py` exercises the protocol with a stdlib fake worker. Its results are fixture proof of controller behavior, not GPU or model evidence.
+The CPU test at `tests/tools/test_offline_microbatch_tuner_on_cpu.py` exercises the protocol with a stdlib fake worker. Its results are fixture proof of controller behavior, not GPU or model evidence.
 
 ## Fixed real SD3.5 Medium worker
 
-`scripts/sd35_microbatch_worker.py` provides a bounded **actor update component** recipe using the real `PPODiffusersFSDPEngine`, `BaseEngine.train_batch`, and `diffusion_loss`. It measures the `train_mode` / `train_batch` / learning-rate-scheduler-step boundary after one restored warmup; it does not measure rollout, model loading, end-to-end training throughput, or convergence. This is not a dynamic memory-budget search.
+`tools/offline_microbatch_tuner/sd35_microbatch_worker.py` provides a bounded **actor update component** recipe using the real `PPODiffusersFSDPEngine`, `BaseEngine.train_batch`, and `diffusion_loss`. It measures the `train_mode` / `train_batch` / learning-rate-scheduler-step boundary after one restored warmup; it does not measure rollout, model loading, end-to-end training throughput, or convergence. This is not a dynamic memory-budget search.
 
 Supply a local SD3.5 Medium snapshot with `model_index.json`, `transformer/config.json`, `scheduler/scheduler_config.json`, and a single `transformer/diffusion_pytorch_model.safetensors`. Supply an independently captured **real actor batch** as a `torch.save` plain dictionary of six finite CPU fp32 tensors: `all_latents` `[2,3,16,32,32]`, `all_timesteps` `[2,2]`, `prompt_embeds` `[2,L,4096]` with `L>0`, `pooled_prompt_embeds` `[2,2048]`, `old_log_probs` `[2,2]`, and nonzero `advantages` `[2,2]`. The worker does not download weights or synthesize rollout data. Capture and inspect these inputs on the authorized host before using them.
 
 First emit the byte-bound identity, then prepare the exact fixed plan. The identity hashes the captured file, the four listed model files, the installed upstream `BaseEngine` file, the local engine/loss/adapter files, and this worker file. Run from the intended source checkout with matching imports. Identity must be regenerated if any of those bytes change.
 
 ```bash
-python scripts/sd35_microbatch_worker.py --mode identity --model /local/sd35-medium --batch /local/actor_batch.pt --result /tmp/sd35-workload.json
+python tools/offline_microbatch_tuner/sd35_microbatch_worker.py --mode identity --model /local/sd35-medium --batch /local/actor_batch.pt --result /tmp/sd35-workload.json
 ```
 
 Save `/tmp/sd35-plan.json` as:
@@ -75,11 +75,11 @@ Save `/tmp/sd35-plan.json` as:
 ```
 
 CPU admission may be run before GPU search with a request matching the identity and either candidate. It checks the scheduler, adapter, `TensorDict`, and `train_batch` signature without loading model weights or initializing CUDA. The standalone `admit` mode also accepts no request and then checks microbatch 1.
-Admission requires the captured `all_timesteps` to equal the configured scheduler's first two CPU fp32 timesteps in both batch rows, exactly. Real admission is not a CI test: on a CPU host with the real local cache and captured batch, run the standalone `admit` command below once per microbatch candidate and require an `admitted` status in the result file; the unit tests under `tests/utils/test_sd35_microbatch_worker_on_cpu.py` cover only the contract seams.
+Admission requires the captured `all_timesteps` to equal the configured scheduler's first two CPU fp32 timesteps in both batch rows, exactly. Real admission is not a CI test: on a CPU host with the real local cache and captured batch, run the standalone `admit` command below once per microbatch candidate and require an `admitted` status in the result file; the unit tests under `tests/tools/test_sd35_microbatch_worker_on_cpu.py` cover only the contract seams.
 
 ```bash
-python scripts/sd35_microbatch_worker.py --mode admit --model /local/sd35-medium --batch /local/actor_batch.pt --result /tmp/sd35-admission.json
-python scripts/tune_microbatch.py --plan /tmp/sd35-plan.json --workload /tmp/sd35-workload.json --output /new/sd35-search -- python scripts/sd35_microbatch_worker.py --mode run --model /local/sd35-medium --batch /local/actor_batch.pt
+python tools/offline_microbatch_tuner/sd35_microbatch_worker.py --mode admit --model /local/sd35-medium --batch /local/actor_batch.pt --result /tmp/sd35-admission.json
+python tools/offline_microbatch_tuner/tune_microbatch.py --plan /tmp/sd35-plan.json --workload /tmp/sd35-workload.json --output /new/sd35-search -- python tools/offline_microbatch_tuner/sd35_microbatch_worker.py --mode run --model /local/sd35-medium --batch /local/actor_batch.pt
 ```
 
 Run the search in a runtime with exactly one visible CUDA device and world size one. The worker owns a one-rank NCCL group and destroys it on exit. Each fresh child starts from the same seeded LoRA, optimizer, scheduler, and random state; the warmup update is restored before two timed updates. It retains gradient references inside the engine train context and materializes full sorted gradient/parameter witnesses after timing. A failure or OOM cannot produce an `ok` result. Each success writes a separate diagnostics sidecar before its exclusive protocol result. Inspect `aggregate.json`: require **two valid trials** and a nonnull `recommendation` before using the comparison. CPU unit tests only cover contract seams, not real SD3.5 execution.
@@ -106,7 +106,7 @@ The input IDs must concatenate the prompts and responses. Attended lengths must 
 Run from the repository root with the verl revision in `.github/verl_pin.txt` and exactly one visible CUDA device. The worker disables the optional FlashAttention cross-entropy kernel for this FP32 replay. Generate the identity in the same environment that runs the search. It binds the capture, model files, worker and relevant installed verl sources by digest; it does not independently attest the installation's Git revision.
 
 ```bash
-python scripts/ar_token_budget_worker.py --mode identity \
+python tools/offline_microbatch_tuner/ar_token_budget_worker.py --mode identity \
   --model /local/tiny-qwen2 --batch /local/ar-actor-batch.pt --result /tmp/ar-workload.json
 ```
 
@@ -117,8 +117,8 @@ For a four-row capture whose longest row is at most 18 attended tokens, adapt th
 ```
 
 ```bash
-python scripts/tune_microbatch.py --plan /tmp/ar-plan.json --workload /tmp/ar-workload.json --output /new/ar-search -- \
-  python scripts/ar_token_budget_worker.py --mode run --model /local/tiny-qwen2 --batch /local/ar-actor-batch.pt
+python tools/offline_microbatch_tuner/tune_microbatch.py --plan /tmp/ar-plan.json --workload /tmp/ar-workload.json --output /new/ar-search -- \
+  python tools/offline_microbatch_tuner/ar_token_budget_worker.py --mode run --model /local/tiny-qwen2 --batch /local/ar-actor-batch.pt
 ```
 
 The optional token-budget protocol replaces request `microbatch`/`accumulation` with `token_budget` (and echoes `effective_batch` in the result). It adds `evidence`: `packed_token_counts`, `action_tokens`, `batch_digest`, and `peak_memory_bytes` on success, or `null` on failure. Each candidate must respect its own budget. Pack counts are **nonpadding prompt plus response tokens**; the SDPA forward still uses a rectangular padded tensor, so a token budget is not a hard device-memory cap. Every pack is checked before entering the model for overflow and checked afterwards for exact row coverage, per-row values, and action masks. The actor uses the full mini-batch action-token denominator in every microbatch, not the pack's local count.

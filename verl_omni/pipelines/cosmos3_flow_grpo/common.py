@@ -26,6 +26,7 @@ from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 
 __all__ = [
     "COSMOS3_DIFFUSERS_TO_VLLM_LORA_PROJ",
+    "COSMOS3_DIFFUSERS_TO_VLLM_LORA_REGEX",
     "COSMOS3_DURATION_TEMPLATE",
     "COSMOS3_IMAGE_RESOLUTION_TEMPLATE",
     "COSMOS3_INVERSE_DURATION_TEMPLATE",
@@ -90,6 +91,9 @@ COSMOS3_LORA_TARGET_MODULES: frozenset[str] = frozenset(
         "add_k_proj",
         "add_v_proj",
         "to_add_out",
+        "mlp_moe_gen.gate_proj",
+        "mlp_moe_gen.up_proj",
+        "mlp_moe_gen.down_proj",
     }
 )
 COSMOS3_DIFFUSERS_TO_VLLM_LORA_PROJ: dict[str, str] = {
@@ -97,6 +101,15 @@ COSMOS3_DIFFUSERS_TO_VLLM_LORA_PROJ: dict[str, str] = {
     "add_k_proj": "to_k",
     "add_v_proj": "to_v",
     "to_add_out": "to_out",
+}
+COSMOS3_DIFFUSERS_TO_VLLM_LORA_REGEX: dict[str, str] = {
+    "add_q_proj": r"cross_attention\.to_q",
+    "add_k_proj": r"cross_attention\.to_k",
+    "add_v_proj": r"cross_attention\.to_v",
+    "to_add_out": r"cross_attention\.to_out",
+    "mlp_moe_gen.gate_proj": r"gen_layers\.\d+\.mlp\.gate_proj",
+    "mlp_moe_gen.up_proj": r"gen_layers\.\d+\.mlp\.up_proj",
+    "mlp_moe_gen.down_proj": r"gen_layers\.\d+\.mlp\.down_proj",
 }
 COSMOS3_VLLM_LORA_TARGET_REGEX: tuple[str, ...] = (
     r"cross_attention\.to_q",
@@ -107,7 +120,8 @@ COSMOS3_VLLM_LORA_TARGET_REGEX: tuple[str, ...] = (
 
 _LORA_KEY_RE = re.compile(
     r"^(?:transformer\.)?(?:base_model\.model\.)?(?:transformer\.)?(?:model\.)?"
-    r"layers\.(\d+)\.self_attn\.(add_q_proj|add_k_proj|add_v_proj|to_add_out)\."
+    r"layers\.(\d+)\."
+    r"(?:self_attn\.(add_q_proj|add_k_proj|add_v_proj|to_add_out)|mlp_moe_gen\.(gate_proj|up_proj|down_proj))\."
     r"(lora_A|lora_B)(?:\.[^.]+)?\.(weight|bias)$"
 )
 _VISION_START_TOKEN = "<|vision_start|>"
@@ -684,8 +698,11 @@ def validate_cosmos3_lora_target_modules(target_modules: Any) -> list[str]:
     """Validate that LoRA targets stay strictly within the Cosmos3 generation allowlist.
 
     Prevents LoRA from attaching to frozen understanding projections (``to_q``,
-    ``to_k``, ``to_v``, ``to_out``), ``lm_head``, unused sound/action heads, or
-    incompatible ``gate_proj`` modules on Edge's ``relu2`` MLP.
+    ``to_k``, ``to_v``, ``to_out``), understanding MLPs (``mlp.*`` or unqualified
+    ``gate_proj``/``up_proj``/``down_proj``), ``lm_head``, or unused sound/action
+    heads. Explicit ``mlp_moe_gen.{gate_proj,up_proj,down_proj}`` targets enable
+    generation-only MLP adaptation on SwiGLU variants (Nano / Super) while
+    keeping the frozen understanding pathway untouched.
     """
     if target_modules is None:
         raise ValueError(
@@ -699,12 +716,16 @@ def validate_cosmos3_lora_target_modules(target_modules: Any) -> list[str]:
                 "frozen understanding layers, lm_head, and unused heads. "
                 f"Use a subset of {sorted(COSMOS3_LORA_TARGET_MODULES)}."
             )
-        modules = [target_modules]
-    elif isinstance(target_modules, Sequence | set | frozenset):
+        raise ValueError(
+            "Cosmos3 FlowGRPO requires target_modules as a sequence of module names, not a string "
+            f"({target_modules!r}); PEFT treats a string as a full-path regex. "
+            f"Use target_modules=[{target_modules!r}] instead."
+        )
+    if isinstance(target_modules, Sequence | set | frozenset):
         modules = list(target_modules)
     else:
         raise TypeError(
-            f"Cosmos3 target_modules must be a string or sequence of strings, got {type(target_modules).__name__}."
+            f"Cosmos3 target_modules must be a sequence or set of strings, got {type(target_modules).__name__}."
         )
 
     if not modules:
@@ -728,7 +749,7 @@ def map_cosmos3_lora_tensors(
     *,
     strict: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """Remap Diffusers ``layers.{i}.self_attn.add_*`` LoRA keys to vLLM-Omni ``gen_layers`` keys."""
+    """Remap Diffusers generation attention and ``mlp_moe_gen`` LoRA keys to vLLM-Omni ``gen_layers`` keys."""
     mapped: dict[str, torch.Tensor] = {}
     for name, tensor in tensors.items():
         match = _LORA_KEY_RE.match(name)
@@ -736,13 +757,16 @@ def map_cosmos3_lora_tensors(
             if strict:
                 raise ValueError(
                     f"Cosmos3 LoRA sync received unsupported tensor key {name!r}; expected Diffusers "
-                    f"generation attention targets {sorted(COSMOS3_LORA_TARGET_MODULES)}."
+                    f"generation targets {sorted(COSMOS3_LORA_TARGET_MODULES)}."
                 )
             mapped[name] = tensor
             continue
-        layer_idx, diffusers_proj, lora_part, param_leaf = match.groups()
-        vllm_proj = COSMOS3_DIFFUSERS_TO_VLLM_LORA_PROJ[diffusers_proj]
-        target_key = f"transformer.gen_layers.{layer_idx}.cross_attention.{vllm_proj}.{lora_part}.{param_leaf}"
+        layer_idx, attn_proj, mlp_proj, lora_part, param_leaf = match.groups()
+        if attn_proj is not None:
+            vllm_proj = COSMOS3_DIFFUSERS_TO_VLLM_LORA_PROJ[attn_proj]
+            target_key = f"transformer.gen_layers.{layer_idx}.cross_attention.{vllm_proj}.{lora_part}.{param_leaf}"
+        else:
+            target_key = f"transformer.gen_layers.{layer_idx}.mlp.{mlp_proj}.{lora_part}.{param_leaf}"
         mapped[target_key] = tensor
     return mapped
 
@@ -753,13 +777,16 @@ def map_cosmos3_lora_update_to_engine(
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Translate actor Diffusers LoRA tensors and ``peft_config`` to vLLM-Omni Cosmos3 layout."""
     new_config = dict(peft_config) if peft_config is not None else {}
+    mapped_tensors = map_cosmos3_lora_tensors(tensors, strict=True)
     configured_targets = new_config.get("target_modules")
     if configured_targets is not None:
         validated = validate_cosmos3_lora_target_modules(configured_targets)
-        vllm_targets = [rf"cross_attention\.{COSMOS3_DIFFUSERS_TO_VLLM_LORA_PROJ[target]}" for target in validated]
+        vllm_targets = [COSMOS3_DIFFUSERS_TO_VLLM_LORA_REGEX[target] for target in validated]
     else:
         vllm_targets = list(COSMOS3_VLLM_LORA_TARGET_REGEX)
+        for mlp_proj in ("gate_proj", "up_proj", "down_proj"):
+            if any(f".mlp.{mlp_proj}." in key for key in mapped_tensors):
+                vllm_targets.append(COSMOS3_DIFFUSERS_TO_VLLM_LORA_REGEX[f"mlp_moe_gen.{mlp_proj}"])
 
-    mapped_tensors = map_cosmos3_lora_tensors(tensors, strict=True)
     new_config["target_modules"] = vllm_targets
     return mapped_tensors, new_config

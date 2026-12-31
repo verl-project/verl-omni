@@ -28,7 +28,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl_omni.pipelines.ltx2_omni_nft.diffusers_training_adapter import LTX23OmniNFT, _gradient_checkpointing_with_cast
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.workers.engine.fsdp import diffusers_impl
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 @pytest.mark.parametrize("frame_rate", [24.0, 23.976])

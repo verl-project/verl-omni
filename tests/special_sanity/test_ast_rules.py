@@ -65,7 +65,7 @@ def test_ast_allows_shared_interfaces_and_public_adapter_reuse() -> None:
     ("path", "statement", "expected_codes"),
     [
         ("verl_omni/workers/diffusion_tq.py", ADAPTER_IMPORT, {"VO001"}),
-        ("verl_omni/pipelines/rollout_media.py", ADAPTER_IMPORT, {"VO001"}),
+        ("verl_omni/protocol/rollout_media.py", ADAPTER_IMPORT, {"VO001"}),
         ("verl_omni/pipelines/__init__.py", ADAPTER_IMPORT, set()),
         ("verl_omni/workers/rollout/strategy.py", "from .. import engine", {"VO002"}),
         (
@@ -179,12 +179,12 @@ def test_cpu_marker_cannot_hide_a_misnamed_cpu_test(source: str, expected: list[
 @pytest.mark.parametrize(
     ("path", "source", "expected"),
     [
-        (CORE, "from verl_omni.utils.tracking import _export_video", ["VO003"]),
+        (CORE, "from verl_omni.utils.logger.tracking import _export_video", ["VO003"]),
         (CORE, "from ...utils.tracking import _export_video as export", ["VO003"]),
         (CORE, "from .utils import _local", []),
         (CORE, "from . import _local", []),
-        (CORE, "from verl_omni.utils.tracking import export_video", []),
-        (CORE, "from verl_omni.utils.tracking import __all__", []),
+        (CORE, "from verl_omni.utils.logger.tracking import export_video", []),
+        (CORE, "from verl_omni.utils.logger.tracking import __all__", []),
         (ADAPTER, "import verl_omni.pipelines.sibling._private as shared", ["VO003"]),
         (ADAPTER, "from ..sibling.common import _prepare", ["VO003"]),
         (ADAPTER, "from .common import _prepare", []),
@@ -196,7 +196,7 @@ def test_cpu_marker_cannot_hide_a_misnamed_cpu_test(source: str, expected: list[
         ("verl_omni/utils/reward_score/scorers/first.py", "from ..reward_utils import _get_audio", []),
         ("verl_omni/utils/reward_score/desync.py", "from .reward_utils import _get_audio", []),
         ("verl_omni/pipelines/foo/sub/mod.py", "from ..common import _helper", []),
-        (TEST, "from verl_omni.utils.tracking import _export_video", []),
+        (TEST, "from verl_omni.utils.logger.tracking import _export_video", []),
     ],
 )
 def test_private_imports_respect_module_boundaries(path: str, source: str, expected: list[str]) -> None:
@@ -336,7 +336,9 @@ def test_training_adapters_remain_stateless(source: str, expected: list[str]) ->
 )
 def test_config_dataclass_contract_has_precise_scope(source: str, expected: list[str]) -> None:
     assert [code for _line, code, _message in findings(CONFIG, ast.parse(source))] == expected
-    assert "VO011" not in [code for _line, code, _message in findings("verl_omni/utils/example.py", ast.parse(source))]
+    assert "VO011" not in [
+        code for _line, code, _message in findings("verl_omni/utils/misc/example.py", ast.parse(source))
+    ]
 
 
 @pytest.mark.parametrize(
@@ -384,7 +386,7 @@ def test_reward_network_io_belongs_to_scorers(source: str, expected: list[str]) 
 )
 def test_cuda_skips_use_topology_helpers(source: str, expected: list[str]) -> None:
     assert [code for _line, code, _message in findings(TEST, ast.parse(source))] == expected
-    assert not list(findings("verl_omni/utils/example.py", ast.parse(source)))
+    assert not list(findings("verl_omni/utils/misc/example.py", ast.parse(source)))
 
 
 def test_tests_conftest_with_cpu_mark_is_not_flagged_and_nested_import_does_not_shadow() -> None:
@@ -538,7 +540,7 @@ def test_config_dataclass_rules_cover_defaults_literal_and_super(source: str, ex
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["PublicFn"]\ndef PublicFn() -> None:\n    pass\ndef internal_unlisted():\n    pass\n',
             ["VO015"],
         ),
@@ -559,7 +561,7 @@ def test_config_dataclass_rules_cover_defaults_literal_and_super(source: str, ex
             '@register_reward_manager("custom")\nclass CustomRewardManager:\n    pass\n',
             ["VO015"],
         ),
-        ("verl_omni/utils/custom.py", "def _private_helper():\n    pass\n", []),
+        ("verl_omni/utils/misc/custom.py", "def _private_helper():\n    pass\n", []),
     ],
 )
 def test_public_api_docstrings_have_zero_private_noise(path: str, source: str, expected: list[str]) -> None:
@@ -570,39 +572,39 @@ def test_public_api_docstrings_have_zero_private_noise(path: str, source: str, e
     ("path", "source", "expected"),
     [
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["scale"]\ndef scale(x):\n    """Scale input."""\n    return x\n',
             ["VO018"],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["scale"]\ndef scale(x: float) -> float:\n    """Scale input."""\n    return x\n',
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["run"]\n'
             'async def run(x: int, /, y, *, flag: bool = True) -> None:\n    """Run."""\n    return None\n',
             ["VO018"],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["run"]\n'
             'async def run(x: int, /, y: str, *, flag: bool = True) -> None:\n    """Run."""\n    return None\n',
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["wrap"]\ndef wrap(x: int, *args, **kwargs) -> int:\n    """Wrap."""\n    return x\n',
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["wrap"]\ndef wrap(x, *args, **kwargs) -> int:\n    """Wrap."""\n    return x\n',
             ["VO018"],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["build"]\nfrom typing import overload\n'
             "@overload\ndef build(x: int) -> int: ...\n"
             "@overload\ndef build(x: str) -> str: ...\n"
@@ -610,7 +612,7 @@ def test_public_api_docstrings_have_zero_private_noise(path: str, source: str, e
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["build"]\nfrom typing import overload\n'
             '@overload\ndef build(x):\n    """Build."""\n    return x\n',
             ["VO018"],
@@ -683,7 +685,7 @@ def test_public_api_docstrings_have_zero_private_noise(path: str, source: str, e
             [],
         ),
         (
-            "verl_omni/utils/custom.py",
+            "verl_omni/utils/misc/custom.py",
             '__all__ = ["Public"]\nclass Public:\n    """Public."""\n    pass\n'
             "def unlisted(x):\n    return x\ndef _priv(x):\n    return x\n",
             [],
@@ -823,7 +825,7 @@ def test_public_api_type_annotations_cover_exported_contract_and_scorer_apis(
             "try:\n    run()\nexcept* ArtifactContractError:\n    raise\nexcept* Exception:\n    return 0.0\n",
             [],
         ),
-        ("verl_omni/utils/other.py", "try:\n    run()\nexcept Exception:\n    return 0.0\n", []),
+        ("verl_omni/utils/misc/other.py", "try:\n    run()\nexcept Exception:\n    return 0.0\n", []),
     ],
 )
 def test_artifact_contract_error_must_propagate_in_rewards(path: str, source: str, expected: list[str]) -> None:

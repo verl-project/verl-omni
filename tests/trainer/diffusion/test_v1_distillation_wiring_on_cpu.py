@@ -19,7 +19,7 @@ import pytest
 from hydra import compose, initialize_config_dir
 
 import verl_omni
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(verl_omni.__file__)), "trainer", "config")
 

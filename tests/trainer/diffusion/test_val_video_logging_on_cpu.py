@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for the wandb branch of ``BaseRayDiffusionTrainer._maybe_log_val_generations``."""
+"""CPU tests for the wandb branch of ``PolicyGradientDiffusionTrainerV1._maybe_log_val_generations``."""
 
 import os
 from types import SimpleNamespace
@@ -21,7 +21,7 @@ import torch
 import wandb
 from omegaconf import OmegaConf
 
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
+from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
 
 class _RecordingValLogger:
@@ -57,7 +57,8 @@ def _run_val_logging(
     n = outputs.shape[0] if hasattr(outputs, "shape") else len(outputs)
     inputs = [f"prompt {i}" for i in range(n)]
     scores = [float(i) for i in range(n)]
-    BaseRayDiffusionTrainer._maybe_log_val_generations(stub, inputs, outputs, scores, media_kinds=["video"] * n)
+    log_val_generations = PolicyGradientDiffusionTrainerV1._maybe_log_val_generations
+    log_val_generations(stub, inputs, outputs, scores, media_kinds=["video"] * n)
     return val_logger
 
 

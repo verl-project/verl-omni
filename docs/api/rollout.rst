@@ -61,27 +61,27 @@ The async server adapters wire the
 :class:`verl.workers.rollout.vllm.vllm_async_server.vLLMReplica`
 classes to vLLM-Omni's diffusion-aware backend:
 
-* ``verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server.vLLMOmniHttpServer``:
+* ``verl_omni.workers.rollout.vllm.async_server.vLLMOmniHttpServer``:
   subclass of vLLM's HTTP server that swaps the model config for
   :class:`~verl_omni.workers.config.DiffusionModelConfig`, skips LLM-only
   validation, and exposes a PIL → tensor converter for image responses.
-* ``verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server.vLLMOmniReplica``:
+* ``verl_omni.workers.rollout.vllm.async_server.vLLMOmniReplica``:
   Ray actor wrapper that boots a vLLM-Omni engine per replica and forwards
   generation / weight-update / sleep & resume RPCs from the trainer.
 
 These classes are heavy-weight wrappers that depend on running vLLM-Omni at
 import time, so they are not introspected by autodoc. See
-``verl_omni/workers/rollout/vllm_rollout/vllm_omni_async_server.py`` for full
+``verl_omni/workers/rollout/vllm/async_server.py`` for full
 source.
 
 vLLM-Omni Utilities
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. autoclass:: verl_omni.utils.vllm_omni.utils.OmniTensorLoRARequest
+.. autoclass:: verl_omni.workers.rollout.vllm.utils.omni.OmniTensorLoRARequest
    :members:
 
-.. autoclass:: verl_omni.utils.vllm_omni.utils.VLLMOmniHijack
+.. autoclass:: verl_omni.workers.rollout.vllm.utils.omni.VLLMOmniHijack
    :members:
 
-.. autoclass:: verl_omni.workers.rollout.vllm_rollout.utils.vLLMOmniColocateWorkerExtension
+.. autoclass:: verl_omni.workers.rollout.vllm.utils.colocate.vLLMOmniColocateWorkerExtension
    :members: update_weights_from_ipc

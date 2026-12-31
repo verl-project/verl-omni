@@ -27,9 +27,9 @@ import torch
 
 @pytest.fixture(scope="module")
 def benchmark_module():
-    scripts = Path(__file__).parents[2] / "scripts"
+    tool_dir = Path(__file__).parents[2] / "tools" / "trainable_snapshot_benchmark"
     metrics_spec = importlib.util.spec_from_file_location(
-        "snapshot_benchmark_metrics", scripts / "snapshot_benchmark_metrics.py"
+        "snapshot_benchmark_metrics", tool_dir / "snapshot_benchmark_metrics.py"
     )
     assert metrics_spec is not None and metrics_spec.loader is not None
     metrics = importlib.util.module_from_spec(metrics_spec)
@@ -37,7 +37,7 @@ def benchmark_module():
     sys.modules[metrics_spec.name] = metrics
     metrics_spec.loader.exec_module(metrics)
     spec = importlib.util.spec_from_file_location(
-        "snapshot_benchmark_contract_under_test", scripts / "benchmark_trainable_snapshot.py"
+        "snapshot_benchmark_contract_under_test", tool_dir / "benchmark_trainable_snapshot.py"
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

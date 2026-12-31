@@ -67,7 +67,9 @@ def test_flagship_checkpoint_layout_on_meta() -> None:
     assert state["block.layers.2.mlp.moe_mlp.W_gate_up"].shape == (4096, 4096, 512)
     assert state["block.layers.2.mlp.moe_mlp.W_down"].dtype == torch.bfloat16
     assert state["block.layers.2.mlp.moe_mlp.router.expert_bias"].dtype == torch.float32
-    assert set(magi2_lora_targets()) <= {name.removesuffix(".weight") for name in state if name.endswith(".weight")}
+    targets = magi2_lora_targets()
+    assert len(targets) == len(set(targets)) == 88
+    assert all(state[f"{name}.weight"].ndim == 2 for name in targets)
 
 
 def test_reset_rope_after_meta_materialization() -> None:

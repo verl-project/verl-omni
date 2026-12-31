@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU integration for H3's declared native/decoded outputs and downstream export."""
 
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -24,8 +25,8 @@ from vllm_omni.outputs import OmniRequestOutput
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter import MiniMaxH3DiffusionNFTPipeline
 from verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter import MiniMaxH3PipelineWithLogProb
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 def _make_h3_rollout_output(
@@ -227,7 +228,7 @@ def test_rewards_reject_undeclared_channels_first_input():
 def test_named_video_is_exported_to_real_mp4(monkeypatch):
     import shutil
 
-    from verl_omni.utils.tracking import wrap_val_samples_for_wandb
+    from verl_omni.utils.logger.tracking import wrap_val_samples_for_wandb
 
     preview = _generate(monkeypatch).artifacts["video_preview"]
     wrapped, temp, media = wrap_val_samples_for_wandb([("prompt", preview, 0.5)])
@@ -242,6 +243,7 @@ def test_named_video_is_exported_to_real_mp4(monkeypatch):
 @pytest.mark.parametrize("layout,shape", [("CTHW", (3, 9, 8, 12)), ("TCHW", (9, 3, 8, 12))])
 def test_dump_consumes_adapter_normalized_preview(layout, shape, monkeypatch, tmp_path):
     from verl_omni.trainer.diffusion import ray_diffusion_trainer as trainer
+    from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
     previews = [
         MediaArtifact(MediaSpec("video", "decoded", layout, fps=24), torch.zeros(shape, dtype=torch.uint8)).normalized(
@@ -255,25 +257,32 @@ def test_dump_consumes_adapter_normalized_preview(layout, shape, monkeypatch, tm
         seen.append(tuple(output.data.shape))
         open(path, "wb").close()
 
-    monkeypatch.setattr(trainer, "_export_video", export)
-    trainer.BaseRayDiffusionTrainer._dump_generations(
-        SimpleNamespace(global_steps=1),
-        inputs=["a", "b"],
-        outputs=torch.zeros(2, 16, 2, 2),
-        gts=[None, None],
-        scores=[1, 2],
-        reward_extra_infos_dict={},
-        dump_path=str(tmp_path),
-        previews=previews,
-    )
+    monkeypatch.setattr(trainer, "export_video", export)
+    context = SimpleNamespace(global_steps=1)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        context._dump_executor = executor
+        context._dump_futures = []
+        context._drain_dump_futures = lambda: None
+        PolicyGradientDiffusionTrainerV1._dump_generations(
+            context,
+            inputs=["a", "b"],
+            outputs=torch.zeros(2, 16, 2, 2),
+            gts=[None, None],
+            scores=[1, 2],
+            reward_extra_infos_dict={},
+            dump_path=str(tmp_path),
+            previews=previews,
+        )
+        for future, _ in context._dump_futures:
+            future.result()
     assert seen == [(9, 3, 8, 12)] * 2
 
 
 def test_dump_rejects_undeclared_extra_batch_axis(tmp_path):
-    from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
+    from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
     with pytest.raises(ValueError, match="requires a rank-5 batch, got rank 6"):
-        BaseRayDiffusionTrainer._dump_generations(
+        PolicyGradientDiffusionTrainerV1._dump_generations(
             SimpleNamespace(global_steps=1),
             inputs=["a"],
             outputs=torch.zeros(1, 1, 5, 3, 8, 12, dtype=torch.uint8),

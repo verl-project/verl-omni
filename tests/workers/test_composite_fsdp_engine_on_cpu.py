@@ -131,6 +131,7 @@ class TestBuildARHfModelConfig:
 
         assert hf_cfg.path == local_te_dir
         assert hf_cfg.load_tokenizer is False
+        assert hf_cfg.use_fused_kernels is False
         assert hf_cfg.override_config == {"attn_implementation": "sdpa"}
         assert hf_cfg.lora_rank == 8
         assert hf_cfg.lora_alpha == 16
@@ -728,7 +729,7 @@ class TestConfigureArModuleDispatch:
         with (
             patch.object(DiffusionModelARBase, "peek_class", return_value=ar_cls),
             patch.object(FSDPEngineWithLMHead, "_build_fsdp_module", fake_super_build),
-            patch("verl_omni.utils.fsdp_utils.apply_fsdp2", fake_apply),
+            patch("verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2", fake_apply),
         ):
             out = engine._build_fsdp_module(module)
 
@@ -762,7 +763,7 @@ class TestConfigureArModuleDispatch:
         with (
             patch.object(DiffusionModelARBase, "peek_class", return_value=None),
             patch.object(FSDPEngineWithLMHead, "_build_fsdp_module", fake_super_build),
-            patch("verl_omni.utils.fsdp_utils.apply_fsdp2", fake_apply),
+            patch("verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2", fake_apply),
         ):
             out = engine._build_fsdp_module(module)
 

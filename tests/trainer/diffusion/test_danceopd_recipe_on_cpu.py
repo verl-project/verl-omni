@@ -27,8 +27,8 @@ from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from verl_omni.pipelines.request_batch import sample_per_sample_sde_windows
-from verl_omni.utils.config import validate_config
 from verl_omni.utils.dataset.rl_dataset import create_rl_sampler
+from verl_omni.utils.misc.config import validate_config
 
 ROOT = Path(__file__).parents[3]
 

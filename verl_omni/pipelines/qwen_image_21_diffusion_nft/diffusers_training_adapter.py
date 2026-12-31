@@ -59,8 +59,10 @@ class QwenImage21DiffusionNFT(QwenImageDiffusionNFT):
 
     @classmethod
     def diffusers_model_class(cls, model_config):
-        """Select the transformer that declares the FP32 timestep frequencies."""
-        return _QwenImage21TransformerWithFP32Frequencies
+        """Keep LoRA input casting unchanged and let FSDP2 cast full DiT parameters."""
+        if model_config.lora_rank > 0:
+            return _QwenImage21TransformerWithFP32Frequencies
+        return QwenImage21Transformer2DModel
 
     @classmethod
     def validate_engine_config(cls, engine_config) -> None:

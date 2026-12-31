@@ -22,7 +22,7 @@ import torch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 from verl_omni.pipelines.diffusion_rollout_output import install_rollout_postprocessor, wants_decoded_preview
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 
 
 def test_factory_installation_is_idempotent_and_scoped_to_selected_module():

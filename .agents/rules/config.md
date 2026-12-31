@@ -79,9 +79,9 @@ Three steps, all required — miss one and the config is unreachable from YAML:
    `from .x import *` + `__all__ = list(x.__all__)`.
 2. Reference it from YAML with `_target_`, e.g.
    `_target_: verl_omni.trainer.config.DiffusionAlgoConfig`.
-3. Instantiate through `omega_conf_to_dataclass` (`verl.utils.config`) at the
-   consuming site — not `hydra.utils.instantiate`, which this repo reserves for the
-   agent-loop object.
+3. Instantiate through verl's `omega_conf_to_dataclass` (search for
+   `def omega_conf_to_dataclass` under `verl/utils/`) at the consuming site — not
+   `hydra.utils.instantiate`, which this repo reserves for the agent-loop object.
 
 Entry points are `@hydra.main` in `verl_omni/trainer/main_diffusion.py` and
 `main_omni.py`, composing `diffusion_trainer.yaml` / `omni_trainer.yaml` through a

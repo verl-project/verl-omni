@@ -217,9 +217,9 @@ def test_dit_lora_first_load_replacement_and_unload(record_property):
     )
 
     from tests.pipelines.test_qwen_image_lora_mapping_on_cpu import _assert_bound_weights
-    from verl_omni.utils.vllm_omni.utils import OmniTensorLoRARequest, VLLMOmniHijack
     from verl_omni.workers.engine.fsdp.diffusers_impl import _cast_loaded_diffusers_module
     from verl_omni.workers.engine.lora_export import export_lora_for_sync
+    from verl_omni.workers.rollout.vllm.utils.omni import OmniTensorLoRARequest, VLLMOmniHijack
 
     root = Path(os.environ["QWEN21_MODEL_PATH"])
     config = SimpleNamespace(
