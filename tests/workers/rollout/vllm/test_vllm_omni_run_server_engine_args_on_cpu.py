@@ -28,7 +28,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import verl_omni.workers.rollout.vllm.vllm_omni_async_server as server_module
+import verl_omni.workers.rollout.vllm.async_server as server_module
 
 
 async def _run_server_capture(monkeypatch, engine_args):

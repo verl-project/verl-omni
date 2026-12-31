@@ -51,9 +51,9 @@ from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfi
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size, get_rollout_world_size
 from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEOUT_S
 from verl_omni.workers.rollout.replica import DiffusionOutput
-from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy
-from verl_omni.workers.rollout.vllm.vllm_omni_diffusion_strategy import DiffusionStrategy
-from verl_omni.workers.rollout.vllm.vllm_omni_duplex_strategy import DuplexEpisodeError, DuplexStrategy
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.duplex_strategy import DuplexEpisodeError, DuplexStrategy
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)

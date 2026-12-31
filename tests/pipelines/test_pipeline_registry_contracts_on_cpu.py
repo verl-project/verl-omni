@@ -289,7 +289,7 @@ def test_runtime_registries_satisfy_stateless_and_io_spec_contracts() -> None:
         OmniRolloutPipelineBase,
         VllmOmniPipelineBase,
     )
-    from verl_omni.pipelines.rollout_media import DiffusionIOSpec
+    from verl_omni.protocol.rollout_media import DiffusionIOSpec
 
     assert DiffusionModelBase._registry, "Expected built-in DiffusionModelBase registrations"
     for key, adapter_cls in DiffusionModelBase._registry.items():

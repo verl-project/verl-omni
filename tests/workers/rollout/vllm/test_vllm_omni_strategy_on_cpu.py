@@ -30,14 +30,14 @@ from vllm_omni.model_executor.models.qwen3_omni.pipeline import QWEN3_OMNI_PIPEL
 
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.pipelines.qwen3_omni.omni_rollout_adapter import Qwen3OmniRolloutAdapter
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.workers.config import DiffusionRolloutConfig
-from verl_omni.workers.rollout.vllm import vllm_omni_ar_strategy as ar_strategy_module
-from verl_omni.workers.rollout.vllm import vllm_omni_async_server as server_module
-from verl_omni.workers.rollout.vllm import vllm_omni_diffusion_strategy as diffusion_strategy_module
-from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy
-from verl_omni.workers.rollout.vllm.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm import ar_strategy as ar_strategy_module
+from verl_omni.workers.rollout.vllm import async_server as server_module
+from verl_omni.workers.rollout.vllm import diffusion_strategy as diffusion_strategy_module
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 @pytest.mark.parametrize(
@@ -1868,7 +1868,7 @@ def test_verl_plain_cli_parser_builds_tracking_serve_subparser():
     import vllm_omni.entrypoints.cli.serve
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import _TrackingCliModule
+    from verl_omni.workers.rollout.vllm.async_server import _TrackingCliModule
 
     parser = FlexibleArgumentParser(description="verl launch_server equivalent")
     subparsers = parser.add_subparsers(required=False, dest="subparser")
@@ -1890,7 +1890,7 @@ def test_rollout_logging_level_canonicalized_for_diffusion_workers(monkeypatch):
 
     from vllm.config.logging import LoggingConfig
 
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import (
+    from verl_omni.workers.rollout.vllm.async_server import (
         _normalize_rollout_logging_level,
     )
 

@@ -42,9 +42,9 @@ def _load_tracking_module(monkeypatch):
         monkeypatch.setitem(sys.modules, name, package)
     monkeypatch.setitem(sys.modules, "verl_omni.utils.reward_score.reward_utils", reward_utils)
 
-    media_name = "verl_omni.pipelines.rollout_media"
+    media_name = "verl_omni.protocol.rollout_media"
     if media_name not in sys.modules:
-        media_spec = importlib.util.spec_from_file_location(media_name, root / "verl_omni/pipelines/rollout_media.py")
+        media_spec = importlib.util.spec_from_file_location(media_name, root / "verl_omni/protocol/rollout_media.py")
         media_module = importlib.util.module_from_spec(media_spec)
         monkeypatch.setitem(sys.modules, media_name, media_module)
         assert media_spec.loader is not None
@@ -120,7 +120,7 @@ def test_video_tensor_to_rgb24_requires_canonical_or_declared_layout(monkeypatch
         "thwc": canonical.permute(0, 2, 3, 1),
     }[layout]
 
-    from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+    from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
 
     if layout != "tchw":
         with pytest.raises(ValueError, match="T, 3, H, W"):

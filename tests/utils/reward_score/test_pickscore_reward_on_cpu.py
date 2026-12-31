@@ -501,7 +501,7 @@ async def test_engine_reward_posts_openai_embedding_payloads(monkeypatch):
 @pytest.mark.parametrize("entrypoint", ["native", "engine"])
 @pytest.mark.parametrize("input_kind", ["tensor", "numpy", "pil", "latent"])
 async def test_pickscore_rejects_undeclared_input_before_model_or_http(monkeypatch, entrypoint, input_kind):
-    from verl_omni.pipelines.rollout_media import ArtifactContractError
+    from verl_omni.protocol.rollout_media import ArtifactContractError
 
     image = torch.zeros(3, 2, 2, dtype=torch.uint8)
     if input_kind == "numpy":
@@ -533,7 +533,7 @@ async def test_pickscore_rejects_undeclared_input_before_model_or_http(monkeypat
 @pytest.mark.parametrize("entrypoint", ["native", "engine"])
 @pytest.mark.parametrize("preview", [None, "latent"])
 async def test_pickscore_rejects_named_latent_before_model_or_http(monkeypatch, entrypoint, preview):
-    from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
+    from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
 
     latent = torch.zeros(3, 2, 2)
     info = {

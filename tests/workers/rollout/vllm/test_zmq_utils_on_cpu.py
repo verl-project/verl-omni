@@ -21,7 +21,7 @@ from verl.utils.distributed.device import get_visible_devices_keyword
 from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
 from verl_omni.workers.rollout.vllm.utils import vLLMOmniColocateWorkerExtension
-from verl_omni.workers.rollout.vllm.zmq_utils import make_update_zmq_handle, make_update_zmq_id
+from verl_omni.workers.rollout.vllm.utils.zmq import make_update_zmq_handle, make_update_zmq_id
 
 _VISIBLE_DEVICES = get_visible_devices_keyword()
 
@@ -81,7 +81,7 @@ def test_peft_named_bucket_without_lora_routing_fails_loud():
 
 
 def test_peft_named_bucket_in_a_sniffed_delta_stream_fails_loud():
-    from verl_omni.workers.rollout.vllm.delta_apply import SPEC_NAME
+    from verl_omni.workers.rollout.vllm.utils.delta_apply import SPEC_NAME
 
     applied = []
     callbacks = []

@@ -43,7 +43,7 @@ from verl_omni.pipelines.minimax_h3_image_diffusion_nft.common import (
     pdd_train_timesteps,
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 __all__ = ["MiniMaxH3ImageDiffusionNFTPipeline"]
 

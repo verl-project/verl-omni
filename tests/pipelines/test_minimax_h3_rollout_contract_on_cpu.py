@@ -25,8 +25,8 @@ from vllm_omni.outputs import OmniRequestOutput
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter import MiniMaxH3DiffusionNFTPipeline
 from verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter import MiniMaxH3PipelineWithLogProb
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
-from verl_omni.workers.rollout.vllm.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 def _make_h3_rollout_output(

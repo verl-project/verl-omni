@@ -30,7 +30,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec, resolve_is_video, validate_audio
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec, resolve_is_video, validate_audio
 from verl_omni.utils.reward_score.reward_utils import normalize_video_tensor
 
 logger = logging.getLogger(__name__)
