@@ -62,7 +62,7 @@ exec python3 -m verl_omni.trainer.main_omni \
     reward.reward_manager.source=register \
     reward.reward_manager.name=naive \
     reward.custom_reward_function.path=pkg://verl_omni.utils.reward_score.audio_mcq \
-    reward.custom_reward_function.name=compute_score_thinking \
+    reward.custom_reward_function.name=compute_score_fish_thinking \
     trainer.val_before_train=true \
     trainer.test_freq=5 \
     trainer.logger='["console","wandb"]' \

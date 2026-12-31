@@ -1,5 +1,17 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
-# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Exercise the Fish audio boundary without downloading a checkpoint."""
 
 from types import SimpleNamespace
@@ -64,8 +76,8 @@ def test_single_text_stage():
         adapter.build_stage_configs("full")
 
 
-def test_frozen_encoder_and_checkpoint_replay(tmp_path):
-    import torch
+@pytest.fixture
+def tiny_thinker():
     from vllm_omni.model_executor.models.fish_omni.configuration_fish_omni import FishOmniConfig
 
     adapter = OmniModelBase.get_class_by_name("FishOmniModel", "thinker")
@@ -97,6 +109,13 @@ def test_frozen_encoder_and_checkpoint_replay(tmp_path):
             max_source_positions=128,
         ),
     )
+    return adapter, config
+
+
+def test_checkpoint_replay_and_trainability(tmp_path, tiny_thinker):
+    import torch
+
+    adapter, config = tiny_thinker
     model = adapter.auto_model_class.from_config(config).eval()
     model = adapter.configure_model(model, SimpleNamespace(override_config={}))
     inputs = dict(
@@ -111,9 +130,48 @@ def test_frozen_encoder_and_checkpoint_replay(tmp_path):
     model.save_pretrained(tmp_path)
     restored = adapter.auto_model_class.from_pretrained(pretrained_model_name_or_path=tmp_path, config=config)
     torch.testing.assert_close(restored(**inputs).logits, logits)
+    for train_audio in (False, True):
+        options = SimpleNamespace(override_config={"train_audio_encoder": train_audio})
+        for candidate in (model, restored):
+            adapter.configure_model(candidate, options)
+            assert all(p.requires_grad == train_audio for p in candidate.audio_encoder.parameters())
+            assert all(p.requires_grad for p in candidate.model.parameters())
+
+
+def test_full_thinker_gradients(tiny_thinker):
+    import torch
+
+    adapter, config = tiny_thinker
     trainable = adapter.auto_model_class.from_config(config)
     trainable = adapter.configure_model(trainable, SimpleNamespace(override_config={"train_audio_encoder": True}))
     assert all(p.requires_grad for p in trainable.parameters())
-    trainable(**inputs).logits[0, -1].sum().backward()
+    logits = trainable(
+        input_ids=torch.tensor([[2, 1, 1, 3]]), audio_frames=torch.randn(16, 128), audio_lengths=torch.tensor([16])
+    ).logits
+    logits[0, -1].sum().backward()
     for layer in (trainable.audio_encoder.conv2d1, trainable.audio_encoder.proj2, trainable.lm_head):
         assert layer.weight.grad.abs().sum() > 0
+
+
+def test_rollout_audio_frame_parity(processor):
+    import torch
+    from vllm_omni.model_executor.models.fish_realtime.audio_frontend import (
+        get_feat_extract_output_lengths,
+        samples_needed,
+    )
+    from vllm_omni.model_executor.models.fish_realtime.processing import (
+        FishRealtimeThinkerMultiModalProcessor,
+        FishRealtimeThinkerProcessingInfo,
+    )
+
+    config = SimpleNamespace(fish_audio_frontend={})
+    ctx = SimpleNamespace(get_hf_config=lambda _: config)
+    rollout = SimpleNamespace(info=FishRealtimeThinkerProcessingInfo(ctx))
+    for length in (16001, samples_needed(100) - 1, samples_needed(100), samples_needed(101)):
+        clip = np.linspace(-0.5, 0.5, length, dtype=np.float32)
+        actor = processor("xx<|audio_pad|>", audio=[clip])
+        replay = FishRealtimeThinkerMultiModalProcessor._call_hf_processor(rollout, [2, 1], {"audios": [clip]}, {}, {})
+        frames = replay.audio_feats_lengths.item()
+        assert actor.audio_lengths.item() == frames
+        assert actor.input_ids.shape[1] == 1 + get_feat_extract_output_lengths(frames)
+        torch.testing.assert_close(actor.audio_frames, replay.audio_feats[0], rtol=0, atol=0)

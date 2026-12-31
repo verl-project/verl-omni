@@ -81,7 +81,7 @@ def compute_score(solution_str: str, ground_truth: Any, **kwargs) -> dict[str, f
     }
 
 
-def compute_score_thinking(solution_str: str, ground_truth: Any, **kwargs: Any) -> dict[str, float]:
+def compute_score_fish_thinking(solution_str: str, ground_truth: Any, **kwargs: Any) -> dict[str, float]:
     """Score the completion after the Fish chat template has opened the thinking block."""
     reasoning, end, final = solution_str.partition("</think>")
     if not end:

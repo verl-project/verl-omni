@@ -364,9 +364,13 @@ a supported recipe until that validation lands.
 
 ### Fish Realtime1-Mini-Thinker
 
-[AudioMCQ GRPO](../examples/fish_realtime1/grpo_trainer_fish_realtime1.md) trains the
-text policy of `fishaudio/realtime1-mini-thinker` with FSDP2 LoRA and single-stage
-vLLM-Omni rollout. The audio encoder stays frozen.
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | `fishaudio/realtime1-mini-thinker` |
+| **Modality** | Audio and text input, text output |
+| **Training** | Full-parameter GRPO with FSDP2, including the audio encoder and projections |
+| **Rollout** | Single-stage vLLM-Omni with tensor parallelism |
+| **Recipe** | [AudioMCQ GRPO](../examples/fish_realtime1/grpo_trainer_fish_realtime1.md) |
 
 ### Qwen3-Omni-30B-A3B Thinker
 

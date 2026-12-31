@@ -18,6 +18,7 @@ from . import (
     boogu_image_flow_grpo,
     cosmos3_flow_grpo,
     diffusers_generic,
+    fish_realtime1,
     flux_dance_grpo,
     ltx2_diffusion_art,
     ltx2_flow_grpo,
@@ -46,12 +47,12 @@ from . import (
     sd3_tdm,
     wan22_dance_grpo,
 )
-from . import fish_realtime1 as fish_realtime1
 from .bagel_flow_grpo import *  # noqa: F401, F403
 from .boogu_image_diffusion_nft import *  # noqa: F401, F403
 from .boogu_image_flow_grpo import *  # noqa: F401, F403
 from .cosmos3_flow_grpo import *  # noqa: F401, F403
 from .diffusers_generic import *  # noqa: F401, F403
+from .fish_realtime1 import *  # noqa: F401, F403
 from .flux_dance_grpo import *  # noqa: F401, F403
 from .ltx2_diffusion_art import *  # noqa: F401, F403
 from .ltx2_flow_grpo import *  # noqa: F401, F403
@@ -111,4 +112,5 @@ __all__ += list(boogu_image_diffusion_nft.__all__)
 __all__ += list(cosmos3_flow_grpo.__all__)
 __all__ += list(flux_dance_grpo.__all__)
 __all__ += list(diffusers_generic.__all__)
+__all__ += list(fish_realtime1.__all__)
 __all__ += list(sd3_tdm.__all__)

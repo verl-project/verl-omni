@@ -2,73 +2,63 @@
 
 Last updated: 12/30/2026.
 
-This recipe trains [Fish Realtime1-Mini-Thinker](https://huggingface.co/fishaudio/realtime1-mini-thinker)
-on speech and environmental sounds with text answers. The default script updates rank-16 LoRA
-adapters on the attention projections of the language model. The audio encoder and projection
-stay frozen. vLLM-Omni samples four replies per question with merged weights.
-The actor and sampler share the Fish frontend and causal encoder. The policy uses one
-sequence per micro-batch to isolate recurrent state. No ATD, MTP or speech synthesis is needed.
+This recipe trains the full [Fish Realtime1-Mini-Thinker](https://huggingface.co/fishaudio/realtime1-mini-thinker)
+on audio questions with text answers. FSDP2 updates the audio encoder, projections and language
+model. Single-stage vLLM-Omni handles rollout with tensor parallel size 4. The recipe uses
+one sequence per actor micro-batch to isolate recurrent state. It does not use MTP or speech synthesis.
 
-## Prepare data
+This is a single-turn recipe. The pinned version of `verl` may log
+`falling back to vldefault` for `fish_omni`. The generic multimodal token builder calls
+the Fish processor to expand audio placeholders.
 
-Install the GPU environment with the audio, omni and fa2 extras and `flash-linear-attention`. Download the Thinker checkpoint
-and the [AudioMCQ training set](https://huggingface.co/datasets/Harland/AudioMCQ-StrongAC-GeminiCoT)
-including its referenced audio files. Run from the repository root. The converter groups by
-recording before splitting and omits the reference reasoning from the model input.
+## Prepare the environment and data
+
+Run from the repository root. The tested setup uses eight H100 80 GB GPUs. Install the
+GPU, Omni, audio and FlashAttention extras with the following dependencies. The optimizer
+uses the private `torchao.optim._AdamW` API for BF16 stochastic rounding.
+
+```bash
+uv pip install -e ".[gpu,omni,audio,fa2]" flash-linear-attention==0.6.2 torchao==0.18.0
+```
+
+Download the Thinker checkpoint and the [AudioMCQ manifest](https://huggingface.co/datasets/Harland/AudioMCQ-StrongAC-GeminiCoT)
+with its referenced audio files. Adjust the paths below. Use a fresh output directory and
+check the dropped-row counts. The converter groups by recording before splitting and excludes
+reference reasoning from the prompt. The recipe loads audio at 16 kHz.
 
 ```bash
 export MODEL_PATH=/data/realtime1-mini-thinker
 python examples/gspo_trainer/data_process/audiomcq.py \
     --input-jsonl /data/AudioMCQ/data.jsonl --audio-root /data/AudioMCQ \
-    --output-dir /data/fish-mcq --validation-size 64 --seed 42 --letter-only
-export TRAIN_FILE=/data/fish-mcq/train.parquet
-export VAL_FILE=/data/fish-mcq/validation.parquet
-```
-
-## Run with LoRA
-
-The default uses eight GPUs, eight questions per update, and 50 updates. For a short check
-without W&B, run
-
-```bash
-bash examples/grpo_trainer/fish_realtime1/run_audiomcq.sh \
-    trainer.total_training_steps=3 trainer.logger='["console"]' \
-    trainer.val_before_train=false trainer.test_freq=3 trainer.save_freq=-1
-```
-
-Use a fresh output directory for the full experiment. With W&B configured, run
-
-```bash
-bash examples/grpo_trainer/fish_realtime1/run_audiomcq.sh \
-    trainer.default_local_dir=/data/checkpoints/fish-mcq
-```
-
-The AudioMCQ scorer accepts the correct letter or exact choice text inside an
-`<answer>` tag. Inspect held-out `content_correct` alongside `format_valid` to distinguish
-answer quality from formatting. Compare the mean training reward with
-`rollout_corr/logprob_abs_diff_mean` and `rollout_corr/logprob_abs_diff_max` on response tokens.
-Validation uses greedy decoding at step zero and every five updates.
-
-## Train the full Thinker
-
-Use an eight-GPU node and install `torchao==0.18.0` in the training environment.
-The full recipe uses FSDP2 and BF16 AdamW with stochastic rounding for small updates.
-It trains the audio encoder, both projection layers and the language model together.
-Each step samples eight completions for each of 16 questions and performs one optimizer
-update with a learning rate of 1e-6. Token-level importance weights are capped at 2.
-Both KL terms are disabled.
-
-Prepare a fresh split from the full manifest. This prompt allows reasoning and requests
-the final answer in an answer tag. Check the converter's dropped-row counts before training.
-
-```bash
-python examples/gspo_trainer/data_process/audiomcq.py \
-    --input-jsonl /data/AudioMCQ/data.jsonl --audio-root /data/AudioMCQ \
     --output-dir /data/fish-full --validation-size 256 --seed 42
-export TRAIN_FILE=/data/fish-full/train.parquet VAL_FILE=/data/fish-full/validation.parquet
-bash examples/grpo_trainer/fish_realtime1/run_audiomcq_full.sh \
+export TRAIN_FILE=/data/fish-full/train.parquet
+export VAL_FILE=/data/fish-full/validation.parquet
+```
+
+## Run GRPO
+
+For a two-step smoke test with console logging and a small validation set, run
+
+```bash
+bash examples/grpo_trainer/fish_realtime1/run_fish_realtime1_grpo_audiomcq.sh \
+    trainer.logger='["console"]' trainer.val_before_train=false trainer.total_training_steps=2 \
+    trainer.save_freq=-1 data.train_max_samples=48 data.val_max_samples=8 \
+    trainer.test_freq=2 data.max_response_length=256
+```
+
+For the 100-step run, configure W&B and choose a fresh checkpoint directory.
+
+```bash
+bash examples/grpo_trainer/fish_realtime1/run_fish_realtime1_grpo_audiomcq.sh \
     trainer.default_local_dir=/data/checkpoints/fish-full
 ```
+
+Each update uses 16 questions with eight samples each and a learning rate of 1e-6.
+Both KL terms are disabled. Token-level importance weights are capped at 2. Monitor
+`rollout_corr/logprob_abs_diff_mean` and `rollout_corr/logprob_abs_diff_max` to compare
+rollout and actor log probabilities on response tokens.
+
+## Reward and validation
 
 The Fish template opens the thinking block. The scorer awards 0.05 for closing it after
 nonempty reasoning, 0.15 for a single nonempty answer tag, and 0.80 for correct content.
