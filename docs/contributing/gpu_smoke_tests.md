@@ -1,6 +1,6 @@
 # GPU Smoke Tests
 
-Last updated: 12/30/2026.
+Last updated: 12/31/2026.
 
 GPU smoke tests validate GPU-only trainer, rollout, worker, reward, and
 agent-loop paths with small workloads. They are intentionally lightweight: use
@@ -15,7 +15,7 @@ The smoke suite is split by code-change coverage under `tests/gpu_smoke/`:
 
 | Group script | CI label | Default GPUs | What it covers |
 |---|---|---|---|
-| [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts, and the Boogu-Image adapter tests (test 11: boogu-image ships only in the GPU image) |
+| [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts, the Boogu-Image adapter tests (test 11: boogu-image ships only in the GPU image), and the MiniCPM-o streaming-encoder check (test 12: needs the public snapshot's remote code, fetched as code files only) |
 | [`run_gpu_smoke_omni_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_omni_e2e.sh) | `ci-e2e-omni` | 2 | Omni trainer end-to-end paths (Qwen3-Omni GSPO/DPO, Qwen3-TTS GRPO, MiniCPM-o 4.5 thinker GSPO, MiniCPM-o 4.5 talker OPD recipe LoRA on the packed actor, Qwen3-Omni colocate-async, Qwen3-Omni on-policy distillation with a frozen `vllm_omni` teacher pool) |
 | [`run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh) | `ci-e2e-diffusion` | 4 | Diffusion end-to-end training and checks: Qwen-Image and Qwen-Image-Edit FlowGRPO, online DPO, DiffusionNFT and DiffusionART on the v1 sync trainer; FlowGRPO v1 separate_async; SD3 FlowGRPO v1 colocate_async; Diffusion OPD v1 sync and separate_async; MiniMax-H3 T2VA FlowGRPO with managed ImageBind, and FL2VA and Ref2VA FlowGRPO with local stub rewards; Boogu-Image DiffusionNFT; Qwen-Image VeOmni LoRA FlowGRPO; v0 Bagel PickScore LoRA FlowGRPO and the v0 separate layout; image-preview, H3 offload-placeholder and V1 checkpoint-recovery pytest cases |
 
@@ -238,15 +238,23 @@ groups fit within 8 GPUs:
 | `ci-core` + `ci-e2e-omni` | `0,1` and `2,3` |
 | all groups | `0,1`, `2,3`, and `4,5,6,7` |
 
-The mapping is intentionally conservative:
+The mapping is intentionally conservative; `tests/special_sanity/test_gpu_smoke_selector_coverage.py` asserts every
+file under `verl_omni/**` resolves to an explicit rule or a bucket and that no bucket matches zero files. Explicit
+rules win over the bucket rows below, which apply only to a `verl_omni/**` path no explicit rule matches — for
+example `verl_omni/utils/reward_score/pickscore_reward.py` and `imagebind.py` select only `ci-e2e-diffusion`, and
+`verl_omni/trainer/config/{data,optim,profiler}/**` select every group through the full-suite rule:
 
 | Changed paths | Selected group |
 |---|---|
 | `verl_omni/workers/**`, `verl_omni/agent_loop/**`, `verl_omni/reward_loop/**`, `tests/model_merger/test_boogu_image_*.py`, matching GPU tests | `ci-core` |
+| `verl_omni/model_merger/**`, `verl_omni/tools/agent_helper/**`, `verl_omni/tools/trajectory/**`, `verl_omni/tools/image_gen.py` (Boogu merger tests and the agent-loop tools run in core) | `ci-core` |
+| `verl_omni/utils/agentic/**` (agent-loop and omni trainer imports) | `ci-core` + `ci-e2e-omni` |
 | `verl_omni/trainer/omni/**`, `verl_omni/trainer/config/omni/**`, `tests/special_e2e/*omni*`, `verl_omni/pipelines/qwen3_omni/**`, `verl_omni/pipelines/minicpm/**`, omni e2e scripts | `ci-e2e-omni` |
-| `verl_omni/trainer/diffusion/**`, `verl_omni/trainer/config/diffusion/**`, `verl_omni/pipelines/**` (qwen3_omni/minicpm changes also select `ci-e2e-omni`), diffusion e2e scripts | `ci-e2e-diffusion` |
-| shared CI/test helpers, package metadata, shared trainer config, or unknown GPU-smoke paths | all groups |
-| outside the smoke's push filter (docs, CPU tests, agent instructions, examples) | none |
+| `verl_omni/models/transformers/minicpm_o.py`, `verl_omni/models/transformers/qwen3_tts.py`, `verl_omni/utils/duplex/**` (omni launchers and duplex agent loop) | `ci-e2e-omni` |
+| `verl_omni/trainer/diffusion/**`, `verl_omni/trainer/config/diffusion/**`, `verl_omni/pipelines/**` (qwen3_omni/minicpm changes also select `ci-e2e-omni`), `verl_omni/tools/tq_rollout_probe.py`, `verl_omni/tools/consistency_capture.py`, diffusion e2e scripts | `ci-e2e-diffusion` |
+| `verl_omni/__init__.py`, `verl_omni/checkpoint_engine/__init__.py`, `verl_omni/experimental/**`, `verl_omni/models/__init__.py`, `verl_omni/protocol/**`, `verl_omni/trainer/*`, `verl_omni/trainer/config/**`, `verl_omni/trainer/distillation/**`, `verl_omni/trainer/utils/**`, `verl_omni/tools/__init__.py`, `verl_omni/tools/numa.py`, `verl_omni/utils/__init__.py`, `verl_omni/utils/dataset/**`, `verl_omni/utils/distributed/**`, `verl_omni/utils/logger/**`, `verl_omni/utils/mfu/**`, `verl_omni/utils/misc/**`, `verl_omni/utils/reward_score/**` (shared trainer core, trainer configs, the engine worker's unconditional `tools.numa` and `utils.mfu` imports, and the reward registry every lane imports; `experimental/**` is CPU-tested only) | all groups |
+| shared CI/test helpers, package metadata, or unknown GPU-smoke paths | all groups |
+| outside the smoke's push filter (docs, CPU tests, agent instructions, examples), `verl_omni/version/**` | none |
 
 Pushes to `main` and `v0.*` still run all groups. If future group definitions
 would require more than 8 GPUs in one `ready-for-ci` run, CI fails closed instead

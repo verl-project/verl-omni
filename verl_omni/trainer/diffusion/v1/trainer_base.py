@@ -59,7 +59,7 @@ from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.composite_agent_loop_tq import composite_ar_partition, composite_ar_row_keys
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     MediaArtifact,
     previews_from_batch,
     resolve_batch_media_kind,

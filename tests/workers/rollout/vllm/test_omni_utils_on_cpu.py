@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from verl_omni.workers.rollout.vllm.omni_utils import (
+from verl_omni.workers.rollout.vllm.utils.omni import (
     DiffusionLoRAManager,
     OmniLoRARequest,
     OmniTensorLoRARequest,
@@ -65,10 +65,10 @@ def test_load_adapter_tensor_request_without_unbound_local(monkeypatch):
 
     with (
         patch(
-            "verl_omni.workers.rollout.vllm.omni_utils.PEFTHelper.from_dict", return_value=mock_peft_helper
+            "verl_omni.workers.rollout.vllm.utils.omni.PEFTHelper.from_dict", return_value=mock_peft_helper
         ) as mock_from_dict,
         patch(
-            "verl_omni.workers.rollout.vllm.omni_utils.LoRAModel.from_lora_tensors", return_value=mock_lora_model
+            "verl_omni.workers.rollout.vllm.utils.omni.LoRAModel.from_lora_tensors", return_value=mock_lora_model
         ) as mock_from_tensors,
     ):
         model, helper = manager._load_adapter(req)
@@ -107,10 +107,10 @@ def test_load_adapter_tensor_request_with_pipeline_mapper():
 
     with (
         patch(
-            "verl_omni.workers.rollout.vllm.omni_utils.PEFTHelper.from_dict", return_value=mock_peft_helper
+            "verl_omni.workers.rollout.vllm.utils.omni.PEFTHelper.from_dict", return_value=mock_peft_helper
         ) as mock_from_dict,
         patch(
-            "verl_omni.workers.rollout.vllm.omni_utils.LoRAModel.from_lora_tensors", return_value=mock_lora_model
+            "verl_omni.workers.rollout.vllm.utils.omni.LoRAModel.from_lora_tensors", return_value=mock_lora_model
         ) as mock_from_tensors,
     ):
         model, helper = manager._load_adapter(req)
@@ -144,10 +144,10 @@ def test_load_adapter_file_hook():
 
     with (
         patch(
-            "verl_omni.workers.rollout.vllm.omni_utils.get_adapter_absolute_path",
+            "verl_omni.workers.rollout.vllm.utils.omni.get_adapter_absolute_path",
             return_value="/resolved/checkpoint/dir",
         ),
-        patch("verl_omni.workers.rollout.vllm.omni_utils.LoRAModel.from_local_checkpoint") as mock_from_ckpt,
+        patch("verl_omni.workers.rollout.vllm.utils.omni.LoRAModel.from_local_checkpoint") as mock_from_ckpt,
     ):
         model, helper = manager._load_adapter(req)
 
@@ -176,13 +176,13 @@ def test_load_adapter_file_fallback():
 
     with (
         patch(
-            "verl_omni.workers.rollout.vllm.omni_utils.get_adapter_absolute_path", return_value="/resolved/fallback/dir"
+            "verl_omni.workers.rollout.vllm.utils.omni.get_adapter_absolute_path", return_value="/resolved/fallback/dir"
         ),
         patch(
-            "verl_omni.workers.rollout.vllm.omni_utils.PEFTHelper.from_local_dir", return_value=mock_peft_helper
+            "verl_omni.workers.rollout.vllm.utils.omni.PEFTHelper.from_local_dir", return_value=mock_peft_helper
         ) as mock_from_dir,
         patch(
-            "verl_omni.workers.rollout.vllm.omni_utils.LoRAModel.from_local_checkpoint", return_value=mock_lora_model
+            "verl_omni.workers.rollout.vllm.utils.omni.LoRAModel.from_local_checkpoint", return_value=mock_lora_model
         ) as mock_from_ckpt,
     ):
         model, helper = manager._load_adapter(req)

@@ -33,7 +33,6 @@ from verl_omni.pipelines.distillation import (
     ensure_finite_loss,
 )
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.pipelines.utils import forward as diffusion_forward
 from verl_omni.trainer.diffusion.distillation.tdm import (
     fake_score_weight,
     flow_bridge_state,
@@ -43,6 +42,7 @@ from verl_omni.trainer.diffusion.distillation.tdm import (
     velocity_to_x0,
 )
 from verl_omni.trainer.diffusion.distillation.utils import standard_cfg
+from verl_omni.workers.utils.diffusion import forward as diffusion_forward
 
 
 def _required_tdm(data, key: str):

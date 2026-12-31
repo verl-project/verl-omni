@@ -14,7 +14,7 @@
 
 import torch
 
-from verl_omni.pipelines.utils import seeded_or_entropy_generator
+from verl_omni.workers.utils.diffusion import seeded_or_entropy_generator
 
 
 def test_seeded_generator_matches_manual_seed() -> None:

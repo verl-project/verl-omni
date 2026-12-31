@@ -35,7 +35,7 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
     _InternalDiffusionAgentLoopOutput,
 )
 from verl_omni.agent_loop.utils import derive_rollout_seed, derive_validation_seed
-from verl_omni.pipelines.rollout_media import ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
+from verl_omni.protocol.rollout_media import ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
 from verl_omni.tools.tq_rollout_probe import CAPTURE_DIR_ENV, put_with_rollout_probe
 from verl_omni.utils.misc.asyncio_utils import await_owned
 from verl_omni.workers.config.reward import named_streaming_enabled

@@ -21,7 +21,8 @@ from pathlib import Path
 import pytest
 
 _SPEC = importlib.util.spec_from_file_location(
-    "snapshot_benchmark_metrics_under_test", Path(__file__).parents[2] / "scripts/snapshot_benchmark_metrics.py"
+    "snapshot_benchmark_metrics_under_test",
+    Path(__file__).parents[2] / "tools/trainable_snapshot_benchmark/snapshot_benchmark_metrics.py",
 )
 assert _SPEC is not None and _SPEC.loader is not None
 _METRICS = importlib.util.module_from_spec(_SPEC)
