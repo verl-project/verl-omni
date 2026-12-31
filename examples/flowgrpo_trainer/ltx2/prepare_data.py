@@ -38,17 +38,24 @@ def _read_prompts(input_dir: Path, split: str) -> list[str]:
     raise FileNotFoundError(f"Expected {text_path} or {jsonl_path}.")
 
 
-def _convert_split(input_dir: Path, split: str, max_samples: int) -> pd.DataFrame:
+def _convert_split(input_dir: Path, split: str, max_samples: int, *, rewrite_prompts: bool = False) -> pd.DataFrame:
     prompts = _read_prompts(input_dir, split)
     if max_samples >= 0:
         prompts = prompts[:max_samples]
 
     rows = []
     for index, prompt in enumerate(prompts):
+        user_prompt = prompt
+        if rewrite_prompts:
+            user_prompt = (
+                "Rewrite this text-to-audio-video description for a generation model. "
+                "Preserve its meaning and format the result as Revised Prompt: followed by the revised description.\n\n"
+                f"Description: {prompt}"
+            )
         rows.append(
             {
                 "data_source": "ltx2_t2av",
-                "prompt": [{"role": "user", "content": prompt}],
+                "prompt": [{"role": "user", "content": user_prompt}],
                 "negative_prompt": [{"role": "user", "content": ""}],
                 "ability": "text_to_audio_video",
                 "reward_model": {"style": "rule", "ground_truth": prompt},
@@ -64,13 +71,14 @@ def main() -> None:
     parser.add_argument("--output_dir", type=Path, required=True)
     parser.add_argument("--train_size", type=int, default=-1)
     parser.add_argument("--val_size", type=int, default=-1)
+    parser.add_argument("--rewrite_prompts", action="store_true", help="Prepare input to the DualGRPO rewriter.")
     args = parser.parse_args()
 
     input_dir = args.input_dir.expanduser()
     output_dir = args.output_dir.expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
-    train = _convert_split(input_dir, "train", args.train_size)
-    validation = _convert_split(input_dir, "test", args.val_size)
+    train = _convert_split(input_dir, "train", args.train_size, rewrite_prompts=args.rewrite_prompts)
+    validation = _convert_split(input_dir, "test", args.val_size, rewrite_prompts=args.rewrite_prompts)
     train.to_parquet(output_dir / "train.parquet", row_group_size=500)
     validation.to_parquet(output_dir / "test.parquet", row_group_size=500)
     print(f"Wrote {len(train)} training and {len(validation)} validation samples to {output_dir}")

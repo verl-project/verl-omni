@@ -129,7 +129,41 @@ bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_ar_grpo.sh \
   actor_rollout_ref.model.lora.merge=True
 ```
 
-### Environment variables
+### LTX-2.3 text-to-audio-video AR-only recipe
+
+This single-node recipe trains Gemma text-encoder LoRA with the synchronous V1 composite trainer.
+The frozen DiT generates audio and video from each rewrite. CLAP and ImageBind scores are combined
+and averaged over the two diffusion samples for each rewrite. The actor recomputes the AR PPO
+anchor while retaining the rollout log probabilities as behavior evidence. The default training
+sampling uses temperature 1, no top-k or top-p truncation, and repetition penalty 1. Validation
+uses greedy rewriting, one diffusion sample per prompt, and up to eight validation prompts.
+
+Follow the [LTX-2.3 instructions](../flowgrpo_trainer/ltx2/README.md) for the model and prompt
+splits. Build a separate set of parquet files with the rewrite instruction. The reward still
+uses the original description as its reference.
+
+```bash
+python3 examples/flowgrpo_trainer/ltx2/prepare_data.py \
+  --input_dir /path/to/t2av-prompts --output_dir /path/to/t2av-rewrite-parquet --rewrite_prompts
+```
+
+Provide local CLAP and ImageBind weights. Both scores are required. The reward workers use
+actor-pool bundles 0 and 1. The GPU count must divide the AR mini-batch of 16 and be at least two. Set the rollout tensor-parallel size to a divisor
+of the GPU count. The model and reward checkpoints must fit in the available device memory.
+
+```bash
+MODEL_PATH=/path/to/LTX-2.3-Diffusers DATA_DIR=/path/to/t2av-rewrite-parquet \
+CLAP_MODEL_PATH=/path/to/clap IMAGEBIND_MODEL_PATH=/path/to/imagebind_huge.pth \
+bash examples/dualgrpo_trainer/ltx2/run_ltx2_3_t2av_ar_lora_v1.sh
+```
+
+Set `NUM_GPUS` and `ROLLOUT_TP` for the local topology. Set `OUTPUT_DIR` for checkpoints and
+`TOTAL_TRAINING_STEPS` to change the step budget. The training sampler accepts
+`AR_TEMPERATURE` (a positive decimal), `AR_TOP_K`, `AR_TOP_P`, `AR_REPETITION_PENALTY`, and
+`AR_RESPONSE_LENGTH`.
+Append `--cfg job --resolve` to inspect the effective config without starting training.
+
+## Environment variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
