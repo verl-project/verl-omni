@@ -1,8 +1,10 @@
 # Governance
 
-Last updated: 12/22/2026
+Last updated: 12/31/2026
 
 VeRL-Omni is an open-source project. Committer status is earned through contribution, maintenance, and stewardship — not purchased or assigned by company affiliation.
+
+GitHub discussion and AI-assistance disclosure norms are in [AI collaboration](ai-collaboration.md).
 
 ## Values
 

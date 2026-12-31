@@ -50,3 +50,4 @@
 - [ ] Add / Update the documentation.
 - [ ] Add unit test(s) to [the CI workflow](https://github.com/verl-project/verl-omni/tree/main/.github/workflows) to cover the code. A GPU/NPU smoke test is not required with an integration: add one when a reviewer asks, since every registered script spends accelerator time on each smoke run. If tests are not feasible, explain why: ...
 - [ ] State whether AI assistance was used, which tool, and what it did.
+- [ ] Disclose AI-assisted comments, replies, and reviews clearly. Human-written posts stay unmarked. See the [AI collaboration](https://github.com/verl-project/verl-omni/blob/main/docs/community/ai-collaboration.md) guide.

@@ -3,6 +3,21 @@ name: "\U0001F680 Feature request"
 description: Submit a proposal/request for a new verl-omni feature
 labels: [ "Feature request" ]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        If AI helped draft this request, you may disclose that below. Human-written
+        requests need no disclosure. See
+        [AI collaboration](https://github.com/verl-project/verl-omni/blob/main/docs/community/ai-collaboration.md).
+
+  - type: textarea
+    id: ai-assistance
+    attributes:
+      label: AI assistance (optional)
+      description: If AI helped draft this request, name the tool when you know it. Leave blank if you wrote this yourself.
+    validations:
+      required: false
+
   - type: textarea
     id: feature-request
     validations:
