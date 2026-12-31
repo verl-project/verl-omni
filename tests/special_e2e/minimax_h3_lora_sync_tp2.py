@@ -35,7 +35,7 @@ from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3P
 from vllm_omni.lora.manager import DiffusionLoRAManager
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import MiniMaxH3RolloutWeightSyncMixin
-from verl_omni.utils.vllm_omni import OmniTensorLoRARequest, VLLMOmniHijack
+from verl_omni.workers.rollout.vllm.utils.omni import OmniTensorLoRARequest, VLLMOmniHijack
 
 _TINY_H3 = {
     "num_attention_heads": 4,

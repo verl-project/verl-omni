@@ -277,7 +277,7 @@ class DiffusionSingleTurnAgentLoop(AgentLoopBase):
 
         artifacts = getattr(output, "artifacts", None)
         if artifacts:
-            from verl_omni.pipelines.rollout_media import artifact_fields
+            from verl_omni.protocol.rollout_media import artifact_fields
 
             fields = artifact_fields(artifacts, output.primary_artifact, output.preview_artifact)
             collisions = fields.keys() & output.extra_fields.keys()

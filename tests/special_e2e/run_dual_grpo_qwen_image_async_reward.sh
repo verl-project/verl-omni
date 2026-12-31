@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# DualGRPO async-reward e2e smoke (minimal runtime), composite agent loop.
+# DualGRPO e2e smoke (minimal runtime) on the v1 trainer
+# (main_diffusion_v1, sync + TransferQueue), composite agent loop.
 #
 # Exercises:
 #   dummy parquet -> composite_single_turn_agent (AR rewrite + DiT images) ->
-#   streaming MultiVisualRewardManager on a dedicated reward pool ->
-#   AR reward/ar aggregation inside the agent loop -> FlowGRPO LoRA update.
+#   MultiVisualRewardManager (named reward.models.ocr) on a dedicated reward pool ->
+#   AR reward/ar aggregation in the trainer -> FlowGRPO LoRA update.
 #
-# GPU layout (async reward needs a reward pool separate from actor/rollout):
+# GPU layout (dedicated reward pool separate from actor/rollout):
 #   - NUM_GPUS_ACTOR:  colocated actor + rollout
-#   - NUM_GPUS_REWARD: UnifiedReward stand-in (tiny Qwen3-VL) via vLLM
+#   - NUM_GPUS_REWARD: OCR GenRM stand-in (tiny Qwen3-VL) via vLLM
 #
 # Requires: vllm-omni, diffusers>=0.43.0,
 #   tiny Qwen-Image at ~/models/tiny-random/Qwen-Image
@@ -19,7 +20,6 @@
 # Usage:
 #     CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
 #     bash tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh
-# Note: it is not added into GPU CI list since FA2 is not supported.
 
 set -euo pipefail
 
@@ -38,7 +38,7 @@ TOKENIZER_PATH=${TOKENIZER_PATH:-${MODEL_PATH}/tokenizer}
 REWARD_MODEL_PATH=${REWARD_MODEL_PATH:-${HOME}/models/tiny-random/qwen3-vl}
 REWARD_TP=${REWARD_TP:-1}
 ROLLOUT_TP=${ROLLOUT_TP:-1}
-DATA_DIR=${DATA_DIR:-${HOME}/data/dummy_dualgrpo_async_reward}
+DATA_DIR=${DATA_DIR:-${HOME}/data/dummy_dualgrpo}
 dummy_train_path=${TRAIN_FILES:-${DATA_DIR}/train.parquet}
 dummy_test_path=${VAL_FILES:-${DATA_DIR}/test.parquet}
 TOTAL_TRAIN_STEPS=${TOTAL_TRAIN_STEPS:-1}
@@ -53,7 +53,7 @@ export VLLM_USE_FLASHINFER_SAMPLER=0
 # Use exit-code checks only — importing verl/vllm may print INFO lines on stdout.
 ATTN_BACKEND=_flash_3_varlen_hub
 ROLLOUT_ATTN_BACKEND=FLASH_ATTN
-if ! python3 -c 'from verl_omni.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
+if ! python3 -c 'from verl_omni.trainer.utils.diffusion_attention import fa_available; raise SystemExit(0 if fa_available() else 1)' >/dev/null 2>&1; then
     ATTN_BACKEND=native
     ROLLOUT_ATTN_BACKEND=TORCH_SDPA
 fi
@@ -79,9 +79,12 @@ python3 tests/special_e2e/create_dummy_diffusion_data.py \
     --train_size "${synthetic_train_size}" \
     --val_size 4
 
-python3 -m verl_omni.trainer.main_diffusion \
-    trainer.use_v1=false \
+python3 -m verl_omni.trainer.main_diffusion_v1 \
+    trainer.use_v1=true \
+    trainer.v1.trainer_mode=sync \
+    trainer.v1.sampler.drop_incomplete_groups=True \
     algorithm.adv_estimator=flow_grpo \
+    algorithm.trainer_type=composite_policy_gradient \
     data.train_files="${dummy_train_path}" \
     data.val_files="${dummy_test_path}" \
     data.train_batch_size=${train_batch_size} \
@@ -90,7 +93,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.model.path="${MODEL_PATH}" \
     actor_rollout_ref.model.tokenizer_path="${TOKENIZER_PATH}" \
     actor_rollout_ref.model.algorithm=dual_grpo \
-    algorithm.trainer_type=composite_policy_gradient \
     actor_rollout_ref.model.train_ar=True \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.attn_backend=${ATTN_BACKEND} \
@@ -118,7 +120,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.m=${rollout_m} \
     actor_rollout_ref.rollout.n=${rollout_n} \
     actor_rollout_ref.rollout.agent.num_workers=1 \
-    +actor_rollout_ref.rollout.agent.agent_loop_manager_class=verl_omni.agent_loop.composite_agent_loop.CompositeAgentLoopManager \
     actor_rollout_ref.rollout.agent.default_agent_loop=composite_single_turn_agent \
     actor_rollout_ref.rollout.ar.response_length=32 \
     actor_rollout_ref.rollout.load_format=safetensors \
@@ -138,31 +139,34 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.step_execution=False \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${micro_bsz_per_gpu} \
     reward.num_workers=$((NUM_GPUS_REWARD / REWARD_TP)) \
-    reward.reward_model.enable=True \
+    reward.reward_model.enable=False \
     reward.reward_model.enable_resource_pool=True \
-    reward.reward_model.model_path="${REWARD_MODEL_PATH}" \
     reward.reward_model.nnodes=1 \
     reward.reward_model.n_gpus_per_node=${NUM_GPUS_REWARD} \
-    reward.reward_model.rollout.name=${REWARD_ENGINE} \
-    reward.reward_model.rollout.tensor_model_parallel_size=${REWARD_TP} \
-    reward.reward_model.rollout.gpu_memory_utilization=0.4 \
-    reward.reward_model.rollout.free_cache_engine=False \
-    reward.reward_model.rollout.enforce_eager=True \
-    reward.reward_model.rollout.prompt_length=${max_prompt_length} \
-    reward.reward_model.rollout.response_length=32 \
-    reward.custom_reward_function.path=pkg://verl_omni.reward_loop.reward_manager.multi \
-    reward.custom_reward_function.name=_multi_reward_placeholder \
     reward.reward_manager.name=MultiVisualRewardManager \
     reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
+    +reward.models.ocr.backend=engine \
+    +reward.models.ocr.offload=False \
+    +reward.models.ocr.model_path="${REWARD_MODEL_PATH}" \
+    +reward.models.ocr.nnodes=1 \
+    +reward.models.ocr.n_gpus_per_node=${NUM_GPUS_REWARD} \
+    +reward.models.ocr.rollout.name=${REWARD_ENGINE} \
+    +reward.models.ocr.rollout.tensor_model_parallel_size=${REWARD_TP} \
+    +reward.models.ocr.rollout.gpu_memory_utilization=0.4 \
+    +reward.models.ocr.rollout.enforce_eager=True \
+    +reward.models.ocr.rollout.prompt_length=${max_prompt_length} \
+    +reward.models.ocr.rollout.response_length=32 \
     "+reward.reward_functions.ar.path=pkg://verl_omni.utils.reward_score.jpeg_compressibility" \
     '+reward.reward_functions.ar.name=compute_score' \
     '+reward.reward_functions.ar.weight=0.0' \
     "+reward.reward_functions.dit.path=pkg://verl_omni.utils.reward_score.genrm_ocr" \
     '+reward.reward_functions.dit.name=compute_score_ocr' \
+    '+reward.reward_functions.dit.model=ocr' \
     '+reward.reward_functions.dit.weight=1.0' \
+    '+reward.reward_functions.dit.use_rollout_sampling_params=True' \
     trainer.logger=console \
     trainer.project_name=verl-test \
-    trainer.experiment_name=dualgrpo-qwen-image-async-reward-e2e \
+    trainer.experiment_name=dualgrpo-qwen-image-e2e \
     trainer.log_val_generations=0 \
     trainer.n_gpus_per_node=${NUM_GPUS_ACTOR} \
     trainer.nnodes=1 \
@@ -173,4 +177,4 @@ python3 -m verl_omni.trainer.main_diffusion \
     trainer.total_training_steps=${TOTAL_TRAIN_STEPS} \
     "$@"
 
-echo "DualGRPO async-reward e2e test passed (training completed successfully)."
+echo "DualGRPO e2e test passed (training completed successfully)."

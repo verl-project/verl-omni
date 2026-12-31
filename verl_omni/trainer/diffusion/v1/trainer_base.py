@@ -58,7 +58,7 @@ from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.composite_agent_loop_tq import composite_ar_partition, composite_ar_row_keys
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     MediaArtifact,
     previews_from_batch,
     resolve_batch_media_kind,
@@ -104,17 +104,17 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
-from verl_omni.trainer.perf_profiler_trigger import (
+from verl_omni.trainer.utils.perf_profiler_trigger import (
     PerfProfilerTriggerController,
     ProfileWindowMixin,
     build_perf_profiler_controller,
 )
-from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
-from verl_omni.utils.config import resolve_lora_config, validate_composite_v1_config, validate_seed_groups
-from verl_omni.utils.determinism import determinism_generator
-from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
-from verl_omni.utils.tracking import batch_items, validate_audio_batch
+from verl_omni.trainer.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
+from verl_omni.trainer.utils.training_watchdog import build_training_watchdog, report_training_watchdog
+from verl_omni.utils.distributed.determinism import determinism_generator
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.logger.tracking import batch_items, validate_audio_batch
+from verl_omni.utils.misc.config import resolve_lora_config, validate_composite_v1_config, validate_seed_groups
 from verl_omni.workers.config import DiffusionTDMConfig
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_CACHE_SCOPE,
@@ -1120,7 +1120,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
         from verl.utils import hf_processor, hf_tokenizer
 
-        from verl_omni.utils.fs import resolve_model_local_dir
+        from verl_omni.utils.misc.fs import resolve_model_local_dir
 
         local_path = resolve_model_local_dir(
             self.config.actor_rollout_ref.model.path,
@@ -1933,7 +1933,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     @annotate_stage("old_log_prob")
     def _compute_ar_old_log_prob(self, batch: DataProto) -> DataProto:
         """Recompute AR token log-probs. This infer call advances the composite stage."""
-        from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
+        from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
 
         batch_td = batch.to_tensordict()
         batch_td = left_right_2_no_padding(batch_td)
@@ -1957,7 +1957,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     @annotate_stage("actor_update")
     def _update_ar_actor(self, batch: DataProto) -> DataProto:
         """Update the AR policy. Mini-batches cover ``ppo_mini_batch_size * rollout.m`` traces."""
-        from verl.workers.utils.padding import left_right_2_no_padding
+        from verl.utils.tensor.padding import left_right_2_no_padding
 
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
@@ -2464,12 +2464,12 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
 
         ar_logger = self.config.trainer.logger.copy()
         if "wandb" in ar_logger:
-            from verl_omni.utils.tracking import log_ar_generations_to_wandb
+            from verl_omni.utils.logger.tracking import log_ar_generations_to_wandb
 
             ar_logger.remove("wandb")
             log_ar_generations_to_wandb(self.validation_generations_logger, samples, self.global_steps)
         if "swanlab" in ar_logger:
-            from verl_omni.utils.tracking import log_ar_generations_to_swanlab
+            from verl_omni.utils.logger.tracking import log_ar_generations_to_swanlab
 
             ar_logger.remove("swanlab")
             log_ar_generations_to_swanlab(self.validation_generations_logger, samples, self.global_steps)

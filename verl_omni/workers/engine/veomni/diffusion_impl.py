@@ -48,8 +48,7 @@ from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointMana
 from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.pipelines.utils import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import (
     DiffusionModelConfig,
     VeOmniDiffusionEngineConfig,
@@ -57,6 +56,7 @@ from verl_omni.workers.config import (
 )
 from verl_omni.workers.engine.diffusion_loss_inputs import prepare_ppo_loss_data
 from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert_lora, _validate_veomni_lora_support
+from verl_omni.workers.utils.diffusion import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

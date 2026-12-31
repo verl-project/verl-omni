@@ -40,9 +40,9 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     offload_fsdp_model_to_cpu,
 )
 
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.fsdp_utils import apply_fsdp2
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import OmniModelConfig
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.engine.lora_adapter_mixin import (
     LoRAAdapterMixin,
     apply_lora_dtype,

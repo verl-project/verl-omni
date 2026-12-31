@@ -7,6 +7,17 @@ body:
     attributes:
       value: |
         Thanks for taking the time to fill out this bug report! 🤗
+        If AI helped draft this issue, you may disclose that below. Human-written
+        reports need no disclosure. See
+        [AI collaboration](https://github.com/verl-project/verl-omni/blob/main/docs/community/ai-collaboration.md).
+
+  - type: textarea
+    id: ai-assistance
+    attributes:
+      label: AI assistance (optional)
+      description: If AI helped draft this issue, name the tool when you know it. Leave blank if you wrote this yourself.
+    validations:
+      required: false
 
   - type: textarea
     id: system-info

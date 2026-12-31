@@ -1,7 +1,7 @@
 (flowgrpo_quickstart)=
 # Quickstart: FlowGRPO training on OCR dataset
 
-Last updated: 09/21/2026
+Last updated: 12/27/2026
 
 Post-train a diffusion image generation model with FlowGRPO.
 
@@ -156,7 +156,7 @@ If rollout OOM persists after increasing `ROLLOUT_TP`, reduce memory-heavy rollo
 
 | Error | Fix | What it changes |
 | --- | --- | --- |
-| `Attention backend mismatch` | Pair backends: FA3 actor with `FLASH_ATTN_3_HUB` (or `FLASH_ATTN` / `FLASH_ATTN_HUB`); native/`_native_npu` with `TORCH_SDPA` | Actor `attn_backend=_flash_3_varlen_hub` must use a FA rollout backend. Default is `FLASH_ATTN_3_HUB` for kernels FA3 train/rollout consistency. Missing FA3 deps fail fast; install them or switch to native/`TORCH_SDPA` explicitly. |
+| `Attention backend mismatch` | Pair backends: FA3 actor with `FLASH_ATTN_3_HUB` (or `FLASH_ATTN` / `FLASH_ATTN_HUB`); native/`_native_npu` with `TORCH_SDPA`; `_native_cudnn` with `CUDNN_ATTN` | Actor `attn_backend=_flash_3_varlen_hub` must use a FA rollout backend. Default is `FLASH_ATTN_3_HUB` for kernels FA3 train/rollout consistency. Missing FA3 deps fail fast; install them or switch to native/`TORCH_SDPA` explicitly. |
 
 ## Wandb logging
 

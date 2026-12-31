@@ -432,7 +432,7 @@ def test_runtime_transcript_binds_tool_results_and_excludes_fewshot(with_ids):
 
 def _hermes_rollout_messages(*, with_ids: bool = False) -> list[dict]:
     """Messages as ``ToolAgentLoop`` records a reflect rollout under the Hermes parser."""
-    from verl_omni.utils.agentic_image_judge_parse import format_judge_observation
+    from verl_omni.utils.agentic.agentic_image_judge_parse import format_judge_observation
 
     judge_text, _ = format_judge_observation(
         image_path="/tmp/x.png",

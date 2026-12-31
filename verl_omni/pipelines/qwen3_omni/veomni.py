@@ -187,7 +187,7 @@ def setup_backend(model_config, engine_config) -> None:
         raise NotImplementedError("Qwen3-Omni Thinker with VeOmni requires ulysses_parallel_size=1.")
     if not model_config.use_remove_padding:
         raise NotImplementedError("Qwen3-Omni Thinker with VeOmni requires use_remove_padding=True.")
-    from verl_omni.utils.config import resolve_lora_config
+    from verl_omni.utils.misc.config import resolve_lora_config
 
     # A resolver ValueError means LoRA was requested in some spelling; its flat-key
     # hint is a dead end where the flat key is refused too.

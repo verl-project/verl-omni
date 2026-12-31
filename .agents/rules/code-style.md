@@ -127,9 +127,10 @@ Name local values for what they hold — `noisy_latents`, `prompt_embeds`,
 
 ## Device handling
 
-**Avoid hardcoded `.cuda` / `"cuda"` / `"nccl"`; use the device API from
-`verl.utils.device`** — `get_device_name`, `is_cuda_available`, `is_npu_available`
-are the ones already imported across this tree (upstream verl, not a local module).
+**Avoid hardcoded `.cuda` / `"cuda"` / `"nccl"`; use verl's device API** (search for
+`def get_device_name` under `verl/utils/`) — `get_device_name`, `is_cuda_available`,
+`is_npu_available` are the ones already imported across this tree (upstream verl, not a
+local module).
 
 `check-device-api-usage` gates this over all of `verl_omni/`, but it is a plain
 substring grep on file contents, so it also flags docstrings, comments, and

@@ -28,7 +28,7 @@ from tensordict import NonTensorData, TensorDict
 from verl.protocol import DataProto
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ, DiffusionAgentLoopWorkerTQ
-from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopWorker
 from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1

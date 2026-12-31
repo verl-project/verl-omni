@@ -67,7 +67,7 @@ def _get_batching_state() -> _BatchingState:
 
 def _get_audio(extra_info: dict) -> tuple[torch.Tensor, int]:
     if "media_artifacts" not in extra_info and extra_info.get("audio") is None:
-        from verl_omni.pipelines.rollout_media import ArtifactContractError
+        from verl_omni.protocol.rollout_media import ArtifactContractError
 
         raise ArtifactContractError("CLAP decoded audio is absent; provide named or legacy decoded audio")
     info = dict(extra_info)

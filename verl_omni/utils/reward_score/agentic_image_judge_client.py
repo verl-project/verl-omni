@@ -24,8 +24,8 @@ import base64
 import logging
 from pathlib import Path
 
+from verl_omni.utils.agentic.agentic_image_judge_parse import build_judge_prompt, parse_judge_json
 from verl_omni.utils.agentic.vllm_chat import post_vllm_chat
-from verl_omni.utils.agentic_image_judge_parse import build_judge_prompt, parse_judge_json
 
 logger = logging.getLogger(__name__)
 

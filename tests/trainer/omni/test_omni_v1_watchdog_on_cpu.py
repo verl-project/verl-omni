@@ -33,7 +33,13 @@ def _config(*options, config_name="omni_trainer"):
 
 @pytest.fixture
 def parent():
-    with patch.multiple(PPOTrainer, __init__=Mock(return_value=None), _compute_metrics=Mock()):
+    def init(trainer, config):
+        trainer.config = config
+
+    with (
+        patch.object(PPOTrainer, "__init__", autospec=True, side_effect=init),
+        patch.object(PPOTrainer, "_compute_metrics"),
+    ):
         yield PPOTrainer
 
 
@@ -42,7 +48,7 @@ def config_name(request):
     return request.param
 
 
-@patch("verl_omni.trainer.training_watchdog.TrainingWatchdog")
+@patch("verl_omni.trainer.utils.training_watchdog.TrainingWatchdog")
 def test_defaults_disabled_and_invalid_enabled(constructor, parent, config_name):
     config = _config(config_name=config_name)
     cfg = config.trainer.v1.watchdog
@@ -50,7 +56,7 @@ def test_defaults_disabled_and_invalid_enabled(constructor, parent, config_name)
     assert "enable_reward_zero_grad" not in cfg and "enable_ratio_out_of_bounds" not in cfg
     metric_data, metrics = {}, {"actor/grad_norm": 1.0}
     trainer = OmniPPOTrainerSync(config)
-    parent.__init__.assert_called_once_with(config)
+    parent.__init__.assert_called_once_with(trainer, config)
     trainer._compute_metrics(None, metric_data, metrics, {}, 7, 1)
     parent._compute_metrics.assert_called_once_with(None, metric_data, metrics, {}, 7, 1)
     assert trainer._training_watchdog is None and metrics == {"actor/grad_norm": 1.0}
@@ -89,7 +95,7 @@ def test_nonfinite_grad_fires_after_super_compute_metrics(parent, caplog, config
     ],
 )
 def test_staleness_and_fit_reset(parent, caplog, monkeypatch, trainer_cls, base):
-    monkeypatch.setattr(PPOTrainerSeparateAsync, "__init__", Mock(return_value=None))
+    monkeypatch.setattr(PPOTrainerSeparateAsync, "__init__", parent.__init__)
     monkeypatch.setattr(base, "on_train_begin", Mock())
     trainer = trainer_cls(_config("enabled=true", "max_staleness=2", "warmup_steps=1", "window_size=1"))
     for start in (1, 100):

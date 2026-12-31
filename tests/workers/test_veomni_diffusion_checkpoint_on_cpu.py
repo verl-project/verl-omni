@@ -32,7 +32,7 @@ from verl.trainer.config import CheckpointConfig
 
 from tests.workers.veomni_lora_helpers import make_veomni_engine
 from verl_omni.model_merger import ModelMergerConfig, merge_model
-from verl_omni.utils.fsdp_utils import export_fsdp_lora_adapter
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import export_fsdp_lora_adapter
 
 
 @pytest.fixture(autouse=True)

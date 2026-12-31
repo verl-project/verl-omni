@@ -33,7 +33,7 @@ from verl_omni.pipelines.diffusion_rollout_output import (
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.qwen_image_flow_grpo.common import QwenImageLoRAMixin
 from verl_omni.pipelines.request_batch import requested_outputs_for_batch
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 install_rollout_postprocessor(pipeline_qwen_image_21, "get_qwen_image_21_post_process_func")
 

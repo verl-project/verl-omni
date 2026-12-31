@@ -80,7 +80,7 @@ async def test_preference_mix_rejects_zero_pickscore_divisor() -> None:
 
 @pytest.mark.asyncio
 async def test_preference_mix_rejects_undeclared_media() -> None:
-    from verl_omni.pipelines.rollout_media import ArtifactContractError
+    from verl_omni.protocol.rollout_media import ArtifactContractError
 
     with pytest.raises(ArtifactContractError):
         await compute_score_preference_mix(
