@@ -175,8 +175,10 @@ The duplex interface (`verl_omni/pipelines/model_base.py`):
 - **`duplex_session_config(model_path, instructions)`** — the `open_session`
   fields the adapter owns. The driver owns `action_capture`, `seed`,
   `temperature` and `extra_body.auto_response`; everything else the adapter
-  returns — `modalities` included — rides through to admission, and a nested
-  `extra_body` merges key-wise, so plugin keys survive. Omit `modalities` to
+  returns — `modalities` included — rides through to admission, except a
+  non-`None` run-spec `top_p` or `top_k`, which replaces the adapter's value
+  before admission; a nested `extra_body` merges key-wise, so plugin keys
+  survive. Omit `modalities` to
   let the deployment's default output modalities apply; a text-only duplex
   deployment (a single Thinker stage) names `["text"]`, and passes the
   reference clip explicitly as `ref_audio` (a WAV data URL) when the replay
