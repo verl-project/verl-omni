@@ -2,6 +2,8 @@
 
 set -euo pipefail
 
+NPU_SMOKE_CALLER_SCRIPT="${BASH_SOURCE[1]:-}"
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -93,6 +95,64 @@ declare -a TEST_RESULTS=()
 declare -a TEST_DURATIONS=()
 declare -a TEST_LOG_FILES=()
 
+# Measured seconds per test id from the green shard summaries.
+# Measured seconds per case id (green shard summaries); ids without a row use the median.
+declare -A NPU_SMOKE_TEST_WEIGHTS=(
+    [0]=172 [3]=156 [4]=434 [5]=256 [6]=244 [7]=375 [11]=79 [12]=405 [13]=166 [14]=54
+    [15]=109 [16]=37 [17]=417 [28]=173 [30]=38
+    [18]=626 [19]=415 [20]=455 [21]=413 [22]=469 [23]=410 [24]=551 [29]=631
+)
+declare -a NPU_SMOKE_REGISTERED_IDS=()
+declare -A NPU_SMOKE_SHARD_OF=()
+NPU_SMOKE_PARTITIONED=0
+
+npu_smoke_assign_shards() {
+    [[ -n "${NPU_SMOKE_SHARD_INDEX:-}" && -n "${NPU_SMOKE_CALLER_SCRIPT}" && -r "${NPU_SMOKE_CALLER_SCRIPT}" ]] || return 0
+    local id
+    while read -r id; do
+        NPU_SMOKE_REGISTERED_IDS+=("${id}")
+    done < <(awk '/^run_test [0-9]+ / {print $2}' "${NPU_SMOKE_CALLER_SCRIPT}")
+    [[ ${#NPU_SMOKE_REGISTERED_IDS[@]} -gt 0 ]] || return 0
+
+    local -a sorted_weights=()
+    mapfile -t sorted_weights < <(printf '%s\n' "${NPU_SMOKE_TEST_WEIGHTS[@]}" | sort -n)
+    local default_weight="${sorted_weights[$(( ${#sorted_weights[@]} / 2 ))]}"
+    local total0=0 total1=0
+    local -a remaining=()
+    for id in "${NPU_SMOKE_REGISTERED_IDS[@]}"; do
+        if [[ "${id}" == 29 ]]; then
+            NPU_SMOKE_SHARD_OF[29]=1
+            total1=$((total1 + NPU_SMOKE_TEST_WEIGHTS[29]))
+        else
+            remaining+=("${id}")
+        fi
+    done
+    local weight
+    while read -r weight id; do
+        if (( total0 <= total1 )); then
+            NPU_SMOKE_SHARD_OF[${id}]=0
+            total0=$((total0 + weight))
+        else
+            NPU_SMOKE_SHARD_OF[${id}]=1
+            total1=$((total1 + weight))
+        fi
+    done < <(for id in "${remaining[@]}"; do
+        printf '%s %s\n' "${NPU_SMOKE_TEST_WEIGHTS[$id]:-${default_weight}}" "${id}"
+    done | sort -k1,1nr -k2,2n)
+    NPU_SMOKE_PARTITIONED=1
+}
+
+npu_smoke_shard_of() {
+    local id="$1"
+    if [[ "${NPU_SMOKE_PARTITIONED}" == 1 && -v "NPU_SMOKE_SHARD_OF[$id]" ]]; then
+        echo "${NPU_SMOKE_SHARD_OF[$id]}"
+    else
+        echo "$(( id % 2 ))"
+    fi
+}
+
+npu_smoke_assign_shards
+
 cleanup_runtime() {
     if [[ "${NPU_SMOKE_SKIP_GLOBAL_CLEANUP:-0}" == 1 ]]; then
         return
@@ -114,7 +174,7 @@ run_test() {
     shift 2
     local logfile="${LOG_DIR}/test_${id}.log"
 
-    if [[ -n "${NPU_SMOKE_SHARD_INDEX:-}" ]] && (( id % 2 != NPU_SMOKE_SHARD_INDEX )); then
+    if [[ -n "${NPU_SMOKE_SHARD_INDEX:-}" ]] && [[ "$(npu_smoke_shard_of "${id}")" != "${NPU_SMOKE_SHARD_INDEX}" ]]; then
         log "[${id}] Assigned to the other NPU smoke shard."
         return 0
     fi
@@ -191,13 +251,29 @@ print_summary() {
 trap cleanup_runtime EXIT
 
 print_header() {
+    local shard_ids="all"
+    if [[ -n "${NPU_SMOKE_SHARD_INDEX:-}" ]]; then
+        if [[ ${#NPU_SMOKE_REGISTERED_IDS[@]} -eq 0 ]]; then
+            shard_ids="per group"
+        else
+            shard_ids=""
+            local id
+            for id in "${NPU_SMOKE_REGISTERED_IDS[@]}"; do
+                if [[ "$(npu_smoke_shard_of "${id}")" == "${NPU_SMOKE_SHARD_INDEX}" ]]; then
+                    shard_ids+="${shard_ids:+ }${id}"
+                fi
+            done
+            shard_ids="${shard_ids:-none}"
+        fi
+    fi
     sep
     echo "  verl-omni NPU Smoke Test: ${NPU_SMOKE_GROUP}"
     echo "  Date      : $(date '+%Y-%m-%d %H:%M:%S')"
     echo "  Repo root : ${REPO_ROOT}"
     echo "  Log dir   : ${LOG_DIR}"
     echo "  NUM_NPUS  : ${NUM_NPUS}"
-    echo "  Shard     : ${NPU_SMOKE_SHARD_INDEX:-all} (even IDs: 0; odd IDs: 1)"
+    echo "  Shard     : ${NPU_SMOKE_SHARD_INDEX:-all}"
+    echo "  Shard ids : ${shard_ids}"
     echo "  ASCEND_RT_VISIBLE_DEVICES : ${ASCEND_RT_VISIBLE_DEVICES}"
     sep
 }

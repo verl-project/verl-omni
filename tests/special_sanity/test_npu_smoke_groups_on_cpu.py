@@ -301,6 +301,57 @@ def test_two_shards_execute_every_registered_case_exactly_once(shell_runtime, gr
     assert selections[0] | selections[1] == registered
 
 
+def _probe_script(scripts, name, ids):
+    path = scripts / name
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'source "$(dirname "${BASH_SOURCE[0]}")/lib_npu_smoke.sh"',
+        "print_header",
+        "exit 0",
+        *(f'run_test {case_id} "case {case_id}"' for case_id in ids),
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _probe_shard_ids(shell_runtime, group, probe, index):
+    _, _, _, env = shell_runtime
+    result = subprocess.run(
+        [shutil.which("bash"), str(probe)],
+        env=dict(env, NPU_SMOKE_GROUP=group, NPU_SMOKE_SHARD_INDEX=str(index)),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    match = re.search(r"Shard ids : (.+)", result.stdout)
+    assert match, result.stdout
+    return set() if match.group(1) == "none" else {int(value) for value in match.group(1).split()}
+
+
+@pytest.mark.parametrize("group", ["core", "e2e"])
+def test_weighted_partition_is_disjoint_complete_and_pins_qwen3_tts(shell_runtime, group):
+    """The measured-seconds partition covers every real id and keeps id 29 on shard 1."""
+    _, scripts, _, _ = shell_runtime
+    script = scripts / f"run_npu_smoke_{group}.sh"
+    registered = [int(value) for value in re.findall(r"^run_test (\d+) ", script.read_text(), re.M)]
+    probe = _probe_script(scripts, f"probe_{group}.sh", registered)
+    shards = {index: _probe_shard_ids(shell_runtime, group, probe, index) for index in (0, 1)}
+    assert not shards[0] & shards[1]
+    assert shards[0] | shards[1] == set(registered)
+    if 29 in registered:
+        assert 29 in shards[1]
+
+
+def test_weighted_partition_assigns_unknown_id_to_a_single_shard(shell_runtime):
+    """An unmeasured id receives the default weight and lands on exactly one shard."""
+    _, scripts, _, _ = shell_runtime
+    probe = _probe_script(scripts, "probe_unknown.sh", [99])
+    placements = [99 in _probe_shard_ids(shell_runtime, "fixture", probe, index) for index in (0, 1)]
+    assert sum(placements) == 1
+
+
 @pytest.mark.parametrize("shard", ["-1", "2", "bad", "00"])
 def test_invalid_shard_never_cleans_or_launches_devices(shell_runtime, shard):
     """Reject malformed selection before any process cleanup can run."""

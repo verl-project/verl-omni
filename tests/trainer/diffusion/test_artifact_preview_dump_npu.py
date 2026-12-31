@@ -13,9 +13,8 @@
 # limitations under the License.
 """Ascend port of the decoded-preview/native-latent pairing regression.
 
-Mirrors ``test_artifact_preview_dump.py`` (GPU diffusion E2E ID 11 part 1)
-with NPU device placement; the dump helper and pixel assertions are the
-CPU-module originals.
+Mirrors ``test_artifact_preview_dump_on_cpu.py`` with NPU device placement;
+the dump helper and pixel assertions are the CPU-module originals.
 """
 
 import pytest

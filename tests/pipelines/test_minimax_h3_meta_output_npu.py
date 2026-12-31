@@ -13,9 +13,9 @@
 # limitations under the License.
 """Ascend port of the H3 offload-placeholder regression with device tensors.
 
-Mirrors ``test_minimax_h3_meta_output.py`` (GPU diffusion E2E ID 11 part 2)
-with NPU device placement; the rollout-output fixture and value assertions
-are the CPU-module originals.
+Mirrors ``test_minimax_h3_meta_output.py`` (GPU core ID 12) with NPU device
+placement; the rollout-output fixture and value assertions are the CPU-module
+originals.
 """
 
 import pytest
