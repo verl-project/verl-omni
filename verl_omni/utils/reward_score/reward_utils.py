@@ -64,7 +64,7 @@ def audio_info_from_batch(extra_info: dict | None, batch, *, scorer: str) -> dic
 def get_audio(extra_info: dict, *, audio_layout: str | None = None) -> tuple[torch.Tensor, int]:
     """Normalize decoded audio to CPU mono samples and return its source rate."""
     if "media_artifacts" in extra_info:
-        from verl_omni.pipelines.rollout_media import ArtifactContractError, select_artifact
+        from verl_omni.protocol.rollout_media import ArtifactContractError, select_artifact
 
         artifact = select_artifact(
             extra_info["media_artifacts"], name="audio", modality="audio", representation="decoded"
@@ -151,7 +151,7 @@ def normalize_video_tensor(video: torch.Tensor) -> torch.Tensor:
 
 def visual_reward_frames(solution_image, extra_info: dict, frame_interval: int = 1) -> torch.Tensor:
     """Select decoded visual media and return NCHW frames using declared modality, never rank."""
-    from verl_omni.pipelines.rollout_media import PREVIEW_ARTIFACT, ArtifactContractError, MediaArtifact, MediaSpec
+    from verl_omni.protocol.rollout_media import PREVIEW_ARTIFACT, ArtifactContractError, MediaArtifact, MediaSpec
 
     if isinstance(frame_interval, bool) or not isinstance(frame_interval, int) or frame_interval < 1:
         raise ValueError("frame_interval must be a positive integer")
@@ -185,7 +185,7 @@ def visual_reward_frames(solution_image, extra_info: dict, frame_interval: int =
 
 def image_tensor_to_pil(image: torch.Tensor, alpha_background: tuple[int, int, int] | None = None) -> Image.Image:
     """Convert canonical uint8 CHW pixels to RGB, optionally compositing alpha."""
-    from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+    from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
 
     MediaArtifact(MediaSpec("image", "decoded", "CHW"), image).validate(context="PIL conversion", name="image")
     array = image.detach().permute(1, 2, 0).cpu().numpy()
@@ -203,7 +203,7 @@ def video_reward_tensor(solution_image, extra_info: dict, fps: float) -> torch.T
     """Select a named decoded video, checking its FPS against scorer configuration."""
     if "media_artifacts" not in extra_info:
         return solution_image
-    from verl_omni.pipelines.rollout_media import ArtifactContractError, select_artifact
+    from verl_omni.protocol.rollout_media import ArtifactContractError, select_artifact
 
     artifact = select_artifact(
         extra_info["media_artifacts"],

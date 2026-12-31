@@ -37,7 +37,7 @@ from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.utils.duplex.records import ACTION_REEMIT
 from verl_omni.utils.duplex.replay_payload import DUPLEX_REPLAY_KEY, DuplexRefAudio, DuplexReplay, DuplexUnitLayout
 from verl_omni.utils.duplex.trajectory import trajectory_audio_intervals
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import DuplexEpisodeError
+from verl_omni.workers.rollout.vllm.duplex_strategy import DuplexEpisodeError
 
 SAMPLE_RATE_HZ = 8000
 UNIT_SAMPLES = 8000

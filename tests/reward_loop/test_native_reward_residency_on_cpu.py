@@ -21,12 +21,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.reward_loop import reward_model_executor as executor_module
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopWorker
 from verl_omni.reward_loop.reward_model import MultiRewardModelManager, NativeManagedRewardModel
 from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor, ScorerMicrobatcher
-from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.misc.asyncio_utils import await_owned
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.workers.config.reward import RewardModelSpec
 

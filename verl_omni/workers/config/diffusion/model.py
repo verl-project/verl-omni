@@ -26,8 +26,8 @@ from verl.utils.misc.fs import copy_to_local, exists
 from verl.utils.misc.import_utils import import_external_libs
 from verl.workers.config.model import MtpConfig
 
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.fs import resolve_model_local_dir
+from verl_omni.utils.misc.config import resolve_lora_config
+from verl_omni.utils.misc.fs import resolve_model_local_dir
 
 from .rollout import DiffusionPipelineConfig, DiffusionRolloutAlgoConfig
 
@@ -249,7 +249,7 @@ class DiffusionModelConfig(BaseConfig):
 
         import_external_libs(self.external_lib)
 
-        valid_backends = {"native", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}
+        valid_backends = {"native", "_native_cudnn", "_native_npu", "flash_varlen_hub", "_flash_3_varlen_hub"}
         if self.attn_backend not in valid_backends:
             raise ValueError(f"Invalid attn_backend: {self.attn_backend}. Must be one of {sorted(valid_backends)}")
 

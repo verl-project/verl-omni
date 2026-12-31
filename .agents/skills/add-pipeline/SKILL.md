@@ -81,7 +81,7 @@ Every guide ends in a `- [ ]` checklist — work it item by item; between them t
 checklists cover what is most often missed: the star-import in `verl_omni/pipelines/__init__.py`
 (without it the adapter is invisible and nothing errors at import time), mirroring a
 new pipeline config field in **both** `diffusion_rollout.yaml` and
-`diffusion_model.yaml`, and, when a reviewer asks for it, wiring a smoke test into `tests/gpu_smoke/`.
+`diffusion_model.yaml`, and, when a reviewer asks for it, wiring a smoke test into `tests/gpu_smoke/`. Which tests the integration owes on each device, and when a smoke is warranted: [testing_a_new_model.md](../../../docs/contributing/testing_a_new_model.md).
 
 ## Step 3 — When the run is wrong rather than broken
 
@@ -91,7 +91,7 @@ Check it before debugging a reward curve that trains but diverges from diffusers
 
 ## Step 4 — Test, then open the PR
 
-Adapter-boundary CPU tests: [run-cpu-tests](../run-cpu-tests/SKILL.md).
+Adapter-boundary CPU tests: [run-cpu-tests](../run-cpu-tests/SKILL.md); which tests the integration owes on each device: [testing_a_new_model.md](../../../docs/contributing/testing_a_new_model.md).
 Title, trailers, duplicate-work checks: [commit-and-pr](../commit-and-pr/SKILL.md).
 
 <!--

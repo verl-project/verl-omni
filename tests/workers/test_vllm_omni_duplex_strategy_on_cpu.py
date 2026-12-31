@@ -34,8 +34,8 @@ import numpy as np
 import pytest
 
 from tests.utils.duplex._duplex_fixtures import LISTEN_TOKEN_ID, SPEAK_CONTENT_TOKEN_ID, record_set_wire
-from verl_omni.workers.rollout.vllm_rollout import vllm_omni_duplex_strategy as strategy_module
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_duplex_strategy import (
+from verl_omni.workers.rollout.vllm import duplex_strategy as strategy_module
+from verl_omni.workers.rollout.vllm.duplex_strategy import (
     DuplexEpisodeError,
     DuplexStrategy,
     speak_wait_seconds,
@@ -603,9 +603,9 @@ def test_requires_a_duplex_engine_client():
 
 
 def test_strategy_selector_routes_duplex():
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import resolve_output_mode_strategy
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+    from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
+    from verl_omni.workers.rollout.vllm.async_server import resolve_output_mode_strategy
+    from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
     assert resolve_output_mode_strategy("duplex") is DuplexStrategy
     assert resolve_output_mode_strategy("ar") is ARStrategy
@@ -616,8 +616,8 @@ def test_strategy_selector_routes_duplex():
 def test_engine_client_is_duplex_omni_with_bounded_scheduler_rpcs():
     from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 
-    from verl_omni.workers.rollout.vllm_rollout import vllm_omni_async_server as server_module
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
+    from verl_omni.workers.rollout.vllm import async_server as server_module
+    from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
 
     duplex_client = DuplexStrategy.engine_client_factory()
     assert duplex_client is server_module._RolloutDuplexOmni
@@ -856,7 +856,7 @@ async def test_cancelling_the_drive_closes_the_session_and_releases_the_slot(mon
 
 
 def _server_with_strategy(strategy):
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import vLLMOmniHttpServer
+    from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
 
     server = vLLMOmniHttpServer.__new__(vLLMOmniHttpServer)
     server._generate_strategy = strategy
@@ -882,7 +882,7 @@ def _recording_strategy(record: dict[str, Any]) -> DuplexStrategy:
 
 @pytest.mark.asyncio
 async def test_server_admits_episodes_through_the_generation_gate():
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import DuplexEpisodeError
+    from verl_omni.workers.rollout.vllm.async_server import DuplexEpisodeError
 
     record: dict[str, Any] = {"active": [], "calls": 0}
     server = _server_with_strategy(_recording_strategy(record))
@@ -907,8 +907,8 @@ async def test_server_admits_episodes_through_the_generation_gate():
 
 @pytest.mark.asyncio
 async def test_server_parked_episode_fails_fast_once_the_gate_turns_rejecting(monkeypatch):
-    from verl_omni.workers.rollout.vllm_rollout import vllm_omni_async_server as server_module
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import DuplexEpisodeError
+    from verl_omni.workers.rollout.vllm import async_server as server_module
+    from verl_omni.workers.rollout.vllm.async_server import DuplexEpisodeError
 
     # abort_all_requests(reject_request=True) flips _rejecting and clears an already-clear
     # resume event (the lifecycle suite pins it clear): a waiter parked under the earlier,

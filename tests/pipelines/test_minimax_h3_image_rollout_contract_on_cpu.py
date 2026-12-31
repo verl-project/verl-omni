@@ -30,7 +30,7 @@ from verl_omni.pipelines.minimax_h3_image_diffusion_nft.common import parse_imag
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.vllm_omni_rollout_adapter import (
     MiniMaxH3ImageDiffusionNFTPipeline,
 )
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 _PDD_SIGMAS = (1.0, 0.96752, 0.88755, 0.75, 0.53277, 0.23201, 0.0)
 _LATENT_H, _LATENT_W, _TEXT_LEN, _TEXT_DIM = 4, 6, 5, 8

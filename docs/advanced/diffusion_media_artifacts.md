@@ -9,7 +9,7 @@ The public `generate(**kwargs)` RPC is unchanged.
 
 ## Contract
 
-`pipelines/rollout_media.py` holds both the declaration and the runtime artifact:
+`protocol/rollout_media.py` holds both the declaration and the runtime artifact:
 
 - `MediaSpec(modality, representation, layout, sample_rate=None, fps=None)`.
   Modality is `image`, `video` or `audio`; representation is `latent` or
@@ -37,7 +37,7 @@ packed layout are distinct facts.
 Each adapter declares available names next to its implementation:
 
 ```python
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 class MyPipeline(...):
     diffusion_io_spec = DiffusionIOSpec(artifacts={
@@ -200,7 +200,7 @@ Reproducible GPU checks use the existing rollout and model-specific fixtures:
 - `tests/special_e2e/check_diffusion_vae_layouts.py --models-json <case-to-local-path.json> --output <report.json>`
   loads actual VAE implementations/local weights, records implementation class,
   parameter count and input/output shapes, and validates canonical conversion.
-- `pytest tests/workers/rollout/rollout_vllm/test_vllm_omni_generate.py -v -s`
+- `pytest tests/workers/rollout/vllm/test_vllm_omni_generate.py -v -s`
   uses the existing Qwen-Image tiny-random server fixture. Request-level tests
   check decoded and latent primaries with a requested preview; step-execution
   tests check named media alongside algorithm-owned training fields. Both paths

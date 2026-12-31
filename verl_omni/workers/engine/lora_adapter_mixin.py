@@ -20,7 +20,7 @@ import torch
 from peft import LoraConfig
 from verl.utils.misc.py_functional import convert_to_regular_types
 
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.misc.config import resolve_lora_config
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ class LoRAAdapterMixin:
             offload_fsdp_model_to_cpu,
         )
 
-        from verl_omni.utils.fsdp_utils import fsdp_summon_full_params
+        from verl_omni.workers.engine.fsdp.utils.fsdp_utils import fsdp_summon_full_params
 
         is_fsdp_module = fsdp_version(self.module) in (1, 2)
         is_offload_param = getattr(self, "_is_offload_param", False)

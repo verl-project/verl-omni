@@ -38,7 +38,7 @@ from verl_omni.trainer.diffusion.rollout_correction import compute_rollout_corr_
 from verl_omni.trainer.diffusion.v1 import trainer_base
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 from verl_omni.workers.engine.fsdp import diffusers_impl
 from verl_omni.workers.engine_workers import TrainingWorker
 from verl_omni.workers.utils.losses import diffusion_loss

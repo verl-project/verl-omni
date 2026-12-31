@@ -138,7 +138,7 @@ def test_unbridged_parent_hooks_leave_hold_set():
 
 async def test_server_wake_up_resumes_admission_after_ack():
     """A full wake resumes generation when admission is not explicitly paused."""
-    from verl_omni.workers.rollout.vllm_rollout import vllm_omni_async_server as server_module
+    from verl_omni.workers.rollout.vllm import async_server as server_module
 
     server = object.__new__(server_module.vLLMOmniHttpServer)
     server.node_rank = 0

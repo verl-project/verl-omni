@@ -40,7 +40,7 @@ from verl_omni.pipelines.minicpm.thinker_training_adapter import (
     split_minicpm_forward_kwargs,
 )
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
 
 _SPECIAL_TOKENS = {
     "<image>": 100,
