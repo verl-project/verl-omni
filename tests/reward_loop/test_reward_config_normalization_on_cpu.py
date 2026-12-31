@@ -508,7 +508,7 @@ def test_conflicts_rejected(conflict):
 
 @pytest.mark.parametrize(
     "module_name,run_name",
-    [("main_diffusion", "run_diffusion"), ("main_diffusion_v1", "run_diffusion_v1"), ("main_omni", "run_omni")],
+    [("main_diffusion_v1", "run_diffusion_v1"), ("main_omni", "run_omni")],
 )
 def test_entrypoints_project_before_warning_or_ray(monkeypatch, module_name, run_name):
     from importlib import import_module
@@ -522,9 +522,9 @@ def test_entrypoints_project_before_warning_or_ray(monkeypatch, module_name, run
                 "custom_reward_function": {"path": None},
                 "reward_manager": _manager(),
             },
-            # resume_mode is required: run_diffusion validates before the
+            # resume_mode is required: the entrypoints validate before the
             # deprecation warning this test intercepts.
-            "trainer": {"use_v1": False, "resume_mode": "disable"},
+            "trainer": {"use_v1": True, "resume_mode": "disable"},
         }
     )
 

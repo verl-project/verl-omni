@@ -698,12 +698,13 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
         ), (is_cancelled, owner, event_name, pr_state)
     gpu_smoke_if = gpu_smoke["jobs"]["gpu_smoke"]["if"]
     assert "cancelled()" in gpu_smoke_if
-    for is_cancelled, setup_result, mode, expected in (
-        (False, "success", "all", True),
-        (False, "success", "none", False),
-        (False, "failure", "all", False),
-        (False, "skipped", "all", False),
-        (True, "success", "all", False),
+    for is_cancelled, setup_result, mode, group_count, expected in (
+        (False, "success", "all", "1", True),
+        (False, "success", "all", "0", False),
+        (False, "success", "none", "1", False),
+        (False, "failure", "all", "1", False),
+        (False, "skipped", "all", "1", False),
+        (True, "success", "all", "1", False),
     ):
         assert (
             _eval_gha_if(
@@ -712,10 +713,11 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
                 context={
                     "needs.setup_runner.result": setup_result,
                     "needs.setup_runner.outputs.mode": mode,
+                    "needs.setup_runner.outputs.group-count": group_count,
                 },
             )
             is expected
-        ), (is_cancelled, setup_result, mode)
+        ), (is_cancelled, setup_result, mode, group_count)
 
     npu_smoke = _workflow("npu_smoke.yml")
     npu_resolve_if = npu_smoke["jobs"]["resolve_groups"]["if"]
@@ -806,21 +808,42 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
 
 def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> None:
     doc = _workflow("drop-ci-labels.yml")
-    assert doc["on"]["pull_request_target"]["types"] == ["synchronize", "reopened", "closed", "unlabeled"]
-
-    group = doc["concurrency"]["group"]
-    assert "\n" not in group, "concurrency.group must fold onto a single line without embedded newlines"
-    assert doc["concurrency"]["cancel-in-progress"] == "true"
+    assert doc["on"]["pull_request_target"]["types"] == [
+        "opened",
+        "synchronize",
+        "reopened",
+        "closed",
+        "labeled",
+        "unlabeled",
+    ]
+    assert doc["permissions"] == {}
+    assert "concurrency" not in doc
 
     ctx = {
         "github.workflow": "drop_ci_labels",
         "github.event.pull_request.number": "42",
+        "github.event.pull_request.head.sha": "abc1234",
         "github.run_id": "99999",
     }
+
+    job = doc["jobs"]["drop_label"]
+    assert job["permissions"] == {
+        "contents": "read",
+        "issues": "write",
+        "pull-requests": "write",
+        "actions": "write",
+    }
+    group = job["concurrency"]["group"]
+    assert "\n" not in group, "concurrency.group must fold onto a single line without embedded newlines"
+    assert job["concurrency"]["cancel-in-progress"] == "true"
+
     for action, event_label, expected_group in (
+        ("opened", "", "drop_ci_labels-42-99999"),
         ("synchronize", "", "drop_ci_labels-42-sync"),
         ("reopened", "", "drop_ci_labels-42-sync"),
         ("closed", "", "drop_ci_labels-42-closed"),
+        ("labeled", "ready-for-ci", "drop_ci_labels-42-99999"),
+        ("labeled", "bug", "drop_ci_labels-42-99999"),
         ("unlabeled", "ready-for-ci", "drop_ci_labels-42-unlabeled"),
         ("unlabeled", "L3-nightly-ci", "drop_ci_labels-42-unlabeled"),
         ("unlabeled", "CI-CUSTOM", "drop_ci_labels-42-unlabeled"),
@@ -829,11 +852,13 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
     ):
         assert _eval_gha_template(group, action=action, event_label=event_label, context=ctx) == expected_group
 
-    job = doc["jobs"]["drop_label"]
     for action, event_label, expected in (
+        ("opened", "", False),
         ("synchronize", "", True),
         ("reopened", "", True),
         ("closed", "", True),
+        ("labeled", "ready-for-ci", False),
+        ("labeled", "bug", False),
         ("unlabeled", "ready-for-ci", True),
         ("unlabeled", "L3-nightly-ci", True),
         ("unlabeled", "CI-CUSTOM", True),
@@ -843,8 +868,97 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
         assert _eval_gha_if(job["if"], action=action, event_label=event_label) is expected
 
     step0_if = job["steps"][0]["if"]
-    for action, expected in (("synchronize", True), ("reopened", True), ("closed", False), ("unlabeled", False)):
+    for action, expected in (
+        ("opened", False),
+        ("synchronize", True),
+        ("reopened", True),
+        ("closed", False),
+        ("labeled", False),
+        ("unlabeled", False),
+    ):
         assert _eval_gha_if(step0_if, action=action) is expected
+
+    status_job = doc["jobs"]["sync_ci_status"]
+    assert status_job["needs"] == "drop_label"
+    assert status_job["permissions"] == {"pull-requests": "read", "statuses": "write"}
+    status_group = status_job["concurrency"]["group"]
+    assert "\n" not in status_group, "sync_ci_status concurrency.group must fold onto a single line"
+    assert status_job["concurrency"]["cancel-in-progress"] == "true"
+
+    admitting_gate_labels = set(PR_CI_LABELS) | {"ci-doc"}
+    status_if_labels = set(re.findall(r"github\.event\.label\.name\s*==\s*'([^']+)'", status_job["if"]))
+    status_group_labels = set(re.findall(r"github\.event\.label\.name\s*==\s*'([^']+)'", status_group))
+    status_run = status_job["steps"][0]["run"]
+    admitted_block = re.search(r"\[([^[\]]+)\]\s+as\s+\$admitted", status_run)
+    assert admitted_block is not None
+    status_run_labels = set(re.findall(r'"([^"]+)"', admitted_block.group(1)))
+    assert status_if_labels == admitting_gate_labels
+    assert status_group_labels == admitting_gate_labels
+    assert status_run_labels == admitting_gate_labels
+
+    for drop_result, pr_state, action, event_label, is_cancelled, expected_run, expected_suffix in (
+        ("skipped", "open", "opened", "", False, True, "gate"),
+        ("success", "open", "synchronize", "", False, True, "gate"),
+        ("success", "open", "reopened", "", False, True, "gate"),
+        ("failure", "open", "synchronize", "", False, False, "99999"),
+        ("cancelled", "open", "synchronize", "", False, False, "99999"),
+        ("success", "closed", "closed", "", False, False, "99999"),
+        ("skipped", "closed", "labeled", "ready-for-ci", False, False, "99999"),
+        ("skipped", "open", "labeled", "ready-for-ci", False, True, "gate"),
+        ("skipped", "open", "labeled", "ci-doc", False, True, "gate"),
+        ("skipped", "open", "labeled", "L3-nightly-ci", False, False, "99999"),
+        ("skipped", "open", "labeled", "L4-npu-ci", False, False, "99999"),
+        ("skipped", "open", "labeled", "bug", False, False, "99999"),
+        ("success", "open", "unlabeled", "ready-for-ci", False, True, "gate"),
+        ("success", "open", "unlabeled", "ci-doc", False, True, "gate"),
+        ("success", "open", "unlabeled", "L3-nightly-ci", False, True, "gate"),
+        ("success", "open", "unlabeled", "L4-npu-ci", False, True, "gate"),
+        ("success", "open", "unlabeled", "CI-CUSTOM", False, True, "gate"),
+        ("cancelled", "open", "unlabeled", "ready-for-ci", False, False, "99999"),
+        ("failure", "open", "unlabeled", "L3-nightly-ci", False, False, "99999"),
+        ("skipped", "open", "unlabeled", "bug", False, False, "99999"),
+        ("skipped", "open", "opened", "", True, False, "gate"),
+    ):
+        eval_ctx = {**ctx, "needs.drop_label.result": drop_result}
+        assert (
+            _eval_gha_if(
+                status_job["if"],
+                action=action,
+                event_label=event_label,
+                pr_state=pr_state,
+                cancelled=is_cancelled,
+                context=eval_ctx,
+            )
+            is expected_run
+        ), (drop_result, pr_state, action, event_label, is_cancelled)
+        assert (
+            _eval_gha_template(
+                status_group,
+                action=action,
+                event_label=event_label,
+                pr_state=pr_state,
+                context=eval_ctx,
+            )
+            == f"drop_ci_labels-label-gate-42-abc1234-{expected_suffix}"
+        ), (drop_result, pr_state, action, event_label)
+
+    stale_group = _eval_gha_template(
+        status_group,
+        action="unlabeled",
+        event_label="ready-for-ci",
+        pr_state="open",
+        context={**ctx, "github.event.pull_request.head.sha": "oldsha1", "needs.drop_label.result": "success"},
+    )
+    current_group = _eval_gha_template(
+        status_group,
+        action="synchronize",
+        event_label="",
+        pr_state="open",
+        context={**ctx, "github.event.pull_request.head.sha": "newsha2", "needs.drop_label.result": "success"},
+    )
+    assert stale_group == "drop_ci_labels-label-gate-42-oldsha1-gate"
+    assert current_group == "drop_ci_labels-label-gate-42-newsha2-gate"
+    assert stale_group != current_group
 
     step1_run = job["steps"][1]["run"]
     non_labeled_pr: set[str] = set()
@@ -867,7 +981,7 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
             specialized_labeled_pr.add(path.name)
 
     assert non_labeled_pr == set()
-    assert specialized_labeled_pr == {"pr-ci.yml", "l3_nightly.yml"}
+    assert specialized_labeled_pr == {"pr-ci.yml", "l3_nightly.yml", "l4_convergence.yml"}
 
     pr_ci_labels = set(
         re.findall(
@@ -882,10 +996,18 @@ def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> No
             _workflow("l3_nightly.yml")["jobs"]["setup"]["if"],
         )
     )
+    l4_labels = set(
+        re.findall(
+            r"github\.event\.label\.name\s*==\s*'([^']+)'",
+            _workflow("l4_convergence.yml")["jobs"]["check_npu_request"]["if"],
+        )
+    )
+    assert l4_labels == {"L4-npu-ci"}
     assert pr_ci_labels and l3_labels
     for wf_path, expected_labels in (
         (".github/workflows/pr-ci.yml", pr_ci_labels),
         (".github/workflows/l3_nightly.yml", l3_labels),
+        (".github/workflows/l4_convergence.yml", l4_labels),
     ):
         line = next(row for row in step1_run.splitlines() if wf_path in row)
         actual_labels = set(re.findall(r'\. == (?:\("([^"]+)" \| ascii_downcase\)|"([^"]+)")', line))
@@ -898,6 +1020,7 @@ def test_dynamic_runner_cleanup_jobs_skip_when_no_runner_was_created() -> None:
         "gpu_smoke.yml": "setup_runner",
         "gpu_smoke_verl_latest.yml": "setup",
         "l3_nightly.yml": "setup",
+        "l4_convergence.yml": "setup_runner",
     }
     found: set[str] = set()
     for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -914,3 +1037,281 @@ def test_dynamic_runner_cleanup_jobs_skip_when_no_runner_was_created() -> None:
             assert _eval_gha_if(cleanup_if, cancelled=is_cancelled, context={key: ""}) is False
             assert _eval_gha_if(cleanup_if, cancelled=is_cancelled, context={key: "t-123"}) is True
     assert found == set(expected_setup)
+
+
+def test_l4_convergence_gpu_setup_runs_only_on_workflow_dispatch() -> None:
+    l4 = _workflow("l4_convergence.yml")
+    setup_if = l4["jobs"]["setup_runner"]["if"]
+    for owner, event_name, expected in (
+        ("verl-project", "workflow_dispatch", True),
+        ("verl-project", "pull_request", False),
+        ("contrib", "workflow_dispatch", False),
+    ):
+        assert (
+            _eval_gha_if(
+                setup_if,
+                event_label="ready-for-ci",
+                context={"github.repository_owner": owner, "github.event_name": event_name},
+            )
+            is expected
+        ), (owner, event_name)
+
+    gpu_if = l4["jobs"]["l4_convergence"]["if"]
+    assert "cancelled()" in gpu_if
+    for is_cancelled, setup_result, mode, expected in (
+        (False, "success", "dispatch", True),
+        (False, "skipped", "", False),
+        (False, "success", "none", False),
+        (False, "failure", "dispatch", False),
+        (True, "success", "dispatch", False),
+    ):
+        assert (
+            _eval_gha_if(
+                gpu_if,
+                cancelled=is_cancelled,
+                context={
+                    "needs.setup_runner.result": setup_result,
+                    "needs.setup_runner.outputs.mode": mode,
+                },
+            )
+            is expected
+        ), (is_cancelled, setup_result, mode)
+
+
+def test_dynamic_runner_setup_and_cleanup_retry_transient_failures() -> None:
+    expected_setup = {
+        "gpu_smoke.yml": ("setup_runner", True),
+        "gpu_smoke_verl_latest.yml": ("setup", False),
+        "l3_nightly.yml": ("setup", False),
+        "l4_convergence.yml": ("setup_runner", True),
+    }
+    for name, (setup_job_name, has_mode_gate) in expected_setup.items():
+        wf = _workflow(name)
+        setup_job = wf["jobs"][setup_job_name]
+        assert int(setup_job["timeout-minutes"]) >= 10, name
+        setup_steps = {step["id"]: step for step in setup_job["steps"] if "id" in step}
+        assert setup_steps["create-runner"].get("continue-on-error") == "true", name
+        assert setup_steps["create-runner-retry"].get("continue-on-error") is None, name
+        create_wait = next(
+            step for step in setup_job["steps"] if step.get("name") == "Wait before retrying runner creation"
+        )
+        retry_if = setup_steps["create-runner-retry"]["if"]
+        assert create_wait["if"] == retry_if, name
+        for mode, outcome, expected in (
+            ("all", "failure", True),
+            ("all", "success", False),
+            ("all", "skipped", False),
+            ("all", "cancelled", False),
+            ("none", "failure", not has_mode_gate),
+        ):
+            ctx = {"steps.create-runner.outcome": outcome}
+            if has_mode_gate:
+                ctx["steps.resolve-mode.outputs.mode"] = mode
+            if "group-count" in retry_if:
+                ctx["steps.resolve-groups.outputs.group-count"] = "1"
+            assert _eval_gha_if(retry_if, context=ctx) is expected, (name, mode, outcome)
+        if name == "gpu_smoke.yml":
+            assert "group-count" in retry_if, name
+            zero_count_ctx = {
+                "steps.resolve-mode.outputs.mode": "all",
+                "steps.resolve-groups.outputs.group-count": "0",
+                "steps.create-runner.outcome": "failure",
+            }
+            assert _eval_gha_if(retry_if, context=zero_count_ctx) is False, name
+            assert _eval_gha_if(setup_steps["create-runner"]["if"], context=zero_count_ctx) is False, name
+
+        for output_key, primary_val, retry_val in (
+            ("runner-label", "uv_cu130", "uv_cu130_retry"),
+            ("mlp-task-id", "t-1", "t-2"),
+        ):
+            template = setup_job["outputs"][output_key]
+            assert (
+                _eval_gha_template(
+                    template,
+                    context={
+                        f"steps.create-runner.outputs.{output_key}": primary_val,
+                        f"steps.create-runner-retry.outputs.{output_key}": "",
+                    },
+                )
+                == primary_val
+            ), (name, output_key)
+            assert (
+                _eval_gha_template(
+                    template,
+                    context={
+                        f"steps.create-runner.outputs.{output_key}": "",
+                        f"steps.create-runner-retry.outputs.{output_key}": retry_val,
+                    },
+                )
+                == retry_val
+            ), (name, output_key)
+
+        cleanup = wf["jobs"]["cleanup"]
+        assert int(cleanup["timeout-minutes"]) >= 10, name
+        cleanup_steps = {step["id"]: step for step in cleanup["steps"] if "id" in step}
+        assert cleanup_steps["destroy-runner"].get("continue-on-error") == "true", name
+        assert cleanup_steps["destroy-runner-retry"].get("continue-on-error") == "true", name
+        destroy_wait = next(
+            step for step in cleanup["steps"] if step.get("name") == "Wait before retrying runner cleanup"
+        )
+        destroy_retry_if = cleanup_steps["destroy-runner-retry"]["if"]
+        assert destroy_wait["if"] == destroy_retry_if, name
+        for outcome, expected in (("failure", True), ("success", False), ("skipped", False), ("cancelled", False)):
+            assert _eval_gha_if(destroy_retry_if, context={"steps.destroy-runner.outcome": outcome}) is expected, (
+                name,
+                outcome,
+            )
+        warn_step = next(step for step in cleanup["steps"] if step.get("name") == "Warn if runner cleanup failed")
+        assert "::warning::" in warn_step["run"], name
+        for outcome, expected in (("failure", True), ("success", False), ("skipped", False)):
+            assert _eval_gha_if(warn_step["if"], context={"steps.destroy-runner-retry.outcome": outcome}) is expected, (
+                name,
+                outcome,
+            )
+
+
+def _write_fake_uv(bin_dir: Path, state_file: Path, fail_count: int) -> None:
+    uv_bin = bin_dir / "uv"
+    uv_bin.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'state="{state_file}"\n'
+        "count=0\n"
+        'if [[ -f "${state}" ]]; then count="$(cat "${state}")"; fi\n'
+        "count=$((count + 1))\n"
+        'printf "%s" "${count}" > "${state}"\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "${prev}" == "--override" ]]; then\n'
+        '    test -s "${arg}" || { echo "missing override file" >&2; exit 9; }\n'
+        "  fi\n"
+        '  prev="${arg}"\n'
+        "done\n"
+        f"if (( count <= {fail_count} )); then exit 2; fi\n",
+        encoding="utf-8",
+    )
+    uv_bin.chmod(0o755)
+
+
+def test_gpu_install_steps_retry_transient_uv_failures(tmp_path: Path) -> None:
+    retry_helper = WORKFLOWS.parent / "actions" / "run-with-retry" / "run_with_retry.sh"
+    assert retry_helper.is_file()
+
+    prepare_action = yaml.load(
+        (WORKFLOWS.parent / "actions" / "gpu-smoke-prepare" / "action.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    prepare_step = prepare_action["runs"]["steps"][0]
+    assert int(prepare_step["env"]["UV_HTTP_RETRIES"]) >= 5
+
+    l3_install_step = next(
+        step
+        for step in _workflow("l3_nightly.yml")["jobs"]["l3_nightly_tests"]["steps"]
+        if step.get("name") == "Install dependencies"
+    )
+    assert int(l3_install_step["env"]["UV_HTTP_RETRIES"]) >= 5
+
+    latest_install_step = next(
+        step
+        for step in _workflow("gpu_smoke_verl_latest.yml")["jobs"]["gpu_smoke_tests"]["steps"]
+        if step.get("name") == "Install dependencies (verl latest main)"
+    )
+    assert int(latest_install_step["env"]["UV_HTTP_RETRIES"]) >= 5
+
+    for wf_name, trigger_key in (
+        ("gpu_smoke.yml", "push"),
+        ("l4_convergence.yml", "pull_request"),
+        ("l3_nightly.yml", "pull_request"),
+    ):
+        assert ".github/actions/run-with-retry/**" in _workflow(wf_name)["on"][trigger_key]["paths"], wf_name
+
+    work_dir = tmp_path / "repo"
+    (work_dir / ".github" / "actions" / "run-with-retry").mkdir(parents=True)
+    helper_copy = work_dir / ".github" / "actions" / "run-with-retry" / "run_with_retry.sh"
+    helper_copy.write_text(retry_helper.read_text(encoding="utf-8"), encoding="utf-8")
+    helper_copy.chmod(0o755)
+    (work_dir / ".github" / "qwen_tts_pin.txt").write_text("abc123\n", encoding="utf-8")
+    (work_dir / ".github" / "boogu_image_pin.txt").write_text("def456\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_python = bin_dir / "python3"
+    fake_python.write_text("#!/usr/bin/env bash\necho '5.0.0'\n", encoding="utf-8")
+    fake_python.chmod(0o755)
+    (bin_dir / "python").symlink_to(fake_python)
+
+    step_tmpdir = tmp_path / "tmp"
+    step_tmpdir.mkdir()
+    (tmp_path / "home").mkdir()
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k not in {"RETRY_MAX_ATTEMPTS", "RETRY_DELAY_SECONDS"}},
+        "HOME": str(tmp_path / "home"),
+        "GIT_CONFIG_GLOBAL": str(tmp_path / "home" / ".gitconfig"),
+        "XDG_CONFIG_HOME": str(tmp_path / "home" / ".config"),
+        "TMPDIR": str(step_tmpdir),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "RETRY_DELAY_SECONDS": "0",
+        "GITHUB_ENV": str(tmp_path / "github_env"),
+    }
+
+    transient_state = tmp_path / "prepare_transient.count"
+    _write_fake_uv(bin_dir, transient_state, fail_count=1)
+    transient_res = subprocess.run(
+        ["bash", "-c", prepare_step["run"]],
+        cwd=work_dir,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert transient_res.returncode == 0, transient_res.stderr
+    assert "::warning::" in transient_res.stderr
+    assert int(transient_state.read_text(encoding="utf-8")) == 4
+
+    persistent_state = tmp_path / "prepare_persistent.count"
+    _write_fake_uv(bin_dir, persistent_state, fail_count=99)
+    persistent_res = subprocess.run(
+        ["bash", "-c", prepare_step["run"]],
+        cwd=work_dir,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert persistent_res.returncode == 2
+    assert int(persistent_state.read_text(encoding="utf-8")) == 3
+
+    l3_override_retry_state = tmp_path / "l3_transient.count"
+    _write_fake_uv(bin_dir, l3_override_retry_state, fail_count=1)
+    l3_res = subprocess.run(
+        ["bash", "-c", l3_install_step["run"]],
+        cwd=work_dir,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert l3_res.returncode == 0, l3_res.stderr
+    assert "::warning::" in l3_res.stderr
+    assert int(l3_override_retry_state.read_text(encoding="utf-8")) == 3
+    assert list(step_tmpdir.iterdir()) == []
+
+    latest_state = tmp_path / "latest_transient.count"
+    _write_fake_uv(bin_dir, latest_state, fail_count=1)
+    latest_res = subprocess.run(
+        ["bash", "-c", latest_install_step["run"]],
+        cwd=work_dir,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert latest_res.returncode == 0, latest_res.stderr
+    assert int(latest_state.read_text(encoding="utf-8")) == 4
+
+    for bad_key, bad_val in (("RETRY_MAX_ATTEMPTS", "0"), ("RETRY_DELAY_SECONDS", "08")):
+        invalid_res = subprocess.run(
+            ["bash", str(helper_copy), "true"],
+            cwd=work_dir,
+            env={**base_env, bad_key: bad_val},
+            capture_output=True,
+            text=True,
+        )
+        assert invalid_res.returncode == 2
+        assert bad_key in invalid_res.stderr

@@ -19,13 +19,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
-pytest.importorskip("veomni")
-import verl_omni.workers.engine.fsdp.diffusers_impl as fsdp_impl  # noqa: E402
-import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl  # noqa: E402
-from verl_omni.workers.config import DiffusionActorConfig, DiffusionModelConfig  # noqa: E402
-from verl_omni.workers.utils.losses import diffusion_loss  # noqa: E402
+import verl_omni.workers.engine.fsdp.diffusers_impl as fsdp_impl
+import verl_omni.workers.engine.veomni.diffusion_impl as veomni_impl
+from verl_omni.workers.config import DiffusionActorConfig, DiffusionModelConfig
+from verl_omni.workers.utils.losses import diffusion_loss
 
 
 def _make_veomni_engine(module: torch.nn.Module) -> veomni_impl.VeOmniDiffusionEngine:

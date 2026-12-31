@@ -25,6 +25,7 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 import verl_omni.pipelines.wan22_dance_grpo.vllm_omni_rollout_adapter as wan22_adapter
+from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.wan22_dance_grpo.diffusers_training_adapter import Wan22DanceGRPO
 from verl_omni.pipelines.wan22_dance_grpo.vllm_omni_rollout_adapter import (
     Wan22DanceGRPOPipelineWithLogProb,
@@ -47,6 +48,108 @@ def test_wan22_training_true_cfg_requires_negative_embeds() -> None:
             micro_batch=None,
             step=0,
         )
+
+
+def _with_attr(obj, **attrs):
+    for name, value in attrs.items():
+        setattr(obj, name, value)
+    return obj
+
+
+def _make_wan_prepare_inputs(latents_dtype: torch.dtype, embeds_dtype: torch.dtype):
+    timesteps = torch.tensor([[1000.0, 978.2608642578125, 952.3810424804688]], dtype=torch.float32)
+    latents = torch.ones(1, 3, 16, 1, 2, 2, dtype=latents_dtype)
+    prompt_embeds = torch.ones(1, 4, 8, dtype=embeds_dtype)
+    prompt_mask = torch.tensor([[1, 1, 0, 0]], dtype=torch.long)
+    neg_embeds = torch.full((1, 4, 8), 2.0, dtype=embeds_dtype)
+    neg_mask = torch.tensor([[1, 0, 0, 0]], dtype=torch.long)
+    return latents, timesteps, prompt_embeds, prompt_mask, neg_embeds, neg_mask
+
+
+def test_wan22_training_prepare_model_inputs_preserves_fractional_timesteps() -> None:
+    timesteps = torch.tensor([[1000.0, 978.2608642578125, 952.3810424804688]], dtype=torch.float32)
+    prompt_embeds = torch.ones(1, 4, 8, dtype=torch.bfloat16)
+    neg_embeds = torch.zeros(1, 4, 8, dtype=torch.bfloat16)
+    model_inputs, negative_model_inputs = Wan22DanceGRPO.prepare_model_inputs(
+        module=None,
+        model_config=SimpleNamespace(pipeline={"true_cfg_scale": 5.0}),
+        latents=torch.zeros(1, 3, 16, 1, 2, 2, dtype=torch.bfloat16),
+        timesteps=timesteps,
+        prompt_embeds=prompt_embeds,
+        prompt_embeds_mask=None,
+        negative_prompt_embeds=neg_embeds,
+        negative_prompt_embeds_mask=None,
+        micro_batch=None,
+        step=1,
+    )
+
+    assert model_inputs["timestep"].dtype == torch.float32
+    assert negative_model_inputs["timestep"].dtype == torch.float32
+    torch.testing.assert_close(model_inputs["timestep"], timesteps[:, 1], rtol=0, atol=0)
+    torch.testing.assert_close(negative_model_inputs["timestep"], timesteps[:, 1], rtol=0, atol=0)
+
+
+def test_wan22_fsdp_cast_forward_inputs_hook_defaults() -> None:
+    assert DiffusionModelBase.fsdp_cast_forward_inputs() is True
+    assert Wan22DanceGRPO.fsdp_cast_forward_inputs() is False
+
+
+@pytest.mark.parametrize(
+    "module_factory",
+    [
+        # model_dtype=bfloat16: parameter / .dtype reports bfloat16
+        lambda: torch.nn.Linear(4, 4, dtype=torch.bfloat16),
+        # model_dtype=float32 + FSDP param_dtype=bfloat16 via engine stamp
+        lambda: _with_attr(torch.nn.Linear(4, 4, dtype=torch.float32), _verl_fsdp_param_dtype=torch.bfloat16),
+        # model_dtype=float32 + FSDP1 mixed_precision.param_dtype=bfloat16
+        lambda: _with_attr(
+            torch.nn.Linear(4, 4, dtype=torch.float32),
+            mixed_precision=SimpleNamespace(param_dtype=torch.bfloat16),
+        ),
+        # model_dtype=float32 + FSDP2 _get_fsdp_state()._mp_policy.param_dtype=bfloat16
+        lambda: _with_attr(
+            torch.nn.Linear(4, 4, dtype=torch.float32),
+            _get_fsdp_state=lambda: SimpleNamespace(_mp_policy=SimpleNamespace(param_dtype=torch.bfloat16)),
+        ),
+        # FSDP2 state lookup raising falls back cleanly to module.dtype / param dtype
+        lambda: _with_attr(
+            torch.nn.Linear(4, 4, dtype=torch.bfloat16),
+            _get_fsdp_state=lambda: (_ for _ in ()).throw(RuntimeError("no fsdp state")),
+        ),
+    ],
+)
+def test_wan22_training_prepare_model_inputs_casts_activations_preserves_timestep(module_factory) -> None:
+    module = module_factory()
+    latents, timesteps, prompt_embeds, prompt_mask, neg_embeds, neg_mask = _make_wan_prepare_inputs(
+        latents_dtype=torch.float32,
+        embeds_dtype=torch.bfloat16,
+    )
+    model_inputs, negative_model_inputs = Wan22DanceGRPO.prepare_model_inputs(
+        module=module,
+        model_config=SimpleNamespace(pipeline={"true_cfg_scale": 5.0}),
+        latents=latents,
+        timesteps=timesteps,
+        prompt_embeds=prompt_embeds,
+        prompt_embeds_mask=prompt_mask,
+        negative_prompt_embeds=neg_embeds,
+        negative_prompt_embeds_mask=neg_mask,
+        micro_batch=None,
+        step=1,
+    )
+
+    assert model_inputs["hidden_states"].dtype == torch.bfloat16
+    assert model_inputs["encoder_hidden_states"].dtype == torch.bfloat16
+    assert negative_model_inputs["hidden_states"].dtype == torch.bfloat16
+    assert negative_model_inputs["encoder_hidden_states"].dtype == torch.bfloat16
+    assert model_inputs["timestep"].dtype == torch.float32
+    assert negative_model_inputs["timestep"].dtype == torch.float32
+    torch.testing.assert_close(model_inputs["timestep"], timesteps[:, 1], rtol=0, atol=0)
+    torch.testing.assert_close(negative_model_inputs["timestep"], timesteps[:, 1], rtol=0, atol=0)
+    # Masks are still applied before casting to bfloat16.
+    assert model_inputs["encoder_hidden_states"][0, 2:].abs().max().item() == 0.0
+    assert model_inputs["encoder_hidden_states"][0, :2].min().item() == 1.0
+    assert negative_model_inputs["encoder_hidden_states"][0, 1:].abs().max().item() == 0.0
+    assert negative_model_inputs["encoder_hidden_states"][0, 0].min().item() == 2.0
 
 
 def test_wan22_dance_grpo_unwraps_vllm_omni_request_batch() -> None:

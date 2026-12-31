@@ -21,7 +21,7 @@ import torch.nn as nn
 from diffusers import MiniMaxH3Transformer3DModel
 from peft import LoraConfig
 from peft.utils.save_and_load import get_peft_model_state_dict
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import (
     destroy_distributed_environment,
@@ -35,7 +35,7 @@ from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3P
 from vllm_omni.lora.manager import DiffusionLoRAManager
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import MiniMaxH3RolloutWeightSyncMixin
-from verl_omni.utils.vllm_omni import OmniTensorLoRARequest, VLLMOmniHijack
+from verl_omni.workers.rollout.vllm.utils.omni import OmniTensorLoRARequest, VLLMOmniHijack
 
 _TINY_H3 = {
     "num_attention_heads": 4,

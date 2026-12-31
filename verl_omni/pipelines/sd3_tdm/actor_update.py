@@ -14,18 +14,25 @@
 """TDM actor-update orchestration for the shared diffusion engine."""
 
 from collections import defaultdict
-from dataclasses import replace
 from typing import Callable
 
 import torch
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_id
-from verl.utils.metric import Metric
+from verl.utils.distributed.device import get_device_id
+from verl.utils.logger.metric import Metric
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import prepare_micro_batches
 
+from verl_omni.pipelines.distillation import (
+    configure_optimizers as configure_optimizers,
+)
+from verl_omni.pipelines.distillation import (
+    ensure_fake_optimizer as build_fake_optimizer,
+)
+from verl_omni.pipelines.distillation import (
+    ensure_finite_loss,
+)
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.pipelines.utils import forward as diffusion_forward
 from verl_omni.trainer.diffusion.distillation.tdm import (
     fake_score_weight,
     flow_bridge_state,
@@ -35,6 +42,7 @@ from verl_omni.trainer.diffusion.distillation.tdm import (
     velocity_to_x0,
 )
 from verl_omni.trainer.diffusion.distillation.utils import standard_cfg
+from verl_omni.workers.utils.diffusion import forward as diffusion_forward
 
 
 def _required_tdm(data, key: str):
@@ -44,47 +52,13 @@ def _required_tdm(data, key: str):
     return value
 
 
-def _ensure_finite_loss(loss: torch.Tensor, engine, message: str) -> None:
-    finite = torch.isfinite(loss.detach())
-    if hasattr(finite, "full_tensor"):
-        finite = finite.full_tensor()
-    finite = finite.to(dtype=torch.int32)
-    group = engine.get_data_parallel_group()
-    if group is not None:
-        torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN, group=group)
-    if not bool(finite.item()):
-        raise FloatingPointError(message)
-
-
-def configure_optimizers(engine) -> None:
-    if not engine._is_lora:
-        raise ValueError("TDM requires model.lora_rank > 0 (student, fake and ema adapters).")
-    if engine.engine_config.strategy != "fsdp2":
-        raise ValueError("TDM requires strategy=fsdp2 for distributed auxiliary-optimizer clipping and checkpoints.")
-    from verl.workers.config.optimizer import build_optimizer
-
-    student_params = engine._active_adapter_trainable_params("default")
-    if not student_params:
-        raise ValueError("TDM found no trainable 'default' adapter parameters.")
-    engine.optimizer = build_optimizer(student_params, engine.optimizer_config)
-    engine.lr_scheduler = engine._build_lr_scheduler(engine.optimizer)
-    engine.expected_aux_optimizers = ("fake",)
-    engine.raise_on_non_finite_optimizer_step = True
-    if "ema" in tuple(engine.model_config.get("policy_state_adapters", ())):
-        engine.copy_adapter(source="default", target="ema")
-
-
 def ensure_fake_optimizer(engine, data: TensorDict) -> None:
+    """Use TDM's independent critic learning rate and Adam betas."""
     if "fake" in engine.aux_optimizers:
         return
-    lr = _required_tdm(data, "tdm_fake_score_lr")
-    betas = tuple(_required_tdm(data, "tdm_fake_score_betas"))
-    config = replace(engine.optimizer_config, lr=float(lr), betas=betas)
-    params = engine._active_adapter_trainable_params("fake")
-    if not params:
-        raise ValueError("TDM found no trainable 'fake' adapter parameters.")
-    engine.ensure_aux_optimizer("fake", params, config)
-    engine._active_adapter_trainable_params("default")
+    build_fake_optimizer(
+        engine, float(_required_tdm(data, "tdm_fake_score_lr")), tuple(_required_tdm(data, "tdm_fake_score_betas"))
+    )
 
 
 def _model_inputs(engine, micro_batch: TensorDict, latents: torch.Tensor, timesteps: torch.Tensor):
@@ -188,7 +162,7 @@ def fake_phase(engine, micro_batch: TensorDict, prepared: dict, loss_function: C
             data=data,
             dp_group=engine.get_data_parallel_group(),
         )
-        _ensure_finite_loss(loss_fake, engine, "TDM fake-score loss is non-finite.")
+        ensure_finite_loss(loss_fake, engine, "TDM fake-score loss is non-finite.")
         # Backward must run under the fake adapter: gradient checkpointing
         # recomputes the forward with whichever adapter is active.
         loss_fake.backward()
@@ -259,7 +233,7 @@ def student_phase(engine, micro_batch: TensorDict, prepared: dict, loss_function
         data=data,
         dp_group=engine.get_data_parallel_group(),
     )
-    _ensure_finite_loss(loss_student, engine, "TDM student loss is non-finite.")
+    ensure_finite_loss(loss_student, engine, "TDM student loss is non-finite.")
     loss_student.backward()
     for key, value in student_metrics.items():
         metrics[key].append(value.aggregate() if isinstance(value, Metric) else float(value))

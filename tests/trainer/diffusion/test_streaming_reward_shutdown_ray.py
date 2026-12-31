@@ -28,12 +28,15 @@ from tensordict import NonTensorData, TensorDict
 from verl.protocol import DataProto
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ, DiffusionAgentLoopWorkerTQ
-from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopWorker
 from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
 from verl_omni.utils.reward_score.reward_utils import visual_reward_frames
 from verl_omni.workers.config.reward import StreamingRewardConfig
+
+# Same tiny rollout checkpoint the reward-loop smoke lanes use; it ships the tokenizer.
+ROLLOUT_MODEL_PATH = os.path.expanduser("~/models/tiny-random/Qwen-Image")
 
 
 @ray.remote(num_cpus=0)
@@ -232,9 +235,9 @@ def score_image_shapes(data_source, solution_image, ground_truth, extra_info):
 
 @pytest.mark.asyncio
 async def test_real_ray_named_media_matches_batch_and_rejects_invalid_preview():
-    tokenizer = os.getenv("STREAMING_TEST_TOKENIZER")
-    if not tokenizer:
-        pytest.skip("Set STREAMING_TEST_TOKENIZER to a local tokenizer for the real reward worker")
+    # The tiny rollout checkpoint ships the tokenizer; the reward-loop smoke image provisions it.
+    tokenizer = os.environ.get("STREAMING_TEST_TOKENIZER", os.path.join(ROLLOUT_MODEL_PATH, "tokenizer"))
+    assert os.path.isdir(tokenizer), f"tiny tokenizer missing at {tokenizer}; set STREAMING_TEST_TOKENIZER to override"
     config_dir = Path(__file__).resolve().parents[3] / "verl_omni/trainer/config"
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
         config = compose(config_name="diffusion_trainer")

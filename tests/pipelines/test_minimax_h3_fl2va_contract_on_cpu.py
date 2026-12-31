@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm_omni.diffusion.models.minimax_h3 import packed_sequence as vllm_packed
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     MiniMaxH3RolloutWeightSyncMixin,
@@ -25,12 +26,11 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     messages_to_text,
 )
 
-vllm_packed = pytest.importorskip("vllm_omni.diffusion.models.minimax_h3.packed_sequence")
-
 
 def test_merged_presentation_helper_reexport():
     """Guard the exact import path ``encode_prompt`` relies on."""
-    preprocessing = pytest.importorskip("vllm_omni.model_executor.models.minimax_h3.preprocessing")
+    from vllm_omni.model_executor.models.minimax_h3 import preprocessing
+
     assert callable(preprocessing.minimax_h3_multi_image_presentation)
 
 

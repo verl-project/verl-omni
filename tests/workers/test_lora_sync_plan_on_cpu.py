@@ -32,7 +32,7 @@ import pytest
 import torch
 
 import verl_omni.workers.engine_workers as ew
-from verl_omni.utils.config import LoRASettings
+from verl_omni.utils.misc.config import LoRASettings
 from verl_omni.workers.lora_sync import SyncExport, SyncRolloutAction, resolve_lora_sync_plan
 
 # ---------------------------------------------------------------------------

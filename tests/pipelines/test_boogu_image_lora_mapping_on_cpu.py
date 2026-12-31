@@ -171,7 +171,6 @@ def _mapper(pipeline_cls=None, transformer: nn.Module | None = None):
     the pushed keys against), so the tests must supply one: a bare ``__new__``
     instance would silently skip the binding check and let a regression through.
     """
-    pytest.importorskip("vllm_omni")
     if pipeline_cls is None:
         from verl_omni.pipelines.boogu_image_flow_grpo.vllm_omni_rollout_adapter import (
             BooguImagePipelineWithLogProb as pipeline_cls,
@@ -385,7 +384,6 @@ class TestVllmManagerInterplay:
 
     @pytest.fixture()
     def match(self):
-        pytest.importorskip("vllm_omni")
         from vllm_omni.lora.binding import _match_target_modules
 
         return _match_target_modules
@@ -585,7 +583,6 @@ class TestRegisteredPipelinesExposeTheMapper:
 
     @pytest.mark.parametrize("algorithm", ALGORITHMS)
     def test_registered_pipeline_defines_the_mapper(self, algorithm):
-        pytest.importorskip("vllm_omni")
         import verl_omni.pipelines  # noqa: F401  (populates the registry)
         from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 
@@ -598,7 +595,6 @@ class TestRegisteredPipelinesExposeTheMapper:
 
     @pytest.mark.parametrize("algorithm", ALGORITHMS)
     def test_registered_pipeline_mapper_translates_the_recipe(self, algorithm):
-        pytest.importorskip("vllm_omni")
         import verl_omni.pipelines  # noqa: F401
         from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 
@@ -620,7 +616,7 @@ def boogu_manager(monkeypatch):
     from vllm_omni.lora.manager import DiffusionLoRAManager
 
     from verl_omni.pipelines.boogu_image_flow_grpo.vllm_omni_rollout_adapter import BooguImagePipelineWithLogProb
-    from verl_omni.utils.vllm_omni.utils import VLLMOmniHijack
+    from verl_omni.workers.rollout.vllm.utils.omni import VLLMOmniHijack
 
     # Match CPU-only CI even when the local host supports pinned-memory copies.
     monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
@@ -628,7 +624,7 @@ def boogu_manager(monkeypatch):
     monkeypatch.setattr(boogu, "Attention", lambda **_: torch.nn.Identity())
     monkeypatch.setattr(VLLMOmniHijack, "_patched", False)
     monkeypatch.setattr(DiffusionLoRAManager, "_load_adapter", DiffusionLoRAManager._load_adapter)
-    monkeypatch.setattr("verl_omni.utils.vllm_omni.utils.VLLMHijack.hijack", lambda: None)
+    monkeypatch.setattr("verl_omni.workers.rollout.vllm.utils.omni.VLLMHijack.hijack", lambda: None)
     VLLMOmniHijack.hijack()
     with set_current_vllm_config(VllmConfig()):
         transformer = boogu.BooguImageTransformer2DModel(
@@ -696,7 +692,7 @@ def boogu_manager(monkeypatch):
 
 @pytest.mark.parametrize("case", ["unmapped", "output_rename_only", "full", "zero_init", "output_only"])
 def test_boogu_load_bind_activate_contract(boogu_manager, monkeypatch, case):
-    from verl_omni.utils.vllm_omni.utils import OmniTensorLoRARequest
+    from verl_omni.workers.rollout.vllm.utils.omni import OmniTensorLoRARequest
 
     manager, params, config = boogu_manager
     if case == "unmapped":

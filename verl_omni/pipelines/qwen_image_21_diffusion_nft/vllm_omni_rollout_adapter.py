@@ -33,7 +33,7 @@ from verl_omni.pipelines.diffusion_rollout_output import (
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.qwen_image_flow_grpo.common import QwenImageLoRAMixin
 from verl_omni.pipelines.request_batch import requested_outputs_for_batch
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 install_rollout_postprocessor(pipeline_qwen_image_21, "get_qwen_image_21_post_process_func")
 
@@ -108,6 +108,14 @@ class QwenImage21DiffusionNFTPipeline(QwenImageLoRAMixin, QwenImage21Pipeline):
             media = item.get("multi_modal_data") or {}
             if media.get("video") or media.get("audio"):
                 raise ValueError("Qwen-Image 2.1 accepts text and up to four reference images.")
+            images = media.get("image")
+            if images is not None and not isinstance(images, list | tuple):
+                images = [images]
+            if images is not None and len(images) > 4:
+                raise ValueError(
+                    "Qwen-Image 2.1 NFT replay supports at most four reference images: "
+                    "its condition layout has four slots per sample."
+                )
             extra = item.get("extra_args") or {}
             prompt = extra.get("prompt_text")
             if not isinstance(prompt, str):

@@ -29,7 +29,7 @@ from pathlib import Path
 import torch
 
 from verl_omni.pipelines.diffusion_rollout_output import quantize_pixels
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
 
 
 def _load_diffusers(root, subfolder, device):

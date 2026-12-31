@@ -1,6 +1,6 @@
 # Config Explanation
 
-Last updated: 12/22/2026
+Last updated: 12/29/2026
 
 VeRL-Omni builds on [verl](https://github.com/verl-project/verl) and reuses the
 same Hydra config surface for shared RL trainer fields (`data`, FSDP actor /
@@ -67,7 +67,7 @@ algorithm:
   rollout_correction: { ... }   # mirrors upstream RolloutCorrectionConfig
 ```
 
-- `algorithm.trainer_type`: Trainer loop. `policy_gradient` (FlowGRPO, MixGRPO, Flow-DPPO, …), `composite_policy_gradient` (DualGRPO; requires `actor_rollout_ref.model.train_ar=true`), `direct_preference` (DPO, DiffusionNFT, AWM, DiffusionART), or `distillation` (TDM via `algorithm.distillation_method=tdm`).
+- `algorithm.trainer_type`: Trainer loop. `policy_gradient` (FlowGRPO, MixGRPO, Flow-DPPO, …), `composite_policy_gradient` (DualGRPO; requires `actor_rollout_ref.model.train_ar=true`), `direct_preference` (DPO, DiffusionNFT, AWM, DiffusionART), or `distillation` (set `algorithm.distillation_method` to `tdm` or `pdmd`).
 - `algorithm.sample_source`: `online` (rollout + reward engines) or `offline` (actor-only, precomputed batches).
 - `algorithm.adv_estimator`: Advantage estimator name; defaults to `actor_rollout_ref.model.algorithm` (e.g. `flow_grpo`).
 - `algorithm.norm_adv_by_std_in_grpo`: Normalize advantages by within-group std (GRPO-style).
@@ -195,7 +195,7 @@ actor_rollout_ref:
   When `true`, skip the DiT policy-gradient update and do not build the DiT training engine.
   Weight sync then exports only `text_encoder.*`, so `actor_rollout_ref.rollout.load_format` must be
   non-dummy (for example `safetensors`) and the rollout must load pretrained DiT weights itself.
-- `actor_rollout_ref.model.attn_backend`: Diffusers attention backend. One of `native`, `_native_npu`, `flash_varlen_hub`, `_flash_3_varlen_hub`. Must stay consistent with `rollout.rollout_attn_backend`.
+- `actor_rollout_ref.model.attn_backend`: Diffusers attention backend. One of `native`, `_native_cudnn`, `_native_npu`, `flash_varlen_hub`, `_flash_3_varlen_hub`. Must stay consistent with `rollout.rollout_attn_backend`.
 - `actor_rollout_ref.model.use_regional_compile`: Compile repeated Diffusers transformer blocks before FSDP2 sharding. This currently requires `actor_rollout_ref.actor.strategy=fsdp2` and `actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1`.
 - `actor_rollout_ref.model.regional_compile_options`: Keyword arguments forwarded to Diffusers `compile_repeated_blocks` and then to `torch.compile`. By default, `fullgraph=False` permits eager boundaries around code that cannot be compiled, while `dynamic=True` supports input-dependent shapes. Other `torch.compile` keyword arguments can also be supplied after validation for the target workload.
 - `actor_rollout_ref.model.lora_rank`: LoRA rank; `> 0` enables LoRA.
@@ -212,23 +212,19 @@ actor_rollout_ref:
 
 #### LoRA config resolution
 
-`verl_omni.utils.config.resolve_lora_config` is the single authority for LoRA
-configuration; trainer entry points read its `LoRASettings` instead of the raw
-keys. The engine wrap gates still read the raw keys and cutover when engine
-gating unifies (#693). Resolution rules:
+The trainer and the VeOmni diffusion engine use the `LoRASettings` returned
+by `verl_omni.utils.misc.config.resolve_lora_config` to decide whether to enable LoRA.
 
-- The rank is the flat `actor_rollout_ref.model.lora_rank`. A nested
-  `model.lora.rank` set without the flat key raises a `ValueError` ("set
-  `lora_rank`"): the engine rank gates read the flat spelling, so a nested-only
-  value would silently run full-parameter training where LoRA was intended.
-  Setting both spellings to different positive values also raises.
+- Set the rank with `actor_rollout_ref.model.lora_rank`. A positive nested
+  `model.lora.rank` raises a `ValueError` unless `lora_rank` has the same value.
 - `merge` is read only from the nested `actor_rollout_ref.model.lora.merge`.
-- The adapter path is the flat `actor_rollout_ref.model.lora_adapter_path`,
-  same rule as rank: a nested-only `lora.adapter_path` raises; setting both
-  spellings to different paths raises a `ValueError`. The FSDP wrap gate keys
-  on rank only, so pair an adapter with `lora_rank` until engine gating
-  unifies (#693): a rank-0 adapter path enables LoRA for the trainer without
-  the engine wrapping PEFT.
+- To load a saved adapter, set `actor_rollout_ref.model.lora_adapter_path`.
+  Setting only the nested `model.lora.adapter_path` or specifying two different
+  paths raises a `ValueError`.
+  - With VeOmni diffusion, you can leave `lora_rank=0`. The engine reads the
+    rank and target modules from the adapter's `adapter_config.json`.
+  - FSDP and FSDP2 require `lora_rank > 0` to load a PEFT adapter. The path
+    alone enables LoRA in the trainer but leaves the adapter unloaded.
 - `alpha` is read only from the flat `actor_rollout_ref.model.lora_alpha`. The
   nested `lora.alpha` key is Megatron grammar and is unread: composed omni configs
   currently carry `lora.alpha: 32` next to `lora_alpha: 16` (both injected from
@@ -278,12 +274,12 @@ actor_rollout_ref:
 
 #### `diffusion_loss` — `DiffusionLossConfig`
 
-- `actor_rollout_ref.actor.diffusion_loss.loss_mode`: Loss registry key. One of `flow_grpo`, `flow_dppo`, `grpo_guard`, `diffusion_nft`, `omni_nft`, `dgpo`, `crd`, `awm`, `diffusion_art`, `dpo`, `dmd2`, `dance_grpo`, `distill_kl`, `distill_fm_mse`.
+- `actor_rollout_ref.actor.diffusion_loss.loss_mode`: Loss registry key. One of `flow_grpo`, `flow_dppo`, `grpo_guard`, `diffusion_nft`, `omni_nft`, `dgpo`, `crd`, `awm`, `diffusion_art`, `dpo`, `dmd2`, `tdm`, `pdmd`, `dance_grpo`, `distill_kl`, `distill_fm_mse`.
 - `actor_rollout_ref.actor.diffusion_loss.clip_ratio`: PPO-style clip ratio for diffusion policy loss (FlowGRPO default is very small, e.g. `1e-4`).
 - `actor_rollout_ref.actor.diffusion_loss.adv_clip_max`: Max absolute advantage before computing the policy loss (must be `> 0`).
 - `actor_rollout_ref.actor.diffusion_loss.mix_beta`: DiffusionNFT β for positive / implicit-negative prediction mixing (must be `> 0`).
 - `actor_rollout_ref.actor.diffusion_loss.ref_kl_coef`: DiffusionNFT prediction-space reference MSE coefficient.
-- `actor_rollout_ref.actor.diffusion_loss.adaptive_weight_min`: DiffusionNFT minimum adaptive denominator for x0 reconstruction losses (must be `> 0`).
+- `actor_rollout_ref.actor.diffusion_loss.adaptive_weight_min`: Positive lower bound for the DiffusionNFT x0 reconstruction denominator and the PDMD student–teacher normalizer.
 - `actor_rollout_ref.actor.diffusion_loss.dpo_beta`: DPO inverse temperature for pairwise flow-matching preference loss.
 - `actor_rollout_ref.actor.diffusion_loss.crd_beta`: CRD implicit reward scale (finite, positive; default `1.0`).
 - `actor_rollout_ref.actor.diffusion_loss.crd_kl_min`: Minimum reward-adaptive anchor coefficient, between zero and `ref_kl_coef`.
@@ -298,12 +294,56 @@ actor_rollout_ref:
 - `actor_rollout_ref.actor.diffusion_loss.kl_mask_threshold`: Flow-DPPO divergence threshold for masking high-KL updates (must be `> 0`).
 - `actor_rollout_ref.actor.diffusion_loss.add_kl_coefficient`: Whether Flow-DPPO normalizes mean drift by the scheduler SDE noise scale.
 
+#### Projected distribution matching distillation (PDMD)
+
+The [MiniMax H3 recipe](pdmd_trainer.md) uses the built-in PDMD adapter to train
+a four- or eight-step text-to-video-with-audio student. For other architectures,
+set `actor_rollout_ref.model.external_lib` to the Python module that registers
+your adapter for `pdmd`.
+
+Use the synchronous V1 trainer with `algorithm.trainer_type=distillation`. Set `algorithm.distillation_method`,
+`actor_rollout_ref.model.algorithm` and `actor_rollout_ref.actor.diffusion_loss.loss_mode`
+to `pdmd`. The actor uses the frozen base as its teacher, so keep the external teacher
+runtime disabled. The rollout must record all transitions with zero noise and no guidance.
+Use FSDP2 with LoRA and one sample per microbatch. Set
+`actor_rollout_ref.model.policy_state_adapters=[fake]` to add the fake-score adapter.
+LoRA configuration automatically puts the student adapter (`default`) first.
+
+V1 passes `pdmd_seed`, `pdmd_update_index`, `pdmd_critic_steps` and `pdmd_fake_score_lr`
+in `data.meta_info`. The adapter uses the seed and update index to sample fresh noise,
+manages a separate fake-score optimizer and schedules its updates before the student update.
+
+The adapter returns `prediction`, `target` and `critic` for each update. Each tensor pair
+is a two-element `(video, audio)` tuple with the sample axis first in both tensors.
+Keep stereo channels inside each audio sample.
+
+- For a student update, pass the student, teacher and fake-score endpoints as `prediction`, `target` and `critic`, respectively.
+- For a fake-score update, pass predicted and target velocities as `prediction` and `target`, and set `critic=None`.
+
+The following settings live under `actor_rollout_ref.actor.diffusion_loss`.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `pdmd_critic_steps` | 5 | Fake-score updates the adapter should run per student update. |
+| `pdmd_fake_score_lr` | 1e-5 | Learning rate for the adapter's fake-score optimizer. The student uses `actor.optim.lr`. |
+| `pdmd_projection_eps` | 1e-8 | Stabilizer added to the squared student–critic residual norm. |
+| `adaptive_weight_min` | 1e-5 | PDMD reuses this DiffusionNFT setting as the floor for the student–teacher normalizer. Each sample and modality uses its own mean absolute residual before projection. |
+| `pdmd_loss_clamp` | 5.0 | Upper bound on each finite per-sample, per-modality MSE before weighting. |
+| `video_weight`, `audio_weight` | 1.0 each | Positive weights for the two independently projected losses. |
+
+`pdmd/{stage}_{modality}_clipped` reports the fraction of samples whose finite MSE exceeds
+`pdmd_loss_clamp` for each stage (`student`, `fake_score`) and modality (`video`, `audio`).
+
+PDMD does not support rollout correction.
+Leave `bypass_mode=false`, `rollout_is=null` and `rollout_rs=null` in both
+`algorithm.rollout_correction` and `actor_rollout_ref.actor.rollout_correction`.
+
 #### Actor-level extras
 
 - `actor_rollout_ref.actor.loss_scale_factor`: Optional global scale on the diffusion loss; `null` disables.
 - `actor_rollout_ref.actor.use_kl_loss` / `kl_loss_coef`: Enable KL against the reference policy (FlowGRPO).
 - `actor_rollout_ref.actor.use_distill_loss`: Enable teacher-anchored online policy distillation.
-- `actor_rollout_ref.actor.distill_loss_mode`: `distill_kl` or `distill_fm_mse`.
+- `actor_rollout_ref.actor.distill_loss_mode`: `distill_kl`. `distill_fm_mse` works only as `diffusion_loss.loss_mode` — see [DanceOPD](../algo/danceopd.md).
 - `actor_rollout_ref.actor.distill_loss_coef`: Distillation loss coefficient.
 - `distillation.enabled` / `distillation.teacher_models.<name>.{key,model_path,world_size}` / `distillation.teacher_key` / `distillation.{n_gpus_per_node,nnodes}`: Frozen teachers (routed per sample, colocated or on their own pool) that produce the `teacher_*` batch keys the distillation losses consume — see [Diffusion On-Policy Distillation](../algo/diffusion_opd.md).
 - `actor_rollout_ref.actor.rollout_correction.*`: Per-actor mirror of `algorithm.rollout_correction` (used when `bypass_mode=True` for per-step RS inside `diffusion_loss`).
@@ -438,7 +478,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.algo.noise_level`: Magnitude of SDE noise inside the active window (larger → more diversity, often lower quality).
 - `actor_rollout_ref.rollout.algo.sde_type`: SDE variant: `sde` or `cps`.
 - `actor_rollout_ref.rollout.algo.sde_window_size`: Active SDE window length in denoising steps; `null` = all steps.
-- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` envelope for random window-start sampling; `null` = entire trajectory. Keep `end` below `num_inference_steps` so the final denoising step is not a training timestep; with `sde_type=cps` that step adds no noise, so a window reaching it, or a set `sde_window_size` with no range, is rejected.
+- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` bounds for random window starts. The default `null` covers the entire trajectory. With `sde_type=cps` and a fixed window size, end the window before the final step because that step adds no noise. [MiniMax H3 PDMD](pdmd_trainer.md) replays the full `[0, num_inference_steps)` window, including the clean endpoint, with `sde_window_size=num_inference_steps`, `noise_level=0` and `calculate_log_probs=false`.
 - `actor_rollout_ref.rollout.algo.sample_strategy`: MixGRPO sliding-window scheduler: `random` (fresh window each step) or `progressive` (advance by `sde_window_size` every `iters_per_group` iterations).
 - `actor_rollout_ref.rollout.algo.iters_per_group`: Training iterations spent at each progressive window position (must be `> 0` when `sample_strategy=progressive`).
 - `actor_rollout_ref.rollout.algo.sde_window_seed`: Base seed for random window draws (`sample_strategy=random`).
@@ -467,7 +507,8 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.mode`: Must be `async` (`sync` was removed).
 - `actor_rollout_ref.rollout.n`: Samples per prompt (FlowGRPO group size; usually `> 1`).
 - `actor_rollout_ref.rollout.seed`: Base seed for deterministic training rollout RNG. Per-step base is `seed + global_step - 1`; `null` disables seeding.
-- `actor_rollout_ref.rollout.rollout_attn_backend`: vLLM-Omni diffusion attention backend. One of `FLASH_ATTN`, `FLASH_ATTN_HUB`, `FLASH_ATTN_3_HUB`, `TORCH_SDPA`. Must match `model.attn_backend` (default `FLASH_ATTN_3_HUB` ↔ `_flash_3_varlen_hub`).
+- `actor_rollout_ref.rollout.seed_group_size`: Samples of a prompt that share one `initial_seed` (default `null`: ungrouped). Must be at least 2 and divide `rollout.n`. Needs V1 `sync`, `trainer.v1.sampler.drop_incomplete_groups=true`, and `uses_seed_groups = True` on the loss and the rollout pipeline.
+- `actor_rollout_ref.rollout.rollout_attn_backend`: vLLM-Omni diffusion attention backend. One of `FLASH_ATTN`, `FLASH_ATTN_HUB`, `FLASH_ATTN_3_HUB`, `TORCH_SDPA`, `CUDNN_ATTN`. Must match `model.attn_backend` (default `FLASH_ATTN_3_HUB` ↔ `_flash_3_varlen_hub`).
 - `actor_rollout_ref.rollout.step_execution`: When `true`, run the registered pipeline in step-execution (continuous / stepwise batching) mode. See {doc}`../start/rollout_batching`.
 - `actor_rollout_ref.rollout.max_num_seqs`: Max concurrent sequences in the engine; also the request-level batching capacity knob.
 - `actor_rollout_ref.rollout.gpu_memory_utilization`: Fraction of GPU memory for the vLLM-Omni cache.

@@ -27,8 +27,8 @@ import ray
 import torch
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.workers.engine_workers import TrainingWorker
 from verl_omni.workers.utils.losses import diffusion_loss
@@ -49,22 +49,14 @@ _FILL_BASE = 7.25
 _FILL_STEP = -0.1
 
 
-def _skip_or_fail(reason: str) -> None:
-    """Treat missing prerequisites as failures in an explicitly selected NPU smoke."""
-    if os.environ.get("DEVICE_NAME") == "npu" or get_device_name() == "npu":
-        pytest.fail(reason)
-    pytest.skip(reason)
-
-
 def _require_model_path() -> str:
     """Resolve the NPU checkpoint override while retaining the GPU fixture default."""
     model_path = _DEFAULT_MODEL_PATH
     if os.environ.get("DEVICE_NAME") == "npu" or get_device_name() == "npu":
         model_path = os.path.expanduser(os.environ.get("MODEL_PATH", model_path))
-    if not os.path.isdir(model_path):
-        _skip_or_fail(
-            f"Tiny Qwen-Image model not found at {model_path!r}. Provide the model or adjust _DEFAULT_MODEL_PATH."
-        )
+    assert os.path.isdir(model_path), (
+        f"Tiny Qwen-Image model not found at {model_path!r}. Provide the model or adjust _DEFAULT_MODEL_PATH."
+    )
     return model_path
 
 
@@ -72,7 +64,7 @@ class LoRAFSDPTestWorker(TrainingWorker):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def report_fsdp_topology(self):
         import torch.distributed as dist
-        from verl.utils.fsdp_utils import fsdp_version
+        from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
 
         return {
             "fsdp_version": fsdp_version(self.engine.module),
@@ -170,9 +162,9 @@ def _resolve_lora_test_device_count(strategy: str) -> int:
     else:
         device_count = resolve_requested_num_gpus(default_num_gpus=max(2 if strategy == "fsdp2" else 1, visible_gpus))
     if strategy == "fsdp2" and device_count < 2:
-        _skip_or_fail("FSDP2 LoRA adapter tests require at least 2 devices to exercise sharded summon/writeback.")
+        pytest.fail("FSDP2 LoRA adapter tests require at least 2 devices to exercise sharded summon/writeback.")
     if device_count > 1 and device_count % 2 != 0:
-        _skip_or_fail(f"Need even device count for cp=2/fsdp_size=device_count test, got {device_count}")
+        pytest.fail(f"Need even device count for cp=2/fsdp_size=device_count test, got {device_count}")
     return device_count
 
 
@@ -341,7 +333,7 @@ def _run_copy_ema_adapter_test(strategy: str) -> None:
 def test_diffusers_fsdp_lora_adapter_switch(strategy):
     """Run the adapter-switch contract on the selected accelerator and FSDP strategy."""
     if not (is_cuda_available or is_npu_available):
-        _skip_or_fail("A CUDA or Ascend NPU accelerator is required for FSDP LoRA adapter tests.")
+        pytest.fail("A CUDA or Ascend NPU accelerator is required for FSDP LoRA adapter tests.")
     _run_lora_adapter_switch_test(strategy)
 
 
@@ -349,5 +341,5 @@ def test_diffusers_fsdp_lora_adapter_switch(strategy):
 def test_diffusers_fsdp_lora_adapter_copy_ema(strategy):
     """Run the adapter copy/EMA contract on the selected accelerator and FSDP strategy."""
     if not (is_cuda_available or is_npu_available):
-        _skip_or_fail("A CUDA or Ascend NPU accelerator is required for FSDP LoRA adapter tests.")
+        pytest.fail("A CUDA or Ascend NPU accelerator is required for FSDP LoRA adapter tests.")
     _run_copy_ema_adapter_test(strategy)

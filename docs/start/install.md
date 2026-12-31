@@ -1,6 +1,6 @@
 # Installation
 
-Last updated: 12/16/2026
+Last updated: 12/29/2026
 
 For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -50,16 +50,18 @@ source .venv/bin/activate
 2. Install vLLM
 
 ```bash
-uv pip install vllm==0.33.0 --torch-backend=auto
+uv pip install vllm==0.35.0
 ```
 
 3. Install the rollout engine and training stack
 
 ```bash
-uv pip install -e ".[gpu]" --torch-backend=auto
+uv pip install -e ".[gpu]"
 ```
 
-In the cuda-compat environment, pass `--python "$CONDA_PREFIX/bin/python"` and use `--torch-backend=cu130` instead of `auto`.
+In the cuda-compat environment, pass `--python "$CONDA_PREFIX/bin/python"`.
+
+No `--torch-backend` is needed: the PyPI wheels of `torch==2.14.0` are the CUDA 13.0 builds, and PyTorch's `cu130` index lacks the `torchvision` and `torchaudio` versions vLLM 0.35.0 pins.
 
 > **Use uv, not pip.** If `pip install` fails with `ResolutionImpossible` ("Cannot install verl-omni ... conflicting dependencies"), rerun the command with `uv pip install` — pip cannot reconcile the core `verl`/`vllm-omni` pins against this repo's ranges, while uv applies the `[tool.uv] override-dependencies` in `pyproject.toml`.
 
@@ -74,6 +76,19 @@ In the cuda-compat environment, pass `--python "$CONDA_PREFIX/bin/python"` and u
 | `dev`       | `pytest`, `pre-commit`, …                                     | Local development / CI   |
 | `ocr`       | `Levenshtein`                                                 | OCR reward               |
 | `veomni`    | [VeOmni training backend](engine_backends.md#installing-veomni-alongside-vllm) | Diffusion and Qwen3-Omni Thinker training |
+
+### Test dependencies
+
+The CPU unit job (`.github/workflows/cpu_unit_tests.yml`) installs the extras its
+tests rely on:
+
+```bash
+uv pip install -e ".[audio,omni,dev,ocr,veomni]"
+```
+
+The sanity job additionally installs `ruff==0.12.2`, which `tests/special_sanity/`
+runs and tests against. On macOS, `brew install bash` — the smoke launcher tests
+need Bash >= 4, and macOS still ships Bash 3.2.
 
 ### Flash Attention 3
 
@@ -96,6 +111,17 @@ On older GPUs, prefer FA2 over the FA3 default — both use the same `kernels` H
 actor_rollout_ref.model.attn_backend=flash_varlen_hub
 actor_rollout_ref.rollout.rollout_attn_backend=FLASH_ATTN_HUB
 ```
+
+### cuDNN attention
+
+`native` / `TORCH_SDPA` leaves the kernel choice to PyTorch. With the pinned vLLM that choice excludes cuDNN: importing vLLM turns cuDNN attention off for the whole process ([vllm#74787](https://github.com/vllm-project/vllm/issues/74787)), and the training workers import vLLM too. To use cuDNN, select it on both sides:
+
+```bash
+actor_rollout_ref.model.attn_backend=_native_cudnn
+actor_rollout_ref.rollout.rollout_attn_backend=CUDNN_ATTN
+```
+
+Both backends enable cuDNN only around their own attention calls, so vLLM's setting stays unchanged. There is no fallback: a shape that cuDNN cannot run, such as a key/value length of 1, raises an error.
 
 ### Flash Attention 2 (omni trainer)
 
@@ -131,7 +157,7 @@ python -c "import verl_omni; print('VeRL-Omni ready')"
 
 CUDA Dockerfile: [`docker/Dockerfile.cuda`](https://github.com/verl-project/verl-omni/blob/main/docker/Dockerfile.cuda)
 
-The CUDA image is intended for NVIDIA GPU training and rollout. The base image is pinned to **CUDA 13.0.2** to match the cu130-pinned Python stack; changing it requires updating the torch backend and the pyproject pins together.
+The CUDA image is intended for NVIDIA GPU training and rollout. The base image is pinned to **CUDA 13.0.2** to match the PyPI torch wheels (CUDA 13.0 builds); changing it means updating the base image and the pyproject pins together.
 
 Build context is controlled by the repo-root [`.dockerignore`](https://github.com/verl-project/verl-omni/blob/main/.dockerignore); keep large local folders such as `.venv`, `data/`, and `checkpoints/` out of the context.
 

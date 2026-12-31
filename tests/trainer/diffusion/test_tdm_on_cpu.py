@@ -19,8 +19,8 @@ import pytest
 import torch
 from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni
 from verl_omni.trainer.diffusion.diffusion_algos import TDMLoss, get_diffusion_loss_fn
@@ -597,22 +597,26 @@ class TestTDMEngineLossRouting:
         actor_update.after_optimizer_step(engine, data)
         assert calls == [("default", "ema", 0.9)]
 
-    def test_non_finite_loss_checks_all_reduce(self, monkeypatch):
+    @pytest.mark.parametrize("sp_size", [1, 2])
+    def test_non_finite_loss_checks_all_reduce(self, monkeypatch, sp_size):
         from types import SimpleNamespace
 
-        from verl_omni.pipelines.sd3_tdm import actor_update
+        from verl_omni.pipelines.distillation import ensure_finite_loss
 
         calls = []
 
         def fake_all_reduce(tensor, op=None, group=None):
-            calls.append(op)
+            calls.append((op, group))
             tensor.zero_()
 
+        dp = object()
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
         monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
-        engine = SimpleNamespace(get_data_parallel_group=lambda: object())
+        engine = SimpleNamespace(ulysses_sequence_parallel_size=sp_size, get_data_parallel_group=lambda: dp)
         with pytest.raises(FloatingPointError, match="TDM loss is non-finite"):
-            actor_update._ensure_finite_loss(torch.tensor(1.0), engine, "TDM loss is non-finite")
-        assert calls == [torch.distributed.ReduceOp.MIN]
+            ensure_finite_loss(torch.tensor(1.0), engine, "TDM loss is non-finite")
+        expected = torch.distributed.group.WORLD if sp_size > 1 else dp
+        assert calls == [(torch.distributed.ReduceOp.MIN, expected)]
 
     def test_fake_phase_routes_through_loss_function(self, monkeypatch):
         from collections import defaultdict

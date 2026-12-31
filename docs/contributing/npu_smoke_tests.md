@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/23/2026.
+Last updated: 12/30/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -17,14 +17,14 @@ into these runners:
 
 | ID | Group | Name | Test entry point | NPUs (single-group run) |
 |---|---|---|---|---:|
-| 0 | core | vLLM-Omni rollout + sleep/wake-up | tests/workers/rollout/rollout_vllm/test_vllm_omni_generate_npu.py | 8 |
+| 0 | core | vLLM-Omni rollout + sleep/wake-up | tests/workers/rollout/vllm/test_vllm_omni_generate_npu.py | 8 |
 | 3 | core | Diffusers FSDP engine inference and training | tests/workers/test_diffusers_fsdp_engine_npu.py | 8 |
 | 4 | core | Diffusion agent loop, request and step execution | tests/agent_loop/test_diffusion_agent_loop_npu.py::test_diffusion_single_turn_npu | 8 |
 | 5 | core | Unseeded multi-worker rollout diversity | tests/agent_loop/test_diffusion_agent_loop_npu.py::test_rollout_without_seed_npu | 8 |
 | 6 | core | Seeded multi-worker rollout reproducibility | tests/agent_loop/test_diffusion_agent_loop_npu.py::test_rollout_seed_reproducibility_npu | 8 |
 | 7 | core | Standalone vLLM reward engine and OCR scoring | tests/reward_loop/test_reward_engine_npu.py::test_standalone_reward_engine_npu | 8 |
-| 11 | core | Reward restart determinism and JPEG rule scoring | tests/reward_loop/test_reward_engine_npu.py::test_deterministic_reward_reproducibility_single_replica_npu; ::test_deterministic_reward_reproducibility_multi_replica_npu; ::test_rule_reward_npu | 8 |
-| 12 | core | Request batching and step-execution output contracts | tests/workers/rollout/rollout_vllm/test_vllm_omni_generate_contracts_npu.py | 8 |
+| 11 | core | JPEG rule reward scoring | tests/reward_loop/test_reward_engine_npu.py::test_rule_reward_npu | 8 |
+| 12 | core | Request batching and step-execution output contracts | tests/workers/rollout/vllm/test_vllm_omni_generate_contracts_npu.py | 8 |
 | 13 | core | FSDP/FSDP2 engine inference and training with SP=2 | tests/workers/test_diffusers_fsdp_engine_sp_npu.py | 8 |
 | 14 | core | Ulysses SP=2/SP=4 forward and backward equivalence | tests/workers/test_diffusers_ulysses.py | 8 |
 | 15 | core | FSDP2 trainable snapshot restore | tests/workers/test_trainable_snapshot_gpu.py | 8 |
@@ -32,8 +32,6 @@ into these runners:
 | 17 | core | Omni tool-agent image generation | tests/agent_loop/test_omni_agent_loop_worker_npu.py | 8 |
 | 28 | core | FSDP2 LoRA adapter switch and EMA | tests/workers/test_diffusers_fsdp_lora_adapter.py | 8 |
 | 30 | core | Image previews and H3 offload placeholders | tests/trainer/diffusion/test_artifact_preview_dump_npu.py; tests/pipelines/test_minimax_h3_meta_output_npu.py | 8 |
-| 1 | e2e | Qwen-Image FlowGRPO trainer | tests/special_e2e/run_flowgrpo_qwen_image_npu.sh | 8 |
-| 2 | e2e | Wan2.2 DanceGRPO trainer with Qwen2.5-VL reward | tests/special_e2e/run_dancegrpo_wan22_npu.sh | 8 |
 | 18 | e2e | Qwen-Image FlowGRPO V1 sync | tests/special_e2e/run_flowgrpo_qwen_image_v1_npu.sh | 8 |
 | 19 | e2e | Qwen-Image-Edit FlowGRPO V1 sync | tests/special_e2e/run_flowgrpo_qwen_image_edit_npu.sh | 8 |
 | 20 | e2e | Qwen-Image online DPO V1 sync | tests/special_e2e/run_online_dpo_qwen_image_npu.sh | 8 |
@@ -111,14 +109,6 @@ NUM_NPUS=8 python3 -m pytest -v -s tests/reward_loop/test_reward_engine_npu.py
 ```
 
 All nonzero exits, including native abort 134, fail the smoke group.
-
-### Wan2.2 trainer with a reward model
-
-With eight NPUs, test 2 runs one DanceGRPO training step with six actor NPUs
-and a dedicated TP=2 Qwen2.5-VL reward engine on two NPUs. Prepare the
-Qwen2.5-VL-3B-Instruct checkpoint before an offline run; set
-`REWARD_MODEL_PATH` to its local directory
-when needed. The test must complete training and exit 0.
 
 ### Qwen-Image V1 trainer variants
 
@@ -219,9 +209,6 @@ tests/special_e2e/**, pyproject.toml,
 Prefer tiny checkpoints that can be generated and validated offline. Prepare
 shared checkpoints in the workflow, model-specific core checkpoints in pytest
 fixtures, and trainer checkpoints in their end-to-end launchers.
-The Wan2.2 launcher prepares and validates its checkpoint
-before training, so selecting only the core group does not prepare Wan2.2
-weights.
 Builders should reuse a valid cached checkpoint, rebuild missing or stale
 components, and reload saved assets when file-presence checks are not
 sufficient. Keep checkpoint paths overridable and do not overwrite shared
@@ -308,8 +295,8 @@ runs both groups.
 
 ## Runtime Environment
 
-Each job reserves eight NPUs on `linux-aarch64-a2b4-8`, a 120 minute timeout,
-16 GiB shared memory, and this image:
+Each job requests eight NPUs from the shared `linux-aarch64-a2-8` pool.
+It has a 120-minute timeout, 16 GiB of shared memory, and uses this image:
 
 ```text
 swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-verl-omni-a2:v010-vllm030-omni030
@@ -337,8 +324,8 @@ its tag directly and the sync step is dropped.
 The workflow prints CANN details, npu-smi output, relevant Ascend variables,
 and the synced vLLM component versions.
 
-The FlowGRPO and DanceGRPO end-to-end launchers source CANN and ATB before
-starting the workload:
+The FlowGRPO end-to-end launchers source CANN and ATB before starting the
+workload:
 
 ```bash
 source "${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/set_env.sh"

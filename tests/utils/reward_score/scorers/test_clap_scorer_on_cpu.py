@@ -26,7 +26,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from verl import DataProto
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop import reward_model_executor as executor_module
 from verl_omni.reward_loop.reward_manager.audio import AudioRewardManager
 from verl_omni.reward_loop.reward_manager.multi import MultiVisualRewardManager

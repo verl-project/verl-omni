@@ -30,7 +30,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 from transformers import Qwen2_5_VLConfig
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import FSDPOptimizerConfig
 from verl.workers.engine.base import BaseEngine
 
@@ -131,6 +131,7 @@ class TestBuildARHfModelConfig:
 
         assert hf_cfg.path == local_te_dir
         assert hf_cfg.load_tokenizer is False
+        assert hf_cfg.use_fused_kernels is False
         assert hf_cfg.override_config == {"attn_implementation": "sdpa"}
         assert hf_cfg.lora_rank == 8
         assert hf_cfg.lora_alpha == 16
@@ -682,9 +683,9 @@ class TestConfigureArModuleDispatch:
 
         lora_module = build_lora_module(module)
         assert lora_module.model.model.visual is module.model.visual
-        out = lora_module.model.model.visual(torch.zeros(2, 3), grid_thw=torch.zeros(1, 3))
-        torch.testing.assert_close(out, torch.tensor([0.0]))
-        assert out.device == module.device
+        out = lora_module.model.model.visual(torch.zeros(2, 3), grid_thw=torch.zeros(1, 3), return_dict=True)
+        torch.testing.assert_close(out.pooler_output, torch.tensor([0.0]))
+        assert out.pooler_output.device == module.device
 
     def test_build_module_leaves_other_adapters_unchanged(self):
         from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
@@ -728,7 +729,7 @@ class TestConfigureArModuleDispatch:
         with (
             patch.object(DiffusionModelARBase, "peek_class", return_value=ar_cls),
             patch.object(FSDPEngineWithLMHead, "_build_fsdp_module", fake_super_build),
-            patch("verl_omni.utils.fsdp_utils.apply_fsdp2", fake_apply),
+            patch("verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2", fake_apply),
         ):
             out = engine._build_fsdp_module(module)
 
@@ -762,7 +763,7 @@ class TestConfigureArModuleDispatch:
         with (
             patch.object(DiffusionModelARBase, "peek_class", return_value=None),
             patch.object(FSDPEngineWithLMHead, "_build_fsdp_module", fake_super_build),
-            patch("verl_omni.utils.fsdp_utils.apply_fsdp2", fake_apply),
+            patch("verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2", fake_apply),
         ):
             out = engine._build_fsdp_module(module)
 

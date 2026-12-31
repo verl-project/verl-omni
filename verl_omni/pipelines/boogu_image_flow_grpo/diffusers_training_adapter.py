@@ -23,12 +23,12 @@ from typing import Optional
 
 import torch
 from tensordict import TensorDict
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
-from verl_omni.pipelines.utils import scheduler_num_train_timesteps
 from verl_omni.workers.config import DiffusionModelConfig
+from verl_omni.workers.utils.diffusion import scheduler_num_train_timesteps
 
 from .common import (
     apply_boogu_text_cfg,

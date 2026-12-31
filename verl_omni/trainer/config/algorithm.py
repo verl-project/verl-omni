@@ -20,9 +20,22 @@ from typing import Optional
 from verl.base_config import BaseConfig
 from verl.trainer.config.algorithm import AlgoConfig, RolloutCorrectionConfig
 
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import OLD_POLICY_DECAY_SCHEDULES
+__all__ = [
+    "OLD_POLICY_DECAY_SCHEDULES",
+    "DeterminismConfig",
+    "DiffusionAlgoConfig",
+    "OmniAlgoConfig",
+    "RolloutCorrectionConfig",
+]
 
-__all__ = ["DeterminismConfig", "DiffusionAlgoConfig", "OmniAlgoConfig", "RolloutCorrectionConfig"]
+
+OLD_POLICY_DECAY_SCHEDULES = {
+    "copy": (0, 0.0, 0.0, 0.0),
+    "linear_to_0_3": (0, 0.0, 0.001, 0.3),
+    "linear_to_0_5": (0, 0.0, 0.001, 0.5),
+    "linear_from_0_25_to_0_5": (0, 0.25, 0.001, 0.5),
+    "delayed_linear_to_0_999": (75, 0.0, 0.0075, 0.999),
+}
 
 
 @dataclass
@@ -30,7 +43,7 @@ class DiffusionAlgoConfig(BaseConfig):
     """Diffusion-specific algorithm config."""
 
     trainer_type: str = "policy_gradient"
-    # Distillation method when trainer_type="distillation"; only "tdm" is implemented.
+    # Distillation method when trainer_type="distillation".
     distillation_method: str = "tdm"
     sample_source: str = "online"
     adv_estimator: str = "flow_grpo"
@@ -58,7 +71,7 @@ class DiffusionAlgoConfig(BaseConfig):
         valid_trainer_types = {"policy_gradient", "composite_policy_gradient", "direct_preference", "distillation"}
         if self.trainer_type not in valid_trainer_types:
             raise ValueError(f"Invalid trainer_type: {self.trainer_type}. Must be one of {sorted(valid_trainer_types)}")
-        valid_distillation_methods = {"tdm"}
+        valid_distillation_methods = {"tdm", "pdmd"}
         if self.distillation_method not in valid_distillation_methods:
             raise ValueError(
                 f"Invalid distillation_method: {self.distillation_method}. "
@@ -110,7 +123,14 @@ class DeterminismConfig(BaseConfig):
     # Master seed shared by deterministic components; required when enable=true.
     seed: Optional[int] = None
 
+    # Require deterministic PyTorch algorithms during diffusion FSDP actor updates.
+    strict_actor: bool = False
+
     def __post_init__(self):
+        if not isinstance(self.strict_actor, bool):
+            raise ValueError("trainer.determinism.strict_actor must be a boolean.")
+        if self.strict_actor and not self.enable:
+            raise ValueError("trainer.determinism.strict_actor=true requires trainer.determinism.enable=true.")
         if not self.enable:
             return
         if isinstance(self.seed, bool) or not isinstance(self.seed, int) or not 0 <= self.seed < 2**32:

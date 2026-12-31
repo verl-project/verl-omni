@@ -1,6 +1,6 @@
 # Installation (Intel GPU)
 
-Last updated: 12/06/2026
+Last updated: 12/30/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -14,7 +14,10 @@ For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For Ascend NPU,
 
 On Intel GPU the Docker image is the supported path. It builds on vLLM's official
 XPU image, which already ships torch for XPU, oneCCL, the Intel GPU user-mode
-driver and vLLM 0.33.0.
+driver and vLLM 0.35.0.
+That image runs Python 3.14; `pyproject.toml`'s `override-dependencies` replaces the verl pin's
+`tensordict<=0.10.0` cap with `tensordict>=0.11.0` on every platform, so CI exercises the same range
+(0.11.0 is the first release with Python 3.14 wheels).
 
 ```bash
 git clone https://github.com/verl-project/verl-omni.git
@@ -29,12 +32,12 @@ Build context is controlled by the repo-root [`.dockerignore`](https://github.co
 
 | Argument       | Default                                              | Purpose                                         |
 | -------------- | ---------------------------------------------------- | ----------------------------------------------- |
-| `BASE_IMAGE`   | `vllm/vllm-openai-xpu:v0.33.0`                       | torch for XPU, oneCCL, Intel GPU driver, vLLM   |
+| `BASE_IMAGE`   | `vllm/vllm-openai-xpu:v0.35.0`                       | torch for XPU, oneCCL, Intel GPU driver, vLLM   |
 | `VERL_GIT_REF` | [`.github/verl_pin.txt`](../../.github/verl_pin.txt) | verl commit to install                          |
 
 ### Install into an existing vLLM XPU environment
 
-The same steps work in any environment that already has `vllm==0.33.0+xpu`.
+The same steps work in any environment that already has `vllm==0.35.0+xpu`.
 Pin the XPU builds first, so the resolver cannot replace them with CUDA or CPU wheels:
 
 ```bash
@@ -116,7 +119,7 @@ the Intel counterpart of `CUDA_VISIBLE_DEVICES`.
 ```bash
 xpu-smi discovery
 python -c "import torch; print('torch', torch.__version__, '| XPU', torch.xpu.is_available(), torch.xpu.device_count())"
-python -c "from verl.utils.device import get_device_name, get_nccl_backend; print('verl', get_device_name(), get_nccl_backend())"
+python -c "from verl.utils.distributed.device import get_device_name, get_nccl_backend; print('verl', get_device_name(), get_nccl_backend())"
 python -c "from vllm.platforms import current_platform; print('vllm', current_platform.device_type)"
 python -c "from vllm_omni.platforms import current_omni_platform; print('vllm-omni', current_omni_platform.device_type)"
 python -c "import verl_omni; print('VeRL-Omni ready')"
@@ -190,13 +193,12 @@ FSDP2 with CPU offload on Arc Pro B60: verl's parameter and optimizer offload an
 own `CPUOffloadPolicy` (`fsdp_config.offload_policy=True`), for FlowGRPO with LoRA and
 full fine-tuning, DiffusionNFT and online DPO.
 
-FlowGRPO with the trainer and rollout on separate GPUs, synchronous and fully
-async (`run_flowgrpo_qwen_image_separate.sh` and
-`run_flowgrpo_qwen_image_v1_separate_async.sh`), also runs on Arc Pro B60 and
+FlowGRPO with the trainer and rollout on separate GPUs, fully async
+(`run_flowgrpo_qwen_image_v1_separate_async.sh`), also runs on Arc Pro B60 and
 B70. Weights sync through the XCCL checkpoint engine from verl-hardware-plugin,
 which registers under both `nccl` and `xccl`, so recipes keep the default
-`checkpoint_engine.backend=nccl`. The two smoke scripts pre-check `nccl` by
-importing the CUDA engine, so on Intel GPU run them with `CKPT_BACKEND=xccl`,
+`checkpoint_engine.backend=nccl`. The smoke script pre-checks `nccl` by
+importing the CUDA engine, so on Intel GPU run it with `CKPT_BACKEND=xccl`,
 which selects the XCCL engine and pre-checks it instead.
 
 Omni-modality training (`main_omni`) on Arc Pro B70, with

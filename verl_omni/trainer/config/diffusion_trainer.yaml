@@ -70,7 +70,7 @@ algorithm:
   # direct_preference (DPO, DiffusionNFT, AWM) or distillation (TDM)
   trainer_type: policy_gradient
 
-  # Distillation method used when trainer_type is distillation; only tdm is implemented
+  # Distillation method used when trainer_type is distillation (tdm or pdmd)
   distillation_method: tdm
 
   # Sample provenance: online (rollout+reward engines) or offline (actor-only, precomputed batches)
@@ -178,6 +178,9 @@ trainer:
     # Master seed shared by deterministic components; required when enable=true.
     seed: null
 
+    # Require deterministic PyTorch algorithms during diffusion FSDP actor updates.
+    strict_actor: false
+
   # Number of epochs in training
   total_epochs: 30
 
@@ -272,7 +275,7 @@ trainer:
   # Device to run training on (e.g., "cuda", "cpu")
   device: cuda
 
-  # Whether to use the V1 trainer (TransferQueue + ReplayBuffer architecture).
+  # Whether to use the V1 trainer (TransferQueue + streaming data actor architecture).
   # True by default since v0.3.0; False selects the deprecated legacy (v0)
   # diffusion trainer (offline DPO stays on v0 by design).
   use_v1: true
@@ -281,11 +284,18 @@ trainer:
   # and actor_rollout_ref.model.train_ar=true. Removed in v0.5.0.
   train_ar: false
 
+  # Take the old log-probs of each step's first mini-batch from its own training forward instead of a separate one.
+  # V1 policy-gradient trainers with an FSDP actor only; see docs/start/diffusion_v1.md.
+  reuse_proximal_anchor: false
+
   # V1 trainer mode configs (mirrors verl/trainer/config/ppo_trainer.yaml `trainer.v1`).
   v1:
 
     # Fetch declared trajectory tensors on workers; requires sync mode, a supporting pipeline and rollout-side rewards.
     worker_side_trajectory: false
+
+    # Maximum bytes of CPU trajectory tensor storage retained per worker between calls. Zero disables reuse.
+    trajectory_cache_max_bytes: 0
 
     # Reporting-only diagnostics; no tuning, stopping, recovery or checkpoint actions.
     watchdog:
@@ -336,7 +346,7 @@ trainer:
     # One weight sync per trainer step; actor PPO mini-batches are unchanged.
     colocate_async:
 
-      # Number of warmup batches to add before the training loop starts.
+      # Number of warmup batches (at least 1) to add before the training loop starts.
       num_warmup_batches: 1
 
     # Asynchronous diffusion trainer with separate trainer and rollout.
@@ -344,7 +354,7 @@ trainer:
     # (nccl/nixl/mooncake/...) for trainer -> standalone rollout weight sync.
     separate_async:
 
-      # Number of warmup batches to add before the training loop starts.
+      # Number of warmup batches (at least 1) to add before the training loop starts.
       num_warmup_batches: 1
 
       # Frequency of parameter synchronization between trainer and rollout.
@@ -380,7 +390,7 @@ trainer:
         # Window size for calculating average switch cost.
         switch_cost_window_size: 3
 
-    # Replay buffer sampling strategy.
+    # Data actor sampling strategy.
     sampler:
 
       # Maximum number of model versions a trajectory can span.
@@ -396,7 +406,7 @@ trainer:
       # Maximum replacement rounds for incomplete groups within one training sample call.
       max_incomplete_group_refill_rounds: 3
 
-      # ReplayBuffer TransferQueue poll cadence in seconds. null = auto: 0.05 in
+      # Data actor TransferQueue poll cadence in seconds. null = auto: 0.05 in
       # sync mode (sample() waits on this poll loop and the upstream 2.0s sleep
       # adds up to 2s of idle time per gen stage), 2.0 in separate_async mode.
       poll_interval: null
@@ -599,7 +609,7 @@ transfer_queue:
 skip:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs.
-  _target_: verl.utils.skip.SkipManagerConfig
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
 
   # V0 diffusion rollout replay.
   rollout:
@@ -640,7 +650,7 @@ skip:
 omni_skip:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs.
-  _target_: verl_omni.utils.skip.OmniSkipConfig
+  _target_: verl_omni.trainer.utils.skip.OmniSkipConfig
 
   # Colocated reward-model scoring.
   reward:
@@ -658,7 +668,7 @@ omni_skip:
     action: cache
 
   # Recomputed old log-probs (policy gradient only); conflicts with
-  # algorithm.rollout_correction.bypass_mode.
+  # algorithm.rollout_correction.bypass_mode and trainer.reuse_proximal_anchor.
   old_log_prob:
 
     # Whether to enable this role.

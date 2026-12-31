@@ -140,12 +140,23 @@ Padding Utilities
 .. automodule:: verl_omni.workers.utils.padding
    :members: embeds_padding_2_no_padding
 
+Diffusion Training Helpers
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Convenience wrappers that dispatch to the registered subclass for the
+current architecture. The Diffusers FSDP engine and the agent loop call
+into these helpers rather than touching the registry directly.
+
+.. automodule:: verl_omni.workers.utils.diffusion
+   :members: build_scheduler, set_timesteps,
+             prepare_model_inputs, forward_and_sample_previous_step
+
 Worker Configs
 ~~~~~~~~~~~~~~~~~
 
 The configs below are dataclass mirrors of the YAML / Hydra options consumed
 by the engine workers. They are typically built from
-:class:`omegaconf.DictConfig` via :func:`verl.utils.config.omega_conf_to_dataclass`.
+:class:`omegaconf.DictConfig` via :func:`verl.utils.misc.config.omega_conf_to_dataclass`.
 
 .. autoclass:: verl_omni.workers.config.DiffusionModelConfig
    :members:

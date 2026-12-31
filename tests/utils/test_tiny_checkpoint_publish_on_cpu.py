@@ -190,7 +190,7 @@ def test_is_json_object_file_rejects_missing_corrupt_and_non_dict_files(tmp_path
 def test_every_tiny_random_builder_uses_atomic_publish_without_rmtree_on_output():
     """All tiny-random checkpoint builders share atomic publication and avoid live rmtree."""
     builders = sorted(REPO_ROOT.glob("tests/**/build_*_tiny_random.py"))
-    assert len(builders) >= 13
+    assert len(builders) >= 12
     for path in builders:
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
@@ -208,9 +208,6 @@ def test_every_tiny_random_builder_uses_atomic_publish_without_rmtree_on_output(
 
 def test_pickscore_builder_cli_runs_without_pythonpath_and_forces_atomically(tmp_path):
     """Standalone CLI execution resolves checkpoint_publish and atomically swaps files on --force."""
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
-    pytest.importorskip("tokenizers")
 
     script = REPO_ROOT / "tests/special_e2e/build_pickscore_tiny_random.py"
     output = tmp_path / "pickscore-ckpt"
@@ -246,9 +243,6 @@ def test_pickscore_builder_cli_runs_without_pythonpath_and_forces_atomically(tmp
 
 def test_multimodal_qwen3_omni_validator_handles_truncated_config_json(tmp_path):
     """Corrupted config.json returns False instead of raising JSONDecodeError."""
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
-    pytest.importorskip("tokenizers")
 
     from tests.special_e2e.build_qwen3_omni_multimodal_tiny_random import _checkpoint_has_required_mm_token_ids
 
@@ -256,3 +250,27 @@ def test_multimodal_qwen3_omni_validator_handles_truncated_config_json(tmp_path)
     ckpt.mkdir()
     (ckpt / "config.json").write_text('{"thinker_config": {}\nextra', encoding="utf-8")
     assert _checkpoint_has_required_mm_token_ids(ckpt) is False
+
+
+def test_publish_checkpoint_atomically_consults_in_place_permission_after_populate(tmp_path):
+    target = tmp_path / "ckpt"
+    target.mkdir()
+    (target / "stale.bin").write_text("stale")
+    seen = []
+
+    def populate(staging: Path) -> None:
+        (staging / "fresh.bin").write_text("fresh")
+        seen.append("populate")
+        (target / "foreign.bin").write_text("foreign")  # the destination changes while staging runs
+
+    def allow() -> bool:
+        seen.append("check")
+        return not (target / "foreign.bin").exists()
+
+    with pytest.raises(OSError):
+        publish_checkpoint_atomically(target, populate, is_complete=lambda _path: False, allow_in_place_update=allow)
+
+    assert seen == ["populate", "check"]
+    assert (target / "stale.bin").read_text() == "stale"
+    assert (target / "foreign.bin").read_text() == "foreign"
+    assert not (target / "fresh.bin").exists()

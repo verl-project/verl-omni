@@ -12,23 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests for the SwanLab branch of ``BaseRayDiffusionTrainer._maybe_log_val_generations``."""
+"""CPU tests for the SwanLab branch of ``PolicyGradientDiffusionTrainerV1._maybe_log_val_generations``."""
 
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import swanlab
 import torch
+import wandb
+from omegaconf import OmegaConf
 from PIL import Image
+from verl.utils.logger.tracking import Tracking, ValidationGenerationsLogger
 
-pytest.importorskip("diffusers")
-wandb = pytest.importorskip("wandb")
-from omegaconf import OmegaConf  # noqa: E402  (after importorskip guards)
-from verl.utils.tracking import Tracking, ValidationGenerationsLogger  # noqa: E402
-
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec  # noqa: E402
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer  # noqa: E402
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
 
 class _RecordingValLogger:
@@ -66,7 +63,7 @@ def _clips(n=2, t=4, h=32, w=32):
 
 def _log(stub, outputs, **kwargs):
     n = outputs.shape[0] if hasattr(outputs, "shape") else len(outputs)
-    BaseRayDiffusionTrainer._maybe_log_val_generations(
+    PolicyGradientDiffusionTrainerV1._maybe_log_val_generations(
         stub, [f"prompt {i}" for i in range(n)], outputs, [float(i) for i in range(n)], **kwargs
     )
 

@@ -25,8 +25,7 @@ from tensordict import NonTensorData, NonTensorStack, TensorDict
 from transfer_queue import KVBatchMeta
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
 from verl.protocol import DataProto
-from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop import diffusion_agent_loop_tq
 from verl_omni.agent_loop.composite_agent_loop_tq import CompositeAgentLoopWorkerTQ
@@ -44,9 +43,11 @@ from verl_omni.agent_loop.diffusion_agent_loop_tq import (
 )
 from verl_omni.agent_loop.single_turn_agent_loop import DiffusionSingleTurnAgentLoop
 from verl_omni.agent_loop.utils import derive_rollout_seed, per_rollout_seeds_or_entropy
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.reward_loop.streaming import create_async_reward_client
 from verl_omni.trainer.diffusion.v1 import tq_utils
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import DiffusionStreamingDataloaderAsync
+from verl_omni.workers.config.diffusion.rollout import DiffusionRolloutConfig
 from verl_omni.workers.config.reward import StreamingRewardConfig
 
 
@@ -409,6 +410,60 @@ async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("base_seed", [42, None])
+async def test_grouped_seeds(monkeypatch, base_seed):
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.async_reward_client = None
+    worker.rollout_config = DiffusionRolloutConfig(name="vllm_omni", n=24, seed_group_size=6)
+    requests = []
+
+    async def record_request(self, sampling_params, **kwargs):
+        requests.append(sampling_params)
+        return SimpleNamespace(
+            prompt_ids=torch.tensor([[1, 2]]),
+            response_diffusion_output=torch.zeros(1, 3, 2, 2),
+            response_logprobs=None,
+            reward_score=0.5,
+            num_turns=1,
+            extra_fields={},
+        )
+
+    writer = AsyncMock()
+    monkeypatch.setattr(DiffusionAgentLoopWorker, "_run_agent_loop", record_request)
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", AsyncMock())
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", writer)
+    for prompt_index in range(2):
+        await worker._run_prompt(
+            {
+                "uid": f"p{prompt_index}",
+                "agent_name": "diffusion_single_turn_agent",
+                "index": prompt_index,
+                "gen_batch_seq": 0,
+            },
+            {"global_steps": 1},
+            {"validate": False, "step": 1},
+            prompt_index,
+            rollout_base_seed=base_seed,
+        )
+        written = writer.await_args.kwargs
+        monkeypatch.setattr(tq_utils.tq, "kv_batch_get", lambda fields=written["fields"], **kwargs: fields)
+        batch = tq_utils.diffusion_tq_batch_to_dataproto(SimpleNamespace(**written))
+        assert batch.non_tensor_batch["initial_seed"].tolist() == [row["initial_seed"] for row in requests[-24:]]
+    seeds = [row["initial_seed"] for row in requests]
+    assert len(set(seeds)) == 8
+    assert seeds == np.repeat(seeds[::6], 6).tolist()
+    actions = {row["seed"] for row in requests}
+    assert len(actions) == 48 and actions.isdisjoint(seeds)
+    await worker._run_prompt(
+        {"uid": "validation", "agent_name": "diffusion_single_turn_agent"},
+        {"seed": 7},
+        {"validate": True, "step": 1},
+        0,
+    )
+    assert requests[-1] == {"seed": 7}
+
+
+@pytest.mark.asyncio
 async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
     """All of a prompt's session rows must land in a single batched TQ put."""
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
@@ -543,6 +598,10 @@ async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch,
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", put)
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", batch_put)
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "kv_list", lambda: {"train": tags})
+    # A stale group is evicted by the data actor's poll pass; mirror the queue's clear on the fake.
+    monkeypatch.setattr(
+        diffusion_agent_loop_tq.tq, "kv_clear", lambda *, partition_id, keys: [tags.pop(k, None) for k in keys]
+    )
     monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda value: value)
     worker._run_agent_loop = run_agent_loop
     await worker._run_prompt(
@@ -552,15 +611,21 @@ async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch,
         prompt_index=0,
     )
 
-    replay = ReplayBufferAsync(
-        trainer_mode="colocate_async",
-        trainer_config={},
+    actor = DiffusionStreamingDataloaderAsync.__new__(DiffusionStreamingDataloaderAsync)
+    actor.trainer_mode = "colocate_async"
+    actor._init_replay_state(
         max_off_policy_threshold=threshold,
         max_off_policy_strategy="drop",
         sampler_kwargs={},
+        poll_interval=2.0,
     )
-    assert replay.get_sampleable_count(global_steps=5, partition_id="train") == expected_count
-    assert tags["sample"] == {"is_prompt": True, "status": "finished", "global_steps": min(versions) + 1}
+    sampleable, _, _ = actor.poll_once(5, "train", 0)
+    assert len(sampleable) == expected_count
+    if expected_count:
+        assert tags["sample"] == {"is_prompt": True, "status": "finished", "global_steps": min(versions) + 1}
+    else:
+        # The consuming poll evicts a stale group from the queue.
+        assert "sample" not in tags
 
 
 def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):

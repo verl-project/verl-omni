@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for pre-ray.init() determinism env propagation in V0 and V1 diffusion entrypoints."""
+"""CPU tests for pre-ray.init() determinism env propagation through utils.config and the V1 entrypoints."""
 
 import os
 from types import SimpleNamespace
@@ -20,7 +20,8 @@ import pytest
 from omegaconf import OmegaConf
 
 from verl_omni.reward_loop.reward_model import _prepare_engine_config
-from verl_omni.trainer import main_diffusion, main_diffusion_v1, main_omni
+from verl_omni.trainer import main_diffusion_v1, main_omni
+from verl_omni.utils.misc.config import determinism_requested, export_full_determinism_env
 
 _DETERMINISM_ENV_KEYS = (
     "VERL_FULL_DETERMINISM",
@@ -161,13 +162,13 @@ def _make_diffusion_config(
         ({"actor_det": True, "actor_seed": 11, "rm_enable": True, "rm_det": True, "rm_seed": 22}, True, "11"),
     ],
 )
-def test_determinism_env_selection(monkeypatch, kwargs, expected_requested, expected_seed):
+def test_determinism_env_selection_through_utils_config(monkeypatch, kwargs, expected_requested, expected_seed):
     _clear_determinism_env(monkeypatch)
     config = _make_diffusion_config(**kwargs)
 
-    assert main_diffusion._determinism_requested(config) is expected_requested
+    assert determinism_requested(config) is expected_requested
     if expected_requested:
-        main_diffusion._export_full_determinism_env(config)
+        export_full_determinism_env(config)
         assert os.environ["VERL_FULL_DETERMINISM"] == "1"
         assert "VLLM_BATCH_INVARIANT" not in os.environ
         assert os.environ["PYTHONHASHSEED"] == expected_seed
@@ -185,7 +186,7 @@ def test_determinism_env_selection(monkeypatch, kwargs, expected_requested, expe
         (False, 77, {"full_determinism": True}, True, 77, "77"),
     ],
 )
-def test_named_engine_determinism_matches_prepare_engine_config(
+def test_prepare_engine_config_inherits_named_engine_determinism(
     monkeypatch,
     base_det,
     base_seed,
@@ -209,8 +210,8 @@ def test_named_engine_determinism_matches_prepare_engine_config(
     assert bool(effective_engine.rollout.full_determinism) is expected_det
     assert effective_engine.rollout.seed == expected_engine_seed
 
-    assert main_diffusion._determinism_requested(config) is expected_det
-    main_diffusion._export_full_determinism_env(config)
+    assert determinism_requested(config) is expected_det
+    export_full_determinism_env(config)
     if expected_det:
         assert os.environ["VERL_FULL_DETERMINISM"] == "1"
         assert os.environ["PYTHONHASHSEED"] == expected_env_seed

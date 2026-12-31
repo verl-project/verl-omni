@@ -27,6 +27,7 @@ from verl_omni.pipelines.minicpm.prompt_parity import (
     MINICPM_ENGINE_AUDIO_SLOT,
     MINICPM_ENGINE_IMAGE_SLOT,
     MINICPM_IMAGE_SLOT,
+    MINICPM_VIDEO_SLOT,
     MiniCPMMediaTokens,
     bind_minicpm_processor,
     flatten_block_content_to_slots,
@@ -39,7 +40,7 @@ from verl_omni.pipelines.minicpm.thinker_training_adapter import (
     split_minicpm_forward_kwargs,
 )
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
 
 _SPECIAL_TOKENS = {
     "<image>": 100,
@@ -403,12 +404,17 @@ def test_flatten_block_content_does_not_mutate_input():
 
 
 def test_flatten_block_content_rejects_unsupported_blocks():
-    with pytest.raises(ValueError, match="cannot render content block type 'video'"):
-        flatten_block_content_to_slots([{"role": "user", "content": [{"type": "video", "video": "/tmp/x.mp4"}]}])
+    with pytest.raises(ValueError, match="cannot render content block type 'foo'"):
+        flatten_block_content_to_slots([{"role": "user", "content": [{"type": "foo", "foo": "bar"}]}])
     with pytest.raises(ValueError, match="content blocks must be dicts"):
         flatten_block_content_to_slots([{"role": "user", "content": ["raw string"]}])
     # string content passes through untouched
     assert flatten_block_content_to_slots([{"role": "user", "content": "plain"}])[0]["content"] == "plain"
+    # video blocks render to their slot like the other media
+    flattened = flatten_block_content_to_slots(
+        [{"role": "user", "content": [{"type": "video", "video": "/tmp/x.mp4"}]}]
+    )
+    assert flattened[0]["content"] == MINICPM_VIDEO_SLOT
 
 
 def test_wrapper_apply_chat_template_flattens_and_delegates():
@@ -529,7 +535,8 @@ def test_bind_upgrades_processor_in_place():
 
 
 def test_bound_processor_survives_dill_roundtrip():
-    dill = pytest.importorskip("dill")
+    import dill
+
     processor = bind_minicpm_processor(_StubProcessor())
     restored = dill.loads(dill.dumps(processor))
     # datasets ships the dataset (holding the processor) into .filter workers;

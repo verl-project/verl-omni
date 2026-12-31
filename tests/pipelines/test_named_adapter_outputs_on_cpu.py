@@ -29,13 +29,13 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 from verl_omni.pipelines.diffusion_rollout_output import quantize_pixels, rollout_output, with_visual_artifacts
 from verl_omni.pipelines.request_batch import requested_outputs_for_batch, split_diffusion_output_by_request
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     ArtifactContractError,
     artifact_fields,
     artifacts_from_fields,
     select_artifact,
 )
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 def _format(native, architecture="QwenImagePipeline", request_id="request"):

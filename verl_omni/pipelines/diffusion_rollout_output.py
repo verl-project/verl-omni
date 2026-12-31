@@ -33,7 +33,7 @@ import torch
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     MediaArtifact,
     MediaSpec,
     is_decoded_visual,

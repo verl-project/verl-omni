@@ -146,13 +146,11 @@ def test_optional_terms_are_rejected_before_resource_allocation():
         validate_reward_model_terms(cfg)
 
 
-@pytest.mark.parametrize("invalid", ["legacy", "executor", "kwargs"])
+@pytest.mark.parametrize("invalid", ["executor", "kwargs"])
 def test_entrypoint_rejects_fsdp_before_trainer_selection(monkeypatch, invalid):
     cfg = config()
     cfg.reward.reward_model.n_gpus_per_node = 2
-    if invalid == "legacy":
-        cfg.trainer.use_v1 = False
-    elif invalid == "executor":
+    if invalid == "executor":
         cfg.reward.models.pickscore.executor.model = "unsupported.Adapter"
     else:
         cfg.reward.models.pickscore.executor.kwargs = {"dtype": "float16"}
@@ -201,7 +199,7 @@ async def test_clipscore_batches_sharded_features_and_preserves_request_scales()
 
 def test_pinned_verl_worker_hooks_and_wrap_config_contract():
     from verl.single_controller.ray import RayWorkerGroup
-    from verl.utils.fsdp_utils import _select_fsdp2_wrap_targets
+    from verl.workers.engine.fsdp.utils.fsdp_utils import _select_fsdp2_wrap_targets
 
     for name in ("_get_master_addr_port", "_create_worker"):
         assert inspect.signature(getattr(native_fsdp._RankWorkerGroup, name)) == inspect.signature(

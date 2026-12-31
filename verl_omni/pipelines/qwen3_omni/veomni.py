@@ -187,7 +187,7 @@ def setup_backend(model_config, engine_config) -> None:
         raise NotImplementedError("Qwen3-Omni Thinker with VeOmni requires ulysses_parallel_size=1.")
     if not model_config.use_remove_padding:
         raise NotImplementedError("Qwen3-Omni Thinker with VeOmni requires use_remove_padding=True.")
-    from verl_omni.utils.config import resolve_lora_config
+    from verl_omni.utils.misc.config import resolve_lora_config
 
     # A resolver ValueError means LoRA was requested in some spelling; its flat-key
     # hint is a dead end where the flat key is refused too.
@@ -202,7 +202,7 @@ def setup_backend(model_config, engine_config) -> None:
     if lora_settings.enabled:
         raise NotImplementedError(veomni_lora_error)
 
-    from verl.workers.engine.veomni.utils import MOE_PARAM_HANDERS
+    from verl.workers.engine.veomni.utils.veomni_utils import MOE_PARAM_HANDERS
 
     MOE_PARAM_HANDERS[model_type] = map_qwen3_omni_moe_param
 

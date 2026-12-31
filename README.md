@@ -17,6 +17,7 @@
 It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
 ## News 🔥
+- **[2026-12]** [Qwen-Image 2.1](examples/flowgrpo_trainer/qwen_image_21/README.md) now supports full-weight text-to-image FlowGRPO with a VeOmni actor and vLLM-Omni rollout.
 - **[2026-12]** VeRL-Omni was presented at the 2026 Ascend Open Source Software Conference in Beijing. [Slides](https://drive.google.com/file/d/1myA1XE0W-tZsUQKDVtA5GysqFcr2vtzo/view?usp=drive_link) are shared.
 - **[2026-11]** **Qwen3-Omni** now supports **[True On-Policy](docs/algo/true_on_policy.md)** RL (0-diff bitwise-equal train–rollout log-probs) with [GSPO](examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_true_on_policy_v1.sh).
 - **[2026-11]** 🔥 Day 0 support for **MiniMax-H3-Image** (6-step PDD text-to-image & editing) with [DiffusionNFT](examples/diffusionnft_trainer/minimax_h3_image/README.md) LoRA and multi-reward dense-text OCR training.
@@ -145,7 +146,7 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>✅</td>
   </tr>
   <tr>
-    <td><a href="examples/flowgrpo_trainer/cosmos3/README.md">Cosmos3-Edge</a></td>
+    <td><a href="examples/flowgrpo_trainer/cosmos3/README.md">Cosmos3 (Edge 4B / Nano 16B)</a></td>
     <td>World model / Diffusion</td>
     <td>Text → Image, Text + Image → Video</td>
     <td>FlowGRPO (LoRA)</td>
@@ -220,9 +221,9 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>✅</td>
   </tr>
   <tr>
-    <td rowspan="7">SD3.5</td>
-    <td rowspan="7">Diffusion generator</td>
-    <td rowspan="7">Text → Image</td>
+    <td rowspan="8">SD3.5</td>
+    <td rowspan="8">Diffusion generator</td>
+    <td rowspan="8">Text → Image</td>
     <td>DPO</td>
     <td>✅</td>
   </tr>
@@ -236,6 +237,10 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
   </tr>
   <tr>
     <td><a href="docs/algo/diffusion_opd.md">DiffusionOPD</a> (incl. MOPD)</td>
+    <td>✅</td>
+  </tr>
+  <tr>
+    <td><a href="docs/algo/danceopd.md">DanceOPD</a></td>
     <td>✅</td>
   </tr>
   <tr>
