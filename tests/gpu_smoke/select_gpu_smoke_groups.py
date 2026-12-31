@@ -113,7 +113,6 @@ GROUP_PATTERNS = {
         "tests/special_e2e/*h3*",
         "tests/special_e2e/tiny_imagebind/**",
         "tests/special_e2e/*qwen_image*",
-        "tests/special_e2e/*dual_grpo*",
         "tests/special_e2e/*bagel*",
         "tests/special_e2e/*pickscore*",
         "tests/pipelines/test_minimax_h3*",
