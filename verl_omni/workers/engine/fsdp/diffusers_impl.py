@@ -1986,6 +1986,7 @@ class CompositeFSDPEngine(BaseEngine):
             trust_remote_code=diffusion_model_config.trust_remote_code,
             use_shm=diffusion_model_config.use_shm,
             enable_gradient_checkpointing=diffusion_model_config.enable_gradient_checkpointing,
+            use_fused_kernels=bool(getattr(diffusion_model_config, "use_fused_kernels", False)),
             lora_rank=diffusion_model_config.lora_rank,
             lora_alpha=diffusion_model_config.lora_alpha,
             target_modules=ar_target_modules,

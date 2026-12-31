@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci-e2e-diffusion GPU smoke tests (4-GPU): end-to-end diffusion training paths
 # on the V1 trainers — sync (Qwen-Image-Edit, Qwen-Image, online DPO, DiffusionNFT,
-# DiffusionART, MiniMax-H3 T2VA/FL2VA/Ref2VA), separate_async (FlowGRPO),
+# DiffusionART, DualGRPO, MiniMax-H3 T2VA/FL2VA/Ref2VA), separate_async (FlowGRPO),
 # colocate_async (SD3), and the two-teacher OPD sync and separate_async cells —
 # plus image-preview, H3 offload-placeholder and V1 checkpoint-recovery checks.
 
@@ -89,5 +89,9 @@ run_test 16 "V1 colocate TransferQueue checkpoint recovery" \
 run_test 17 "DiffusionART v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
     bash tests/special_e2e/run_diffusionart_qwen_image.sh "${diffusion_trainer_args[@]}"
+
+run_test 18 "DualGRPO v1 sync trainer e2e" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
+    bash tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh "${diffusion_trainer_args[@]}"
 
 gpu_smoke_summary

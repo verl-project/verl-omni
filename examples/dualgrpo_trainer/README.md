@@ -217,7 +217,7 @@ See the [Metrics Documentation](../../docs/start/metrics.md) for diffusion train
 
 A minimal DualGRPO smoke lives at
 [`tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh`](https://github.com/verl-project/verl-omni/blob/main/tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh).
-It launches `main_diffusion_v1` in sync mode with `trainer.v1.sampler.drop_incomplete_groups=True`, and exercises dummy parquet → `composite_single_turn_agent` (AR rewrite + DiT images) → `MultiVisualRewardManager` with named `reward.models.ocr` on a dedicated reward pool → AR `reward/ar` aggregation → LoRA update. It is not registered in the GPU CI list.
+It launches `main_diffusion_v1` in sync mode with `trainer.v1.sampler.drop_incomplete_groups=True`, and exercises dummy parquet → `composite_single_turn_agent` (AR rewrite + DiT images) → `MultiVisualRewardManager` with named `reward.models.ocr` on a dedicated reward pool → AR `reward/ar` aggregation → LoRA update. GPU CI runs it in the `ci-e2e-diffusion` group.
 
 Requires tiny checkpoints at `~/models/tiny-random/Qwen-Image` and `~/models/tiny-random/qwen3-vl`. Defaults to 4 GPUs (3 actor/rollout + 1 reward). From the repository root:
 

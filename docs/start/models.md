@@ -50,7 +50,7 @@ requirements.
 | Diffusion-DPO (V1 sync — default) | `examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_v1.sh` | 4×GPU |
 | DiffusionNFT (V1 sync — default) | `examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh` | 4×GPU |
 | [DiffusionART](../algo/diffusionart.md) (LoRA, V1 sync; GPU smoke e2e) | `examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh` | 4×GPU (planned) |
-| [DualGRPO](../algo/dualgrpo.md) (V1 sync LoRA joint; v0 full-weight AR-only and joint async reward) | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh`; v0 `run_qwen_image_ar_grpo.sh`, `run_qwen_image_async_reward.sh` | V1 LoRA / v0 AR-only: 4×GPU; v0 async reward: 6×GPU (4 actor/rollout + 2 async reward) |
+| [DualGRPO](../algo/dualgrpo.md) (V1 sync LoRA joint, GPU smoke e2e; v0 full-weight AR-only and joint async reward) | `examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_v1.sh`; v0 `run_qwen_image_ar_grpo.sh`, `run_qwen_image_async_reward.sh` | V1 LoRA / v0 AR-only: 4×GPU; v0 async reward: 6×GPU (4 actor/rollout + 2 async reward); LoRA smoke: 4×GPU |
 
 **Reward model:** `Qwen/Qwen3-VL-8B-Instruct` (OCR VLM judge, TP=4 colocated).
 DualGRPO joint training scores the DiT with
@@ -519,7 +519,7 @@ trainer's README in `examples/`.
 | [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — | — |
 | [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionART](../algo/diffusionart.md) | GPU smoke e2e | — | — | — | — | — | — | WIP | — | — | — | — | — | — |
-| [DualGRPO](../algo/dualgrpo.md) | Manual smoke (V1 LoRA / v0) | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| [DualGRPO](../algo/dualgrpo.md) | GPU smoke e2e | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | [AWM](../algo/awm.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
 | [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | — | NPU ✅ | — | — | — | — | — | — |
 | [DanceOPD](../algo/danceopd.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — |
