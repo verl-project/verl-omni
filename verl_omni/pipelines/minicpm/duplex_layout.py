@@ -249,24 +249,20 @@ class MiniCPMODuplexLayout:
         bad_token_ids = [int(value) for value in getattr(tokenizer, "bad_token_ids", None) or ()]
         return [tts_pad, *bad_token_ids, chunk_eos]
 
-    def resolve_default_ref_audio(self, model_path: str | None) -> DuplexRefAudio | None:
-        """The snapshot's bundled reference clip, resolved as the engine resolves it.
-
-        ``<model>/assets/HT_ref_audio.wav`` read as float32, channels averaged
-        to mono, resampled to the stream rate when the file's differs. The
-        engine embeds this clip in every audio session and refuses to open
-        one without it, so a checkpoint that bundles none fails here too.
+    @staticmethod
+    def resolve_default_ref_audio_path(model_path: str | None) -> Path | None:
+        """Locate ``<model>/assets/HT_ref_audio.wav``, resolving hub ids on demand.
 
         Args:
-            model_path: The checkpoint directory; a hub repo id resolves its
-                ``assets/`` at the hub's current revision.
+            model_path: The checkpoint directory or hub repo id; ``None`` or empty
+                returns ``None`` for a reference-less context.
 
         Returns:
-            The clip; ``None`` only when ``model_path`` is empty.
+            Path to the bundled reference WAV, or ``None`` when ``model_path`` is empty.
 
         Raises:
-            RecordSetError: When the checkpoint bundles no usable asset or a
-                hub id cannot be resolved.
+            RecordSetError: When the checkpoint bundles no ``assets/HT_ref_audio.wav``
+                or a hub id cannot be resolved.
         """
         if not model_path:
             return None
@@ -286,6 +282,30 @@ class MiniCPMODuplexLayout:
                 f"model {model_path!r} bundles no assets/HT_ref_audio.wav; the engine embeds it in every "
                 "audio duplex session and refuses to open one without it — the replay cannot match the engine context"
             )
+        return path
+
+    def resolve_default_ref_audio(self, model_path: str | None) -> DuplexRefAudio | None:
+        """The snapshot's bundled reference clip, resolved as the engine resolves it.
+
+        ``<model>/assets/HT_ref_audio.wav`` read as float32, channels averaged
+        to mono, resampled to the stream rate when the file's differs. The
+        engine embeds this clip in every audio session and refuses to open
+        one without it, so a checkpoint that bundles none fails here too.
+
+        Args:
+            model_path: The checkpoint directory; a hub repo id resolves its
+                ``assets/`` at the hub's current revision.
+
+        Returns:
+            The clip; ``None`` only when ``model_path`` is empty.
+
+        Raises:
+            RecordSetError: When the checkpoint bundles no usable asset or a
+                hub id cannot be resolved.
+        """
+        path = self.resolve_default_ref_audio_path(model_path)
+        if path is None:
+            return None
         import soundfile as sf
 
         waveform, file_rate = sf.read(str(path), dtype="float32", always_2d=False)

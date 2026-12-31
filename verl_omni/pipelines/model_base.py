@@ -1184,10 +1184,12 @@ class OmniRolloutPipelineBase:
         """Return the ``open_session`` fields the adapter owns.
 
         Merged into the duplex agent loop's session config: the driver's own
-        keys (``modalities``, ``action_capture``, ``seed``, ``temperature`` and
-        ``extra_body.auto_response``) win, a nested ``extra_body`` merges
-        key-wise. Return the fields a duplex session of this model needs beyond
-        the driver's own.
+        keys (``action_capture``, ``seed``, ``temperature`` and
+        ``extra_body.auto_response``) win, and a nested ``extra_body`` merges
+        key-wise. ``modalities`` stays the adapter's: omit it to let the
+        deployment's default output modalities apply, or name ``["text"]`` for
+        a text-only duplex deployment. Return the fields a duplex session of
+        this model needs beyond the driver's own.
 
         Args:
             model_path: The actor model path, or ``None`` when the loop has

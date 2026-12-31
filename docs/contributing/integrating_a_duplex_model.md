@@ -173,14 +173,22 @@ The duplex interface (`verl_omni/pipelines/model_base.py`):
   attached (`unit_mels` / `unit_mel_lens`). `model_path` is the actor
   checkpoint the engine resolved the bundled reference clip from.
 - **`duplex_session_config(model_path, instructions)`** — the `open_session`
-  fields the adapter owns. The driver owns `modalities`, `action_capture`,
-  `seed`, `temperature` and `extra_body.auto_response`; a nested `extra_body`
-  merges key-wise, so plugin keys survive. Pass `instructions` through when
-  the plugin builds its system prompt from the session instructions, as
-  MiniCPM-o's does: the loop refuses a row whose non-empty instructions the
-  config does not pass on, because the replay would score a context the
-  session never ran. MiniCPM-o returns
-  `{"extra_body": {"allow_speech_interruption": True}, "instructions": ...}`.
+  fields the adapter owns. The driver owns `action_capture`, `seed`,
+  `temperature` and `extra_body.auto_response`; everything else the adapter
+  returns — `modalities` included — rides through to admission, except a
+  non-`None` run-spec `top_p` or `top_k`, which replaces the adapter's value
+  before admission; a nested `extra_body` merges key-wise, so plugin keys
+  survive. Omit `modalities` to
+  let the deployment's default output modalities apply; a text-only duplex
+  deployment (a single Thinker stage) names `["text"]`, and passes the
+  reference clip explicitly as `ref_audio` (a WAV data URL) when the replay
+  context embeds it. Pass `instructions` through when the plugin builds its
+  system prompt from the session instructions, as MiniCPM-o's does: the loop
+  refuses a row whose non-empty instructions the config does not pass on,
+  because the replay would score a context the session never ran. MiniCPM-o
+  returns `{"modalities": ["text"], "ref_audio": <the bundled
+  assets/HT_ref_audio.wav as a WAV data URL>, "extra_body":
+  {"allow_speech_interruption": True}, "instructions": ...}`.
   `allow_speech_interruption` is the engine's speech-gated opt-in that keeps a
   sampled listen during user speech a listen, so speech before the user's turn
   end is the policy's own barge-in and scores as one.

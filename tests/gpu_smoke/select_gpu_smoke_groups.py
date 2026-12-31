@@ -100,6 +100,7 @@ GROUP_PATTERNS = {
         "verl_omni/models/vllm_omni/**",
         "verl_omni/pipelines/minicpm/**",
         "verl_omni/pipelines/model_base.py",
+        "verl_omni/agent_loop/omni_duplex_agent_loop.py",
         "tests/pipelines/test_qwen3_omni_veomni*",
         "verl_omni/trainer/config/omni/**",
         "verl_omni/trainer/omni/**",

@@ -27,7 +27,8 @@ from verl.utils.tensor import torch_functional as verl_F
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 
 from tests.pipelines._minicpm_duplex_fixtures import StubDuplexTokenizer
-from verl_omni.pipelines.minicpm.duplex_policy_measure import two_stage_logprob
+from verl_omni.pipelines.minicpm import duplex_training
+from verl_omni.pipelines.minicpm.duplex_policy_measure import two_stage_logprob, two_stage_logprobs
 from verl_omni.pipelines.minicpm.thinker_training_adapter import MiniCPMThinkerAdapter
 from verl_omni.utils.duplex.replay_payload import DUPLEX_REPLAY_KEY
 from verl_omni.workers.engine.fsdp.omni_impl import OmniFSDPEngine
@@ -363,6 +364,97 @@ class TestAdaptModelOutputs:
         assert output["log_probs"].is_nested and output["log_probs"].offsets().tolist() == [0, 7, 12]
         assert output["entropy"] is verl_output["entropy"]
 
+    def test_scoring_skips_mask_0_positions(self, monkeypatch):
+        """Only mask-1 rows reach the two-stage scoring.
+
+        Replay construction adds mask-0 audio placeholders and framing tokens for every unit, so the
+        unfiltered path used to copy and score full-vocabulary rows whose joint was then discarded.
+        """
+        micro_batch, _ = _duplex_micro_batch(seed=0)
+        logits = _packed_logits()
+        with torch.no_grad():
+            verl_output = _verl_model_output(logits, micro_batch, calculate_entropy=False)
+        scored_rows = []
+        real_chunk = duplex_training._two_stage_chunk
+
+        def counting_chunk(chunk_logits, token_ids, **kwargs):
+            scored_rows.append(chunk_logits.shape[0])
+            return real_chunk(chunk_logits, token_ids, **kwargs)
+
+        monkeypatch.setattr(duplex_training, "_two_stage_chunk", counting_chunk)
+        output = _hook(logits, verl_output, micro_batch, _model_config())
+
+        assert sum(scored_rows) == 3
+        assert sum(scored_rows) == int(micro_batch["response_mask"].values().sum())
+        # The replaced rows are unchanged from the unfiltered path's outcome: exactly the mask-1 rows.
+        assert (output["log_probs"].values() != verl_output["log_probs"].values()).nonzero().flatten().tolist() == [
+            2,
+            4,
+            9,
+        ]
+
+    def test_filtered_scoring_matches_the_unfiltered_reference_on_a_mixed_batch(self):
+        """Scoring the mask-1 rows only equals scoring every response row and discarding mask-0 results.
+
+        The reference rebuilds the unfiltered path: every response position's predicting row is
+        gathered and scored, verl's value kept wherever the mask is 0.
+        """
+        micro_batch, _ = _duplex_micro_batch(seed=0)
+        logits = _packed_logits()
+        with torch.no_grad():
+            verl_output = _verl_model_output(logits, micro_batch, calculate_entropy=False)
+        output = _hook(logits, verl_output, micro_batch, _model_config())
+
+        input_ids = micro_batch["input_ids"]
+        cu_seqlens = input_ids.offsets()
+        response_lengths = micro_batch["response_mask"].offsets().diff()
+        response_starts = cu_seqlens[1:] - response_lengths
+        in_response = torch.arange(int(response_lengths.max())) < response_lengths[:, None]
+        samples, response_index = in_response.nonzero(as_tuple=True)
+        rows_all = response_starts[samples] + response_index - 1
+        rolled = torch.roll(input_ids.values(), shifts=-1, dims=0)
+        joint_all = two_stage_logprobs(
+            logits[0, rows_all].float(),
+            rolled[rows_all],
+            chunk_eos_id=_CHUNK_EOS,
+            forbidden_index=_FORBIDDEN,
+            temperature=torch.tensor(_TEMPERATURES)[samples],
+        )
+        apply = micro_batch["response_mask"].values() != 0
+        expected = torch.where(apply, joint_all, verl_output["log_probs"].values()[rows_all])
+        unfiltered = verl_output["log_probs"].values().index_copy(0, rows_all, expected)
+        torch.testing.assert_close(output["log_probs"].values(), unfiltered, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+    def test_all_mask_0_response_returns_the_model_output_unchanged(self, monkeypatch, dtype):
+        """A duplex batch with no mask-1 response position skips scoring and still yields fp32 log_probs."""
+        micro_batch, _ = _duplex_micro_batch(seed=0)
+        response_mask = micro_batch["response_mask"]
+        micro_batch["response_mask"] = torch.nested.nested_tensor_from_jagged(
+            torch.zeros_like(response_mask.values()), response_mask.offsets()
+        )
+        logits = _packed_logits().to(dtype)
+        with torch.no_grad():
+            verl_output = _verl_model_output(logits, micro_batch, calculate_entropy=True)
+        scored_rows = []
+        real_chunk = duplex_training._two_stage_chunk
+
+        def counting_chunk(chunk_logits, token_ids, **kwargs):
+            scored_rows.append(chunk_logits.shape[0])
+            return real_chunk(chunk_logits, token_ids, **kwargs)
+
+        monkeypatch.setattr(duplex_training, "_two_stage_chunk", counting_chunk)
+        output = _hook(logits, verl_output, micro_batch, _model_config())
+
+        assert scored_rows == []
+        assert output["log_probs"].values().dtype == torch.float32
+        torch.testing.assert_close(
+            output["log_probs"].values(), verl_output["log_probs"].values().float(), rtol=0, atol=0
+        )
+        if dtype == torch.float32:
+            assert output["log_probs"] is verl_output["log_probs"]
+        assert output["entropy"] is verl_output["entropy"]
+
     def test_old_ref_and_update_forwards_score_identically_under_the_same_weights(self):
         micro_batch, _ = _duplex_micro_batch(seed=0)
         logits = _packed_logits()
@@ -385,7 +477,7 @@ class TestAdaptModelOutputs:
         output = _hook(logits, verl_output, micro_batch, _model_config())
         output["log_probs"].values()[[2, 4, 9]].sum().backward()
         gradient = logits.grad
-        # Finite despite the forced tts_pad row, whose unapplied joint is -inf.
+        # Finite: only mask-1 rows are scored; the forced tts_pad row keeps verl's value and gradient.
         assert torch.isfinite(gradient).all()
         moved = {tuple(position) for position in gradient.abs().sum(-1).nonzero().tolist()}
         assert moved == {(0, 2), (0, 4), (0, 9)}  # the packed logit row of each replaced position

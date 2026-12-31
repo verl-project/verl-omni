@@ -25,7 +25,10 @@ each episode's training replay through
 
 from __future__ import annotations
 
+import base64
 import os
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from vllm_omni.config.pipeline_registry import register_pipeline
@@ -42,6 +45,14 @@ from verl_omni.utils.duplex.replay_payload import DUPLEX_REPLAY_KEY, DuplexRepla
 #: standalone deploy writer runs without a rollout config in scope.
 DUPLEX_MAX_SESSIONS_ENV = "VERL_OMNI_DUPLEX_MAX_SESSIONS"
 DUPLEX_MAX_SESSIONS_DEFAULT = 16
+
+
+@lru_cache(maxsize=8)
+def _wav_data_url(path: str, mtime_ns: int, size: int) -> str:
+    """Encode a local WAV asset as a data URL for ``open_session``'s ``ref_audio`` field."""
+    del mtime_ns, size
+    return f"data:audio/wav;base64,{base64.b64encode(Path(path).read_bytes()).decode('ascii')}"
+
 
 __all__ = [
     "DUPLEX_MAX_SESSIONS_DEFAULT",
@@ -169,25 +180,36 @@ class MiniCPMODuplexRolloutAdapter(MiniCPMORolloutAdapter):
 
     @classmethod
     def duplex_session_config(cls, model_path: str | None, instructions: str | None = None) -> dict[str, Any]:
-        """The plugin key the duplex turn-taking depends on, and the session's system text.
+        """Session config for the single-stage Thinker-only duplex deployment.
 
-        ``extra_body.allow_speech_interruption`` is the engine's speech-gated
-        opt-in: a sampled ``listen`` on a unit marked as user speech stays a
-        listen, so speech before the user's turn end is the policy's own
-        barge-in and scores as one. ``instructions`` is passed through as the
-        session's instructions: the plugin builds the system prompt from it (a
-        falsy value selects the model default), exactly as the replay's context
-        layout does, so the session and the replay score the same text.
+        The single-stage deployment supports text output only
+        (``modalities=["text"]``), so vLLM-Omni skips auto-loading the bundled
+        ``assets/HT_ref_audio.wav`` unless ``ref_audio`` is passed explicitly.
+        Passing the same bundled clip as a WAV data URL keeps the engine's
+        session context aligned with :meth:`build_duplex_replay`.
+        ``extra_body.allow_speech_interruption`` keeps a sampled ``listen`` on
+        user speech so barge-ins remain policy decisions.
 
         Args:
-            model_path: The actor model path (unused).
+            model_path: The actor checkpoint path used to resolve the bundled
+                ``assets/HT_ref_audio.wav``, or ``None`` for a reference-less
+                context.
             instructions: The episode's system text, ``None`` or ``""`` for the
                 model default.
 
         Returns:
             The adapter's ``open_session`` fields.
         """
-        return {"extra_body": {"allow_speech_interruption": True}, "instructions": instructions or ""}
+        config: dict[str, Any] = {
+            "modalities": ["text"],
+            "extra_body": {"allow_speech_interruption": True},
+            "instructions": instructions or "",
+        }
+        ref_path = MiniCPMODuplexLayout.resolve_default_ref_audio_path(model_path)
+        if ref_path is not None:
+            stat = ref_path.stat()
+            config["ref_audio"] = _wav_data_url(str(ref_path), stat.st_mtime_ns, stat.st_size)
+        return config
 
     @classmethod
     def build_duplex_replay(
