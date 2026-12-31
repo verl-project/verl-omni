@@ -49,7 +49,7 @@ Review of others, from the detached worktree or with `gh`, never from the
 current branch `HEAD`:
 
 ```bash
-gh pr view <N> --json baseRefName,baseRefOid,headRefOid
+gh pr view <N> --json title,body,baseRefName,baseRefOid,headRefOid
 gh pr diff <N>
 gh pr view <N> --comments
 gh api --paginate repos/<owner>/<repo>/pulls/<N>/comments
@@ -61,8 +61,9 @@ regressions. Use individual commits for history, not to omit parts of the final
 diff. Re-check affected evidence if the reviewed head changes.
 
 Read the full conversation each round, including issue comments, review bodies,
-and inline review-thread comments. Feedback newer than the head commit is
-unaddressed. Check summaries against the source.
+and inline review-thread comments. Do not infer status from the head timestamp:
+feedback newer than the head commit may be retracted or answered without a
+new commit. Check summaries against the source.
 
 ## 3. Read the applicable rules
 
