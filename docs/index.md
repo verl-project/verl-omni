@@ -87,6 +87,7 @@ algo/omni_opd.md
 algo/deterministic_post_training.md
 algo/true_on_policy.md
 algo/rl_kernel_zero_mismatch.md
+algo/duplex_grpo.md
 algo/performance.md
 ```
 
@@ -141,6 +142,7 @@ examples/dapo_trainer.md
 examples/stage_skip.md
 examples/qwen3_tts/grpo_trainer_qwen3_tts.md
 examples/minicpm_o/opd_trainer_minicpm_o.md
+examples/minicpm_o/grpo_trainer_minicpm_o.md
 ```
 
 ```{toctree}
@@ -184,6 +186,7 @@ contributing/testing_guide.md
 contributing/testing_a_new_model.md
 contributing/integrating_prompt_embedding_cache.md
 contributing/integrating_an_omni_model.md
+contributing/integrating_a_duplex_model.md
 contributing/integrating_a_diffusion_model.md
 contributing/integrating_an_i2i_diffusion_model.md
 contributing/integrating_a_non_diffusers_model.md
