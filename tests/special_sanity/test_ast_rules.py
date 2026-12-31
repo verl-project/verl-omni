@@ -377,14 +377,20 @@ def test_reward_network_io_belongs_to_scorers(source: str, expected: list[str]) 
             'pytest.mark.skipif(accelerator.is_available() is False, reason="gpu")',
             ["VO013"],
         ),
-        ('import pytest\npytest.mark.skipif(enabled_gpu_count() < 2, reason="two GPUs")', []),
-        ('import pytest\npytest.mark.skipif(no_gpu, reason="torch.cuda.is_available()")', []),
-        ('import pytest\npytest.mark.skipif(not available(), reason="other dependency")', []),
-        ('import pytest\npytest.mark.skipif(not torch.npu.is_available(), reason="npu")', []),
+        ('import pytest\npytest.mark.skipif(enabled_gpu_count() < 2, reason="two GPUs")', ["VO013"]),
+        ('import pytest\npytest.mark.skipif(no_gpu, reason="torch.cuda.is_available()")', ["VO013"]),
+        ('import pytest\npytest.mark.skipif(not available(), reason="other dependency")', ["VO013"]),
+        ('import pytest\npytest.mark.skipif(not torch.npu.is_available(), reason="npu")', ["VO013"]),
+        ('import pytest\npytest.mark.skip(reason="gpu")', ["VO013"]),
+        ('import pytest\npytest.mark.xfail(reason="gpu")', ["VO013"]),
+        ('import pytest\npytest.skip("gpu")', ["VO013"]),
+        ('import pytest\npytest.xfail("gpu")', ["VO013"]),
+        ('import pytest\npytest.importorskip("soundfile")', ["VO013"]),
+        ("from pytest import skip\nskip('gpu')", ["VO013"]),
         ('import other\nother.mark.skipif(not torch.cuda.is_available(), reason="gpu")', []),
     ],
 )
-def test_cuda_skips_use_topology_helpers(source: str, expected: list[str]) -> None:
+def test_skip_markers_are_forbidden(source: str, expected: list[str]) -> None:
     assert [code for _line, code, _message in findings(TEST, ast.parse(source))] == expected
     assert not list(findings("verl_omni/utils/misc/example.py", ast.parse(source)))
 

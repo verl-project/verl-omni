@@ -410,7 +410,10 @@ def test_one_pr_reports_all_layers_and_turns_green_after_fixes(tmp_path: Path) -
         "tests/workers/test_sample_on_cpu.py": (
             "import pytest\nimport torch\n"
             'pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="gpu")\n',
-            'import pytest\npytestmark = pytest.mark.skipif(enabled_gpu_count() < 2, reason="two GPUs")\n',
+            "import pytest\nfrom tests.utils.gpu_test_topology import enabled_gpu_count\n"
+            "@pytest.fixture(autouse=True)\n"
+            "def _require_two_gpus() -> None:\n"
+            "    assert enabled_gpu_count() >= 2\n",
         ),
         "examples/model/config.yaml": ('model: "/home/alice/weights"\n', "model: org/model\n"),
         "examples/model/run_train.sh": (
@@ -670,9 +673,10 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
     ),
     "VO013": (
         "tests/workers/test_example_on_cpu.py",
-        b'import pytest, torch\npytest.mark.skipif(not torch.cuda.is_available(), reason="gpu")\n',
+        b'import pytest\nimport torch\npytest.mark.skipif(not torch.cuda.is_available(), reason="gpu")\n',
         "tests/workers/test_example_on_cpu.py",
-        b'import pytest\npytest.mark.skipif(enabled_gpu_count() < 1, reason="gpu")\n',
+        b"import pytest\nfrom tests.utils.gpu_test_topology import enabled_gpu_count\n"
+        b"@pytest.fixture(autouse=True)\ndef _require_gpu():\n    assert enabled_gpu_count()\n",
     ),
     "VO014": (
         "examples/demo/train.py",

@@ -29,9 +29,12 @@ from vllm_omni.model_executor.models.qwen3_omni.hf_numerics import hf_moe
 from tests.utils.gpu_test_topology import enabled_gpu_count
 from verl_omni.models.vllm_omni.qwen3_omni import hf_moe_decode_tiles
 
-pytestmark = pytest.mark.skipif(
-    not enabled_gpu_count() or torch.cuda.get_device_capability() != (9, 0), reason="requires a Hopper GPU"
-)
+
+@pytest.fixture(autouse=True)
+def _require_hopper_gpu() -> None:
+    assert enabled_gpu_count(), "requires a GPU"
+    assert torch.cuda.get_device_capability() == (9, 0), "requires a Hopper GPU"
+
 
 HIDDEN, INTERMEDIATE, NUM_EXPERTS, TOP_K, TOKENS = 2048, 768, 128, 8, 512
 DEVICE = get_device_name()

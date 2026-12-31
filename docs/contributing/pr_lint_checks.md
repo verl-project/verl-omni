@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/23/2026.
+Last updated: 12/31/2026.
 
 Apply `ready-for-ci` or any targeted GPU/NPU smoke label (`ci-core`, `ci-e2e-*`,
 `ci-npu*`) to run the `Lint` reusable workflow (`.github/workflows/pr-lint.yml`)
@@ -100,7 +100,7 @@ doc that enforces or defines it; the rules themselves stay in `AGENTS.md`,
 | `VO002` | Rollout workers and adapters | Depend on shared rollout contracts instead of training engine internals. |
 | `VO003` | `verl_omni/` | Reuse public APIs across packages and sibling reward scorers; keep private `_` helpers within their owning package (`reward_utils` stays shared). |
 | `VO004`, `VO005` | Pipeline helpers and Qwen-Image rollout adapters | Use explicit sampling seeds rather than hashing request IDs; compute padded Qwen-Image RoPE lengths with `txt_seq_lens_from_embeds()`. |
-| `VO006`, `VO007`, `VO013`, `VO017` | `tests/` | Check or propagate `pytest.main()` exit status; name CPU tests `test_*_on_cpu.py`; use GPU topology helpers instead of bare `torch.cuda.is_available()` skips; assert behavior directly rather than grepping `verl_omni/` source text. |
+| `VO006`, `VO007`, `VO013`, `VO017` | `tests/` | Check or propagate `pytest.main()` exit status; name CPU tests `test_*_on_cpu.py`; do not skip tests (`skipif`/`skip`/`xfail`/`importorskip` are rejected; gate with an autouse fixture over `enabled_gpu_count()`); assert behavior directly rather than grepping `verl_omni/` source text. |
 | `VO009`, `VO010` | `verl_omni/pipelines/` | Keep training and omni rollout adapters stateless (`@classmethod`/`@staticmethod`); import pipeline packages and registered adapter modules from their `__init__.py` entrypoints. |
 | `VO011` | Config dataclasses | Inherit `BaseConfig` (or a subclass), avoid `frozen=True` and `Literal[...]`, provide defaults (or `omegaconf.MISSING`, never `dataclasses.MISSING`), unconditionally call `super().__post_init__()` in subclasses, and export in `__all__`. |
 | `VO012`, `VO016` | Reward managers and scorers | Keep HTTP client imports in scorers rather than reward managers; propagate `ArtifactContractError` before broad fallback handlers. |

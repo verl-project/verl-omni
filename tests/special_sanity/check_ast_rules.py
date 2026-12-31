@@ -1050,17 +1050,25 @@ def _network_imports(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
             yield node.lineno, "VO012", "Keep network I/O in reward scorers, not reward managers."
 
 
-def _cuda_skips(tree: ast.AST, aliases: dict[str, str]) -> Iterator[tuple[int, str, str]]:
+_SKIP_MARKERS = (
+    "pytest.mark.skipif",
+    "pytest.mark.skip",
+    "pytest.mark.xfail",
+    "pytest.skip",
+    "pytest.xfail",
+    "pytest.importorskip",
+)
+
+
+def _skip_markers(tree: ast.AST, aliases: dict[str, str]) -> Iterator[tuple[int, str, str]]:
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or _qualified(node.func, aliases) != "pytest.mark.skipif":
-            continue
-        conditions = list(node.args[:1]) + [keyword.value for keyword in node.keywords if keyword.arg == "condition"]
-        if any(
-            isinstance(check, ast.Call) and _qualified(check.func, aliases) == "torch.cuda.is_available"
-            for condition in conditions
-            for check in ast.walk(condition)
-        ):
-            yield node.lineno, "VO013", "Use the GPU topology test helpers instead of bare CUDA availability skips."
+        if isinstance(node, ast.Call) and _qualified(node.func, aliases) in _SKIP_MARKERS:
+            yield (
+                node.lineno,
+                "VO013",
+                "Tests do not skip: assert the precondition in an autouse fixture (enabled_gpu_count()) or declare "
+                "the dependency instead of skipif/skip/xfail/importorskip.",
+            )
 
 
 def _path_strings(node: ast.AST) -> list[str]:
@@ -1451,7 +1459,7 @@ def findings(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
     """Yield explicit import, dispatch and class-contract violations for one file."""
     aliases = _aliases(tree, PurePosixPath(path).parent.parts)
     if path.startswith("tests/"):
-        yield from _cuda_skips(tree, aliases)
+        yield from _skip_markers(tree, aliases)
         yield from _cpu_test_names(path, tree)
         yield from _smoke_exit_status(tree)
         yield from _source_grep_tests(path, tree, aliases)

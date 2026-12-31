@@ -15,6 +15,9 @@
 
 import numpy as np
 import pytest
+import soundfile
+import torchaudio  # noqa: F401
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import policy
 
 from tests.pipelines._minicpm_duplex_fixtures import (
     REF_SAMPLES,
@@ -192,7 +195,6 @@ def test_custom_instructions_reach_the_context_prefix_and_falsy_ones_take_the_de
 
 
 def test_resolve_default_ref_audio_mirrors_the_engine_asset_rule(tmp_path):
-    soundfile = pytest.importorskip("soundfile")
     model_dir = tmp_path / "snapshot"
     (model_dir / "assets").mkdir(parents=True)
     wav_path = model_dir / "assets" / "HT_ref_audio.wav"
@@ -216,8 +218,6 @@ def test_resolve_default_ref_audio_mirrors_the_engine_asset_rule(tmp_path):
 
 
 def test_resampled_reference_clip_follows_the_engine_normalization(tmp_path):
-    soundfile = pytest.importorskip("soundfile")
-    pytest.importorskip("torchaudio")
     model_dir = tmp_path / "snapshot"
     (model_dir / "assets").mkdir(parents=True)
     # 6.016 s at 8 kHz: half the samples, resampled to 16 kHz on resolution.
@@ -320,16 +320,8 @@ def test_extract_unit_mels_refuses_a_processor_that(processor_cls, with_referenc
 # Engine contracts: the layout's mirrors against the pinned vLLM-Omni.
 
 
-def _engine_policy():
-    return pytest.importorskip(
-        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy",
-        reason="the engine's MiniCPM-o 4.5 duplex policy module is not importable",
-    )
-
-
 @pytest.mark.parametrize("instructions", [None, "", "You are terse."])
 def test_context_layout_mirrors_the_engine_session_context(instructions):
-    policy = _engine_policy()
     engine_prefix, engine_suffix = policy.MiniCPMO45DuplexPolicy.session_context_texts(instructions, True)
     vocabulary = layout()
     context = vocabulary.context_layout(instructions, ref_audio_rows=60)
@@ -340,7 +332,6 @@ def test_context_layout_mirrors_the_engine_session_context(instructions):
 
 
 def test_default_instructions_are_the_engine_default():
-    policy = _engine_policy()
     engine_prefix, _ = policy.MiniCPMO45DuplexPolicy.session_context_texts(None, False)
     assert engine_prefix == f"<|im_start|>system\n{DEFAULT_SESSION_INSTRUCTIONS}"
     # A non-string takes the default too, as the engine's own check does.
@@ -349,15 +340,12 @@ def test_default_instructions_are_the_engine_default():
 
 @pytest.mark.parametrize("sample_count", [0, 1, 159, 160, 161, 800, 1600, 8000, 16000, 16560, REF_SAMPLES])
 def test_audio_token_count_locks_to_the_engine(sample_count):
-    policy = _engine_policy()
     assert MiniCPMODuplexLayout.audio_tokens_for_samples(sample_count) == (
         policy.MiniCPMO45DuplexPolicy.audio_token_count(sample_count)
     )
 
 
 def test_forbidden_set_locks_to_the_engine_composition():
-    policy = _engine_policy()
-
     stub = StubDuplexTokenizer(bad_token_ids=[12, 13])
     engine_ids = policy.MiniCPMO45DuplexPolicy.token_ids_from_tokenizer(stub)
     engine_set = policy.MiniCPMO45DuplexPolicy.native_forbidden_token_ids(engine_ids, bad_token_ids=stub.bad_token_ids)
