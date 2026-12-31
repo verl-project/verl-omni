@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/30/2026.
+Last updated: 12/31/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -134,7 +134,7 @@ the training steps.
 
 Requires SoX, Qwen3-TTS at `.github/qwen_tts_pin.txt`, and the audio packages
 in `tests/npu_smoke/requirements_tts_smoke.txt`. Only E2E and shard 1 prepare
-these dependencies. Remove the workflow installation fallback once the CI
+these dependencies; test 29 is pinned to shard 1. Remove the workflow installation fallback once the CI
 image includes and verifies SoX, the same SDK revision, and the audio pins.
 
 After installing the prerequisites, cache the tiny source configs and
@@ -191,8 +191,11 @@ devices, validate it in the test entry point and fail with a clear message.
 
 The Resolve NPU CI groups step maps labels to groups as listed in
 [CI Triggers](#ci-triggers). Multiple labels produce the union of their groups.
-When both groups are selected, two eight-NPU jobs partition the test IDs into
-even and odd shards. Each job runs its core cases on NPUs 0-3 and its e2e cases
+When both groups are selected, two eight-NPU jobs partition the test IDs by
+measured seconds: id 29 is pinned to shard 1 and the remaining ids go in
+descending weight order to the shard with the smaller running total (an id absent from the
+weight table gets the median weight). Each job
+runs its core cases on NPUs 0-3 and its e2e cases
 on NPUs 4-7 concurrently; trainers within a shard remain sequential. A single
 group label retains the eight-NPU group job. The setup_runner check succeeds
 only when every selected job passes.
@@ -250,8 +253,8 @@ NPU_SMOKE_PARALLEL=1 NPU_SMOKE_SHARD_INDEX=1 bash tests/npu_smoke/run_npu_smoke_
 ```
 
 Without a shard index, all entries run. With both CI groups selected, these
-commands run on separate runners when both machines are available; otherwise
-the queued job waits for a runner.
+commands run the weighted shard partitions on separate runners when both
+machines are available; otherwise the queued job waits for a runner.
 
 Run one group:
 

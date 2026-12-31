@@ -1,6 +1,6 @@
 # Testing Guide
 
-Last updated: 12/30/2026.
+Last updated: 12/31/2026.
 
 This guide explains the test hierarchy for `verl_omni`, starting with L1 CPU tests and leaving room for higher layers such as L2 GPU smoke tests.
 
@@ -54,7 +54,7 @@ Use L1 for lightweight coverage of:
 - Loss functions, advantage computation, registries, and metric utilities.
 - Pipeline or adapter boundary behavior that can be tested with mocks.
 
-Do not use L1 for GPU kernels, Ray clusters, rollout engines, real checkpoints, or full trainer smoke scripts. Put those in L2 or above. Only two L1 files use local Ray workers. One checks reward actor cancellation and restart. The other checks how the V1 actor mesh distributes batch shards. They run in one step on two `--dist loadfile` workers, so each file keeps a fresh process.
+Do not use L1 for GPU kernels, Ray clusters, rollout engines, real checkpoints, or full trainer smoke scripts. Put those in L2 or above. Only three L1 files use local Ray workers. One checks reward actor cancellation and restart. The second checks how the V1 actor mesh distributes batch shards. The third checks TransferQueue checkpoint recovery on a real Ray cluster. They run in one step on three `--dist loadfile` workers, so each file keeps a fresh process.
 
 No test is skipped in CI. Any `skipif`, `importorskip`, `pytest.skip` or `xfail` in the unit job fails it via `tests/special_sanity/check_test_budget.py`, which enforces a skip ceiling of zero. A test that needs an optional dependency gets that dependency declared in `pyproject.toml` and installed by the workflow; a test that cannot run on CPU belongs to the GPU or NPU tier, not behind a skip guard. Tests that need a stack only the GPU image ships (boogu-image) live beside the CPU tests without the `*_on_cpu` suffix and run in the GPU component lane (`run_gpu_smoke_core.sh` test 11). Megatron-gated tests are not in the suite until a CI tier installs Megatron-Core.
 
@@ -132,6 +132,7 @@ pytest -s -x --asyncio-mode=auto -n auto --dist loadfile --durations=50 --timeou
   --ignore=tests/models/test_flash_attention_3_graph_break_on_cpu.py \
   --ignore=tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py \
   --ignore=tests/special_distributed/test_v1_actor_dispatch_on_cpu.py \
+  --ignore=tests/trainer/diffusion/test_v1_checkpoint_recovery_ray_on_cpu.py \
   --ignore=tests/special_sanity tests/
 ```
 
@@ -139,13 +140,14 @@ pytest -s -x --asyncio-mode=auto -n auto --dist loadfile --durations=50 --timeou
 one worker per CPU core and keeps each test file inside a single worker, so
 file-local shared state behaves as in the sequential run. `--timeout=300` kills a
 hung test before the job ceiling does. Ray state is process-global, so CI
-excludes the two Ray files from the parallel run and runs them in one step with
-two `--dist loadfile` workers — one fresh pytest process per file:
+excludes the three Ray files from the parallel run and runs them in one step
+with three `--dist loadfile` workers — one fresh pytest process per file:
 
 ```bash
-python -m pytest -s -x --asyncio-mode=auto --timeout=300 -n 2 --dist loadfile \
+python -m pytest -s -x --asyncio-mode=auto --timeout=300 -n 3 --dist loadfile \
   tests/reward_loop/test_cpu_native_reward_ray_on_cpu.py \
-  tests/special_distributed/test_v1_actor_dispatch_on_cpu.py
+  tests/special_distributed/test_v1_actor_dispatch_on_cpu.py \
+  tests/trainer/diffusion/test_v1_checkpoint_recovery_ray_on_cpu.py
 ```
 
 To run a single new L1 test file while iterating:

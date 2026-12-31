@@ -144,15 +144,25 @@ def test_true_on_policy_files_select_the_groups_that_run_their_gpu_tests():
         assert "ci-e2e-omni" in selector.select_group_names([path]), path
 
 
-def test_boogu_gpu_stack_files_select_the_ci_core_group():
+def test_core_gpu_stack_files_select_the_ci_core_group():
     selector = _load_selector()
     for path in (
         "tests/model_merger/test_boogu_image_merger.py",
         "tests/model_merger/test_boogu_image_lora_fusion.py",
         "tests/utils/test_boogu_image_flops_counter.py",
         "tests/workers/test_fsdp_lora_collection_gpu.py",
+        "tests/pipelines/test_minimax_h3_meta_output.py",
     ):
         assert selector.select_group_names([path]) == ["ci-core"], path
+
+
+def test_minimax_h3_rollout_adapters_select_core_and_diffusion():
+    selector = _load_selector()
+    for path in (
+        "verl_omni/pipelines/minimax_h3_diffusion_nft/vllm_omni_rollout_adapter.py",
+        "verl_omni/pipelines/minimax_h3_flow_grpo/vllm_omni_rollout_adapter.py",
+    ):
+        assert selector.select_group_names([path]) == ["ci-core", "ci-e2e-diffusion"], path
 
 
 def test_omni_e2e_runner_forwards_trainer_args_to_every_run_test():
@@ -236,8 +246,8 @@ def test_bucket_rules_classify_verl_omni_paths(path, expected):
 def test_diffusion_e2e_support_files_select_diffusion_group():
     selector = _load_selector()
     for path in (
-        "tests/trainer/diffusion/test_artifact_preview_dump.py",
-        "tests/pipelines/test_minimax_h3_meta_output.py",
+        "tests/pipelines/test_minimax_h3_meta_output_npu.py",
+        "tests/pipelines/test_minimax_h3_image_native_npu.py",
         "tests/special_e2e/create_dummy_image_edit_data.py",
         "tests/special_e2e/build_boogu_image_tiny_random.py",
         "tests/special_e2e/build_minimax_h3_tiny_random.py",

@@ -68,4 +68,8 @@ run_test 12 "MiniCPM-o 4.5 duplex streaming encoder" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     python3 -m pytest -q -p no:cacheprovider --timeout=300 tests/models/test_minicpm_o_duplex_encoder.py
 
+run_test 13 "MiniMax-H3 offload placeholders with GPU tensors" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
+    python3 -m pytest -q -p no:cacheprovider --timeout=300 tests/pipelines/test_minimax_h3_meta_output.py
+
 gpu_smoke_summary

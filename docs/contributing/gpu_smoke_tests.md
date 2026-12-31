@@ -15,9 +15,9 @@ The smoke suite is split by code-change coverage under `tests/gpu_smoke/`:
 
 | Group script | CI label | Default GPUs | What it covers |
 |---|---|---|---|
-| [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts, the Boogu-Image adapter tests (test 11: boogu-image ships only in the GPU image), and the MiniCPM-o streaming-encoder check (test 12: needs the public snapshot's remote code, fetched as code files only) |
+| [`run_gpu_smoke_core.sh`](../../tests/gpu_smoke/run_gpu_smoke_core.sh) | `ci-core` | 2 | Rollout, engines, agent loop, reward loop, Ulysses SP, Qwen3-Omni fused MoE experts, the Boogu-Image adapter tests (test 11: boogu-image ships only in the GPU image), and the MiniCPM-o streaming-encoder check (test 12: needs the public snapshot's remote code, fetched as code files only), and the MiniMax-H3 offload-placeholder regression (test 13) |
 | [`run_gpu_smoke_omni_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_omni_e2e.sh) | `ci-e2e-omni` | 2 | Omni trainer end-to-end paths (Qwen3-Omni GSPO/DPO, Qwen3-TTS GRPO, MiniCPM-o 4.5 thinker GSPO, MiniCPM-o 4.5 talker OPD recipe LoRA on the packed actor, Qwen3-Omni colocate-async, Qwen3-Omni on-policy distillation with a frozen `vllm_omni` teacher pool) |
-| [`run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh) | `ci-e2e-diffusion` | 4 | Diffusion end-to-end training and checks: Qwen-Image and Qwen-Image-Edit FlowGRPO, online DPO, DiffusionNFT and DiffusionART on the v1 sync trainer; FlowGRPO v1 separate_async; SD3 FlowGRPO v1 colocate_async; Diffusion OPD v1 sync and separate_async; MiniMax-H3 T2VA FlowGRPO with managed ImageBind, and FL2VA and Ref2VA FlowGRPO with local stub rewards; image-preview, H3 offload-placeholder and V1 checkpoint-recovery pytest cases |
+| [`run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh) | `ci-e2e-diffusion` | 4 | Diffusion end-to-end training and checks: Qwen-Image and Qwen-Image-Edit FlowGRPO, online DPO, DiffusionNFT and DiffusionART on the v1 sync trainer; FlowGRPO v1 separate_async; SD3 FlowGRPO v1 colocate_async; Diffusion OPD v1 sync and separate_async; MiniMax-H3 T2VA FlowGRPO with managed ImageBind, and FL2VA and Ref2VA FlowGRPO with local stub rewards |
 
 [`run_gpu_smoke_tests.sh`](../../tests/gpu_smoke/run_gpu_smoke_tests.sh) runs all
 groups **sequentially** for local use. 
@@ -238,6 +238,8 @@ groups fit within 8 GPUs:
 | `ci-core` + `ci-e2e-omni` | `0,1` and `2,3` |
 | all groups | `0,1`, `2,3`, and `4,5,6,7` |
 
+The lane set stays 2 + 2 + 4 = 8 GPUs, which is `MAX_GPUS`.
+
 The mapping is intentionally conservative; `tests/special_sanity/test_gpu_smoke_selector_coverage.py` asserts every
 file under `verl_omni/**` resolves to an explicit rule or a bucket and that no bucket matches zero files. Explicit
 rules win over the bucket rows below, which apply only to a `verl_omni/**` path no explicit rule matches — for
@@ -247,6 +249,7 @@ example `verl_omni/utils/reward_score/pickscore_reward.py` and `imagebind.py` se
 | Changed paths | Selected group |
 |---|---|
 | `verl_omni/workers/**`, `verl_omni/agent_loop/**`, `verl_omni/reward_loop/**`, `tests/model_merger/test_boogu_image_*.py`, matching GPU tests | `ci-core` |
+| `verl_omni/pipelines/minimax_h3_diffusion_nft/**`, `verl_omni/pipelines/minimax_h3_flow_grpo/**` (the H3 offload-placeholder regression runs in core; `verl_omni/pipelines/**` still selects the diffusion lane too) | `ci-core` + `ci-e2e-diffusion` |
 | `verl_omni/model_merger/**`, `verl_omni/tools/agent_helper/**`, `verl_omni/tools/trajectory/**`, `verl_omni/tools/image_gen.py` (Boogu merger tests and the agent-loop tools run in core) | `ci-core` |
 | `verl_omni/utils/agentic/**` (agent-loop and omni trainer imports) | `ci-core` + `ci-e2e-omni` |
 | `verl_omni/trainer/omni/**`, `verl_omni/trainer/config/omni/**`, `tests/special_e2e/*omni*`, `verl_omni/pipelines/qwen3_omni/**`, `verl_omni/pipelines/minicpm/**`, omni e2e scripts | `ci-e2e-omni` |
