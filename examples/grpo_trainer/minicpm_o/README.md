@@ -93,7 +93,9 @@ model's 1 Hz cadence, hence the larger group.
 ## Validation status
 
 CPU-tested at contract level (`tests/utils/duplex/`, `tests/pipelines/`; the
-layout's engine mirrors are locked against the pinned vLLM-Omni). On 4×H800 three
+layout's engine mirrors are locked against the pinned vLLM-Omni); the GPU e2e
+smoke (`tests/special_e2e/run_minicpmo_duplex_grpo_smoke.sh`, two steps on a
+tiny random checkpoint) runs in the `ci-e2e-omni` group. On 4×H800 three
 140–160-step runs (460 steps, two seeds, two KL coefficients) completed with
 zero engine errors at 105–108 s/step, so the recipe default of 160 steps is
 about 5 h. At the default (`kl_loss_coef=0.04`), n=4 validation of step 160
