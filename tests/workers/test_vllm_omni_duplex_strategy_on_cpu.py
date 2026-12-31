@@ -257,7 +257,7 @@ async def test_turn_episode_feeds_chunks_and_drains_records():
     assert len(handle.appends) == 3
     assert engine.open_configs[0]["action_capture"] is True
     assert engine.open_configs[0]["seed"] == 11
-    assert engine.open_configs[0]["modalities"] == ["audio", "text"]
+    assert "modalities" not in engine.open_configs[0]
     # The scopes arrive through the post-close terminal drain only.
     assert handle.collect_calls == 0
     assert [closed for _, closed in engine.terminal_collect_log] == [True, True]
@@ -272,9 +272,19 @@ async def test_turn_episode_feeds_chunks_and_drains_records():
     ("session_config", "sampling", "expected_merged"),
     [
         pytest.param(
-            {"idle_timeout_s": 30.0, "extra_body": {"plugin_option": "on"}},
+            {
+                "idle_timeout_s": 30.0,
+                "modalities": ["text"],
+                "ref_audio": "data:audio/wav;base64,AAAA",
+                "extra_body": {"plugin_option": "on"},
+            },
             {"top_p": 0.9, "top_k": 50},
-            {"extra_body": {"plugin_option": "on", "auto_response": True}, "idle_timeout_s": 30.0},
+            {
+                "extra_body": {"plugin_option": "on", "auto_response": True},
+                "idle_timeout_s": 30.0,
+                "modalities": ["text"],
+                "ref_audio": "data:audio/wav;base64,AAAA",
+            },
             id="override",
         ),
         pytest.param({}, {"top_p": None, "top_k": None}, {"extra_body": {"auto_response": True}}, id="absent"),

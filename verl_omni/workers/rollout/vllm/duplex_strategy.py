@@ -243,11 +243,13 @@ class DuplexStrategy(ARStrategy):
     def _session_config(self, run_spec: Mapping[str, Any]) -> dict[str, Any]:
         """The ``open_session`` config: the adapter's fields under the driver's own.
 
-        The driver owns ``modalities``, ``action_capture``, ``seed``,
-        ``temperature`` and ``extra_body.auto_response``; a nested ``extra_body``
-        merges key-wise, so the adapter's plugin keys survive. ``instructions``
-        is the adapter's to send — whether a text prompt changes the plugin's
-        turn behaviour is its call — and the replay context owns the system text.
+        The driver owns ``action_capture``, ``seed``, ``temperature`` and
+        ``extra_body.auto_response``; ``modalities`` stays the adapter's (or
+        omitted so vLLM-Omni applies the deployment's default output
+        modalities), and a nested ``extra_body`` merges key-wise so the
+        adapter's plugin keys survive. ``instructions`` is the adapter's to
+        send — whether a text prompt changes the plugin's turn behaviour is its
+        call — and the replay context owns the system text.
         """
         adapter_config = dict(run_spec.get("session_config") or {})
         adapter_extra_body = adapter_config.get("extra_body") or {}
@@ -257,7 +259,6 @@ class DuplexStrategy(ARStrategy):
             )
         session_config: dict[str, Any] = {
             **adapter_config,
-            "modalities": ["audio", "text"],
             "action_capture": True,
             "seed": int(run_spec["seed"]),
             "temperature": float(run_spec["temperature"]),
