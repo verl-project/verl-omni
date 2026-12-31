@@ -72,7 +72,7 @@ dataset (mined episodes) ──▶ omni_duplex_agent ──▶ rollout server (D
 | Two-stage measure | `.../minicpm/duplex_policy_measure.py` | The engine's pre-truncation joint on trainer logits |
 | Rollout adapter | `.../minicpm/duplex_rollout_adapter.py` | `pipeline_mode="duplex"`; `minicpmo_4_5_duplex`; declares the framing to the agent loop and builds the replay |
 | Training mixin | `.../minicpm/duplex_training.py` | The explicit-bounds media merge and the `adapt_model_outputs` two-stage hook |
-| Session driver | `verl_omni/workers/rollout/vllm/vllm_omni_duplex_strategy.py` | Cadence submits next to the engine; per-response draining; close before weight sync; reports the fed-chunk indices bracketing the interrupting speech |
+| Session driver | `verl_omni/workers/rollout/vllm/duplex_strategy.py` | Cadence submits next to the engine; per-response draining; close before weight sync; reports the fed-chunk indices bracketing the interrupting speech |
 | Agent loop | `verl_omni/agent_loop/omni_duplex_agent_loop.py` | `omni_duplex_agent`; one Ray call per episode; re-anchors interruption episodes onto the unit clock and drops pacing-corrupted episodes (mask 0, out of the group baseline) |
 | Advantage gates | `verl_omni/trainer/omni/advantage_gates.py` | `OmniPPOTrainer._compute_advantage` applies two generic agent-loop columns after verl's scoring: `advantage_mask` (per-token policy-gradient gate, the replay's `pg_mask`) and `advantage_exclude` (a dropped episode leaves its GRPO group's baseline and takes advantage 0); reports `advantage/gated_token_share` and `advantage/excluded_sample_share` |
 | Episode build | `tools/duplex/build_episodes.py` | Mines a transcripts manifest into the framing-stamped parquet |
