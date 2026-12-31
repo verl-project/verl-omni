@@ -65,13 +65,84 @@ def test_adapter_declares_the_loop_s_framing_contract():
     assert adapter.duplex_audio_tokens_for_samples(REF_SAMPLES) == 60
 
 
-def test_session_config_carries_the_speech_gated_listen_opt_in():
+def test_session_config_carries_the_speech_gated_listen_opt_in(tmp_path):
     # The driver merges extra_body key-wise over its own auto_response; the
-    # plugin key that keeps a sampled listen during user speech must survive.
-    assert MiniCPMODuplexRolloutAdapter.duplex_session_config("/models/MiniCPM-o-4_5") == {
+    # plugin key that keeps a sampled listen during user speech must survive,
+    # modalities stays text-only for the single-stage Thinker deployment, and
+    # a checkpoint path embeds the bundled assets/HT_ref_audio.wav as a data URL.
+    import base64
+
+    import numpy as np
+    import soundfile as sf
+
+    from verl_omni.utils.duplex.records import RecordSetError
+
+    assert MiniCPMODuplexRolloutAdapter.duplex_session_config(None) == {
+        "modalities": ["text"],
         "extra_body": {"allow_speech_interruption": True},
         "instructions": "",
     }
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "assets").mkdir(parents=True)
+    wav_path = snapshot / "assets" / "HT_ref_audio.wav"
+    sf.write(str(wav_path), np.zeros(REF_SAMPLES, dtype=np.float32), 16000)
+    config = MiniCPMODuplexRolloutAdapter.duplex_session_config(str(snapshot))
+    assert config["modalities"] == ["text"]
+    assert config["extra_body"] == {"allow_speech_interruption": True}
+    assert config["instructions"] == ""
+    assert config["ref_audio"] == f"data:audio/wav;base64,{base64.b64encode(wav_path.read_bytes()).decode('ascii')}"
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    with pytest.raises(RecordSetError, match="bundles no assets/HT_ref_audio.wav"):
+        MiniCPMODuplexRolloutAdapter.duplex_session_config(str(bare))
+
+
+def test_session_config_matches_pinned_vllm_omni_thinker_only_contract(tmp_path):
+    # The single-stage Thinker deployment accepts modalities=["text"] and only
+    # embeds reference audio when ref_audio is supplied explicitly; verify the
+    # engine's resolved ref_audio PCM and context token count match the replay.
+    import asyncio
+    import base64
+    from types import SimpleNamespace
+
+    import numpy as np
+    import soundfile as sf
+
+    duplex_config = pytest.importorskip("vllm_omni.engine.duplex.config")
+    minicpm_plugin = pytest.importorskip("vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin")
+    minicpm_input = pytest.importorskip("vllm_omni.model_executor.models.minicpmo_4_5.duplex.input")
+    if not hasattr(duplex_config.DuplexCapabilities, "resolve_output_modalities"):
+        pytest.skip("vllm_omni does not enforce deployment output modalities")
+
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "assets").mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    waveform = rng.uniform(-0.5, 0.5, size=REF_SAMPLES).astype(np.float32)
+    sf.write(str(snapshot / "assets" / "HT_ref_audio.wav"), waveform, 16000)
+
+    plugin = minicpm_plugin.MiniCPMO45DuplexPlugin(lambda *_args, **_kwargs: None)
+    plugin.configure_pipeline(MINICPMO_4_5_DUPLEX_PIPELINE)
+    capabilities = plugin.deployment_capabilities(max_sessions=1)
+    assert capabilities.supported_output_modalities == frozenset({"text"})
+
+    wire = MiniCPMODuplexRolloutAdapter.duplex_session_config(str(snapshot))
+    session_cfg = duplex_config.DuplexSessionConfig.from_realtime(wire, model=str(snapshot)).normalized()
+    admitted = session_cfg.with_output_capabilities(capabilities)
+    assert admitted.resolved_modalities == ["text"]
+
+    # Avoid loading a real HF tokenizer on CPU; the fast-tokenizer backend check is skipped when thinker_only=False.
+    model_cfg = SimpleNamespace(model=str(snapshot))
+    plugin.data_plane.thinker_only = False
+    plugin._tokenizers[minicpm_plugin._tokenizer_key(model_cfg)] = None
+    runtime_cfg = asyncio.run(plugin.prepare_runtime_config(admitted, model_config=model_cfg))
+    engine_pcm = minicpm_input.decode_native_ref_audio_from_config({"extra_body": runtime_cfg})
+    replay_ref = layout().resolve_default_ref_audio(str(snapshot))
+    assert engine_pcm is not None and replay_ref is not None
+    assert engine_pcm.shape == replay_ref.pcm.shape
+    np.testing.assert_allclose(engine_pcm, replay_ref.pcm, atol=1e-4)
+    assert (
+        base64.b64decode(runtime_cfg["ref_audio_data"]) == np.ascontiguousarray(engine_pcm, dtype=np.float32).tobytes()
+    )
 
 
 @pytest.mark.parametrize("instructions", [None, "", "You are terse."])

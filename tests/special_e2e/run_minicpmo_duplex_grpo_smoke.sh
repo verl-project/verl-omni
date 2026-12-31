@@ -35,6 +35,14 @@ DATA_DIR="${DATA_DIR:-${WORK_DIR}/data}"
 OUTPUT_DIR="${OUTPUT_DIR:-${WORK_DIR}/output}"
 NUM_AGENT_WORKERS="${NUM_AGENT_WORKERS:-2}"
 TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-2}"
+EXPECTED_TRAINING_STEPS="${TOTAL_TRAINING_STEPS}"
+for arg in "$@"; do
+    case "${arg}" in
+        trainer.total_training_steps=*|+trainer.total_training_steps=*|++trainer.total_training_steps=*)
+            EXPECTED_TRAINING_STEPS="${arg#*=}"
+            ;;
+    esac
+done
 mkdir -p "${WORK_DIR}" "${OUTPUT_DIR}"
 
 # The duplex runtime embeds the checkpoint's bundled reference clip in every
@@ -87,7 +95,7 @@ fi
 # each axis counts as measured when either form appears. WEIGHT_SYNC_PATTERN
 # is the trainer's own timing metric for the weight sync — confirm it on the
 # first CI run.
-"${PYTHON_BIN}" - "${TRAIN_LOG}" "${TOTAL_TRAINING_STEPS}" <<'PY'
+"${PYTHON_BIN}" - "${TRAIN_LOG}" "${EXPECTED_TRAINING_STEPS}" <<'PY'
 import math
 import re
 import sys
