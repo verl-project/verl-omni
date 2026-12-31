@@ -24,7 +24,7 @@ from dataclasses import asdict
 import pytest
 
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec
 
 # (adapter module, architecture, algorithm, primary modality)
 _PRIMARY_MODALITY = [
@@ -99,7 +99,7 @@ _JOINT_AUDIO_SAMPLE_RATE = [
 
 
 def test_media_spec_keeps_public_import_and_serialized_fields():
-    from verl_omni.pipelines.rollout_media import MediaSpec
+    from verl_omni.protocol.rollout_media import MediaSpec
 
     fields = {
         "modality": "video",

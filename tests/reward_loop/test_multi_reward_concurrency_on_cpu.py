@@ -25,7 +25,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from verl import DataProto
 
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     ArtifactContractError,
     MediaArtifact,
     MediaSpec,

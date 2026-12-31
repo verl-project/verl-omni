@@ -71,7 +71,8 @@ If possible, please add CI test(s) for your new feature:
    `tests/gpu_smoke/run_gpu_smoke_*.sh` (GPU) or
    `tests/npu_smoke/run_npu_smoke_{core,e2e}.sh` (NPU), and extend the
    GPU group patterns in
-   `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed
+   `tests/gpu_smoke/select_gpu_smoke_groups.py` if needed — a pattern acts only
+   on paths inside `gpu_smoke.yml`'s `paths:` filter
    (see [GPU smoke tests](docs/contributing/gpu_smoke_tests.md) and
    [NPU smoke tests](docs/contributing/npu_smoke_tests.md)). Do not edit
    `.github/workflows/` — CI infrastructure changes need maintainer approval.
@@ -120,6 +121,7 @@ Additional guides:
 - [How to Integrate an Image-to-Image Diffusion Model](docs/contributing/integrating_an_i2i_diffusion_model.md)
 - [How to Integrate a Non-Diffusers Model for FlowGRPO Training](docs/contributing/integrating_a_non_diffusers_model.md)
 - [How to Add a New Omni Model](docs/contributing/integrating_an_omni_model.md)
+- [How to Add a New Duplex Model](docs/contributing/integrating_a_duplex_model.md)
 - [How to Add Continuous Batching (Step-Execution) Support for a Diffusion Model](docs/contributing/integrating_a_stepwise_continuous_batching_model.md)
 - [Testing Guide](docs/contributing/testing_guide.md)
 - [Testing a New Model Integration](docs/contributing/testing_a_new_model.md)
@@ -152,6 +154,10 @@ Thanks for submitting a PR! To streamline reviews:
 You are the author of everything you post. If an agent drafted your PR
 description, commit messages, replies or code comments, read them properly and
 revise until they are concise and say what you would write yourself.
+
+If a comment, reply, or review used AI assistance, disclose that clearly,
+including after human edits. Name the tool or model only when verified. A post
+written directly by a human stays unmarked. See [AI collaboration](docs/community/ai-collaboration.md).
 
 See
 

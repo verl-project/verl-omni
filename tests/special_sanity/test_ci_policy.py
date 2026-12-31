@@ -698,12 +698,13 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
         ), (is_cancelled, owner, event_name, pr_state)
     gpu_smoke_if = gpu_smoke["jobs"]["gpu_smoke"]["if"]
     assert "cancelled()" in gpu_smoke_if
-    for is_cancelled, setup_result, mode, expected in (
-        (False, "success", "all", True),
-        (False, "success", "none", False),
-        (False, "failure", "all", False),
-        (False, "skipped", "all", False),
-        (True, "success", "all", False),
+    for is_cancelled, setup_result, mode, group_count, expected in (
+        (False, "success", "all", "1", True),
+        (False, "success", "all", "0", False),
+        (False, "success", "none", "1", False),
+        (False, "failure", "all", "1", False),
+        (False, "skipped", "all", "1", False),
+        (True, "success", "all", "1", False),
     ):
         assert (
             _eval_gha_if(
@@ -712,10 +713,11 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
                 context={
                     "needs.setup_runner.result": setup_result,
                     "needs.setup_runner.outputs.mode": mode,
+                    "needs.setup_runner.outputs.group-count": group_count,
                 },
             )
             is expected
-        ), (is_cancelled, setup_result, mode)
+        ), (is_cancelled, setup_result, mode, group_count)
 
     npu_smoke = _workflow("npu_smoke.yml")
     npu_resolve_if = npu_smoke["jobs"]["resolve_groups"]["if"]
@@ -1105,7 +1107,18 @@ def test_dynamic_runner_setup_and_cleanup_retry_transient_failures() -> None:
             ctx = {"steps.create-runner.outcome": outcome}
             if has_mode_gate:
                 ctx["steps.resolve-mode.outputs.mode"] = mode
+            if "group-count" in retry_if:
+                ctx["steps.resolve-groups.outputs.group-count"] = "1"
             assert _eval_gha_if(retry_if, context=ctx) is expected, (name, mode, outcome)
+        if name == "gpu_smoke.yml":
+            assert "group-count" in retry_if, name
+            zero_count_ctx = {
+                "steps.resolve-mode.outputs.mode": "all",
+                "steps.resolve-groups.outputs.group-count": "0",
+                "steps.create-runner.outcome": "failure",
+            }
+            assert _eval_gha_if(retry_if, context=zero_count_ctx) is False, name
+            assert _eval_gha_if(setup_steps["create-runner"]["if"], context=zero_count_ctx) is False, name
 
         for output_key, primary_val, retry_val in (
             ("runner-label", "uv_cu130", "uv_cu130_retry"),

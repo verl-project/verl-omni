@@ -41,9 +41,9 @@ from verl.utils.tensor.model import create_random_mask
 from verl.utils.tensor.padding import left_right_2_no_padding
 from verl.workers.config import TrainingWorkerConfig
 
-from verl_omni.pipelines.utils import build_scheduler
 from verl_omni.workers.config import DiffusionModelConfig, FSDPDiffusionActorConfig
 from verl_omni.workers.engine_workers import TrainingWorker
+from verl_omni.workers.utils.diffusion import build_scheduler
 from verl_omni.workers.utils.losses import diffusion_loss
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 

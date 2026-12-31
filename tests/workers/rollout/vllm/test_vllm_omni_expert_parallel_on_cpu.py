@@ -26,8 +26,8 @@ import yaml
 
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.pipelines.qwen3_omni.omni_rollout_adapter import Qwen3OmniRolloutAdapter
-from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy
-from verl_omni.workers.rollout.vllm.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 QWEN3_OMNI_PIPELINE = "qwen3_omni_moe"
 
