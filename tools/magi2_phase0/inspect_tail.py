@@ -15,9 +15,9 @@
 
 """Record container, packet and decoded presentation evidence for a failed pair."""
 
+import argparse
 import json
 import subprocess
-import sys
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
@@ -58,7 +58,14 @@ def probe_clip(clip, root, mode):
         "sha256",
         trace=mode == 0,
     )
-    frames = ffprobe(clip, root / "audio-frames.json", mode, "-select_streams", "a:0", "-show_frames")["frames"]
+    streams = media.get("streams", [])
+    audio = next((stream for stream in streams if stream["codec_type"] == "audio"), None)
+    video = next((stream for stream in streams if stream["codec_type"] == "video"), None)
+    missing = [kind for kind, stream in (("audio", audio), ("video", video)) if stream is None]
+    if missing:
+        return {"status": "incomplete", "reason": f"missing {' and '.join(missing)} stream"}
+    audio_frames = ffprobe(clip, root / "audio-frames.json", mode, "-select_streams", "a:0", "-show_frames")
+    frames = audio_frames.get("frames", [])
     video_frames = ffprobe(
         clip,
         root / "video-frames.json",
@@ -68,12 +75,17 @@ def probe_clip(clip, root, mode):
         "-show_frames",
         "-show_entries",
         "frame=pts,best_effort_timestamp,duration,pkt_duration",
-    )["frames"]
-    audio = next(stream for stream in media["streams"] if stream["codec_type"] == "audio")
-    video = next(stream for stream in media["streams"] if stream["codec_type"] == "video")
+    ).get("frames", [])
     audio_tick, video_tick = Fraction(audio["time_base"]), Fraction(video["time_base"])
     sample_rate = int(audio["sample_rate"])
-    packets = [packet for packet in media["packets"] if packet["stream_index"] == audio["index"]]
+    packets = [packet for packet in media.get("packets", []) if packet["stream_index"] == audio["index"]]
+    missing = [
+        name
+        for name, rows in (("audio frames", frames), ("video frames", video_frames), ("AAC packets", packets))
+        if not rows
+    ]
+    if missing:
+        return {"status": "incomplete", "reason": f"missing {', '.join(missing)}"}
     video_first = pts(video_frames[0], video_tick)
     video_last = pts(video_frames[-1], video_tick)
     first_audio = min(pts(frame, audio_tick) for frame in frames)
@@ -115,8 +127,11 @@ def probe_clip(clip, root, mode):
     if not pcm.stdout or len(pcm.stdout) % bytes_per_sample_frame:
         raise ValueError("incomplete decoded PCM sample frame")
     return {
+        "status": "ok",
+        "audio_stream_index": audio["index"],
+        "audio_time_base": audio_tick,
         "audio_packet_count": len(packets),
-        "first_and_last_audio_packets": [packets[0], *packets[-2:]],
+        "first_and_last_audio_packets": packets if len(packets) <= 3 else [packets[0], *packets[-2:]],
         "video_first_s": video_first,
         "video_last_pts_s": video_last,
         "video_last_presented_frame_end_s": video_frame_end,
@@ -134,15 +149,31 @@ def probe_clip(clip, root, mode):
 
 
 def main():
-    source, candidate, evidence = map(Path, sys.argv[1:])
-    evidence.mkdir()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("evidence", type=Path)
+    args = parser.parse_args()
+    args.evidence.mkdir()
     result = {}
-    for label, clip in (("source", source), ("candidate", candidate)):
-        result[label] = {"file_sha256": sha256(clip.read_bytes()).hexdigest()}
+    incomplete = False
+    for label, clip in (("source", args.source), ("candidate", args.candidate)):
+        try:
+            result[label] = {"file_sha256": sha256(clip.read_bytes()).hexdigest()}
+        except OSError as error:
+            result[label] = {"status": "incomplete", "reason": str(error)}
+            incomplete = True
+            continue
         for mode, name in ((0, "edit-list-applied"), (1, "edit-list-ignored")):
-            summary = probe_clip(clip, evidence / f"{label}-{name}", mode)
+            try:
+                summary = probe_clip(clip, args.evidence / f"{label}-{name}", mode)
+            except (OSError, ValueError, TypeError, KeyError, ZeroDivisionError, subprocess.SubprocessError) as error:
+                summary = {"status": "incomplete", "reason": str(error)}
             result[label][name] = summary
-            write_json(evidence / "summary.json", result)
+            incomplete |= summary["status"] != "ok"
+    write_json(args.evidence / "summary.json", result)
+    if incomplete:
+        parser.exit(1, f"timeline evidence incomplete: {args.evidence / 'summary.json'}\n")
 
 
 if __name__ == "__main__":

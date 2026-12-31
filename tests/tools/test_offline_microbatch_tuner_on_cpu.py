@@ -27,7 +27,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SCRIPT = HERE.parents[1] / "scripts" / "tune_microbatch.py"
+SCRIPT = HERE.parents[1] / "tools" / "offline_microbatch_tuner" / "tune_microbatch.py"
 WORKER = HERE / "fixtures" / "offline_microbatch_worker.py"
 spec = importlib.util.spec_from_file_location("offline_microbatch_tuner", SCRIPT)
 assert spec is not None and spec.loader is not None

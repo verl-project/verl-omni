@@ -25,7 +25,7 @@ from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
     QWEN3_OMNI_THINKER_ONLY_PIPELINE,
 )
 
-from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy, lora_engine_extras
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy, lora_engine_extras
 
 
 def test_lora_engine_extras_mirror_verl_rollout_flags():

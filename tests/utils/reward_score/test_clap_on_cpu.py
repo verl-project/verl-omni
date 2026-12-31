@@ -24,7 +24,7 @@ import pytest
 import torch
 from verl.utils.misc.import_utils import load_extern_object, load_module
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
 
 
 def _load_scorer_module():

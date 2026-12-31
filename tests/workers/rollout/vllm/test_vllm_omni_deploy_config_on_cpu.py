@@ -29,7 +29,7 @@ from vllm_omni.distributed.omni_connectors import load_omni_transfer_config
 
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 from verl_omni.workers.config import DiffusionRolloutConfig
-from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
 
 
 def _run_write_deploy_config(
@@ -102,7 +102,7 @@ async def test_manager_replica_and_worker_slices(monkeypatch, tp, usp, ring, sta
     from verl.workers.rollout.llm_server import LLMServerManager
 
     from verl_omni.workers.rollout import replica as replica_module
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniReplica
+    from verl_omni.workers.rollout.vllm.async_server import vLLMOmniReplica
 
     class RecordingReplica(vLLMOmniReplica):
         async def launch_servers(self):
@@ -168,7 +168,7 @@ def test_registered_adapter_rank_and_ipc_mapping(monkeypatch, tp, usp, ring, exp
     import verl.workers.rollout.base as base
     import verl.workers.rollout.vllm.vllm_rollout as upstream
 
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniServerAdapter
+    from verl_omni.workers.rollout.vllm.async_server import vLLMOmniServerAdapter
 
     monkeypatch.setattr(base, "omega_conf_to_dataclass", lambda config: config)
     monkeypatch.setattr(upstream.ray, "get_runtime_context", lambda: SimpleNamespace(get_job_id=lambda: "test"))
@@ -245,7 +245,7 @@ def test_http_profiler_uses_sp_footprint(monkeypatch):
     from verl.utils.profiler import ProfilerConfig
     from verl.utils.profiler.config import TorchProfilerToolConfig
 
-    from verl_omni.workers.rollout.vllm import vllm_omni_async_server as module
+    from verl_omni.workers.rollout.vllm import async_server as module
 
     server = object.__new__(module.vLLMOmniHttpServer)
     server.config = DiffusionRolloutConfig(
@@ -361,7 +361,7 @@ async def test_manager_pools_match_verl_lifecycle_with_sp_footprint(
 async def test_inherited_standalone_allocates_all_sp_ranks(monkeypatch):
     from verl.workers.rollout import replica as upstream
 
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniReplica
+    from verl_omni.workers.rollout.vllm.async_server import vLLMOmniReplica
 
     config = DiffusionRolloutConfig(name="vllm_omni", tensor_model_parallel_size=1, ulysses_degree=8)
     replica = vLLMOmniReplica(2, config, None, gpus_per_node=4)
@@ -402,7 +402,7 @@ def test_ar_adapter_keeps_parent_state(monkeypatch):
     import verl.workers.rollout.vllm.vllm_rollout as upstream
     from verl.workers.config import RolloutConfig
 
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniServerAdapter
+    from verl_omni.workers.rollout.vllm.async_server import vLLMOmniServerAdapter
 
     monkeypatch.setattr(base, "omega_conf_to_dataclass", lambda config: config)
     monkeypatch.setattr(upstream.ray, "get_runtime_context", lambda: SimpleNamespace(get_job_id=lambda: "test"))
@@ -430,7 +430,7 @@ def test_manager_classes_live_in_the_module_that_registers_the_vllm_omni_replica
     from verl.workers.rollout.replica import get_rollout_replica_class
 
     from verl_omni.workers.rollout import replica as replica_module
-    from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniReplica
+    from verl_omni.workers.rollout.vllm.async_server import vLLMOmniReplica
 
     # verl creates the manager as a Ray actor, which unpickles the class by reference: only a
     # class defined in the registering module makes that actor import it and resolve "vllm_omni".

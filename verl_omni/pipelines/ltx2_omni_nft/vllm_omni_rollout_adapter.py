@@ -35,7 +35,7 @@ from verl_omni.pipelines.diffusion_rollout_output import (
 )
 from verl_omni.pipelines.ltx2_flow_grpo.rollout_prompt import LTX2PromptMixin
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 __all__ = ["LTX23OmniNFTPipeline"]
 

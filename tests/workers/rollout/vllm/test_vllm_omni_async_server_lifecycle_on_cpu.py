@@ -31,9 +31,9 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 from verl.workers.rollout.replica import RolloutMode
 
-import verl_omni.workers.rollout.vllm.vllm_omni_async_server as server_module
-from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniHttpServer
-from verl_omni.workers.rollout.vllm.vllm_omni_strategy_base import OmniStrategyBase
+import verl_omni.workers.rollout.vllm.async_server as server_module
+from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
+from verl_omni.workers.rollout.vllm.strategy_base import OmniStrategyBase
 
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.async_omni import AsyncOmni

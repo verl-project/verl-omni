@@ -53,9 +53,9 @@ def _force_non_npu_host(monkeypatch):
     below would raise before reaching the code under test. Detection is patched
     rather than mocked per case so the module also runs on the A3 machines.
     """
-    from verl_omni.workers.rollout.vllm import npu_utils
+    from verl_omni.workers.rollout.vllm.utils import npu
 
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+    monkeypatch.setattr(npu, "_is_npu_platform", lambda: False)
 
 
 # ---------------------------------------------------------------------------
@@ -351,9 +351,9 @@ def test_empty_terminal_bucket_is_noop(monkeypatch):
     """A zero-flush sync arrives as one empty is_last bucket. Sniffing that as a
     dense load calls diffusion load_weights([]) and, on AR, reruns
     process_weights_after_loading."""
-    from verl_omni.workers.rollout.vllm import npu_utils
+    from verl_omni.workers.rollout.vllm.utils import npu
 
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+    monkeypatch.setattr(npu, "_is_npu_platform", lambda: False)
 
     diffusion_calls = []
     target = _ToyRolloutModel({})
@@ -401,10 +401,10 @@ def test_partial_flush_at_stream_end_raises(monkeypatch):
 
 
 def test_delta_apply_rejects_fused_moe_rollout(monkeypatch):
-    from verl_omni.workers.rollout.vllm import npu_utils
-    from verl_omni.workers.rollout.vllm import utils as rollout_utils
+    from verl_omni.workers.rollout.vllm.utils import colocate as rollout_utils
+    from verl_omni.workers.rollout.vllm.utils import npu
 
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: False)
+    monkeypatch.setattr(npu, "_is_npu_platform", lambda: False)
 
     class _FakeRoutedExperts(torch.nn.Module):
         pass
@@ -472,9 +472,9 @@ def test_checksum_mismatch_raises(monkeypatch):
 
 
 def test_delta_apply_rejects_npu_platform(monkeypatch):
-    from verl_omni.workers.rollout.vllm import npu_utils
+    from verl_omni.workers.rollout.vllm.utils import npu
 
-    monkeypatch.setattr(npu_utils, "_is_npu_platform", lambda: True)
+    monkeypatch.setattr(npu, "_is_npu_platform", lambda: True)
     worker = _delta_worker(_ToyRolloutModel({}))
     with pytest.raises(NotImplementedError, match="Ascend NPU"):
         _run_ipc(worker, [[(f"{SPEC_NAME}#0", torch.zeros(1, dtype=torch.uint8))]], monkeypatch)
@@ -541,7 +541,7 @@ def test_omni_delta_sharded_registers_flattening_engine(monkeypatch):
 def test_ar_strategy_routes_only_weight_sync_rpcs():
     """The delta stream rides ``update_weights_from_ipc``; no other RPC may be
     broadcast to the weight-sync stages."""
-    from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy
+    from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
 
     strategy = SimpleNamespace(_weight_sync_stage_ids=[2])
     for name in ("set_pending_lora_peft_config", "update_weights_from_ipc", "monkey_patch_model"):

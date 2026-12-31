@@ -39,7 +39,7 @@ from verl.workers.rollout.replica import RolloutMode
 from tests.utils.gpu_test_topology import empty_gpu_cache
 from verl_omni.utils.reward_score.reward_utils import image_tensor_to_pil, visual_reward_frames
 from verl_omni.workers.rollout.replica import DiffusionOutput
-from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniHttpServer
+from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
 
 MODEL_PATH = Path(os.path.expanduser("~/models/tiny-random/Qwen-Image"))
 

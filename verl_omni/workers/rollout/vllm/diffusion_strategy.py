@@ -25,7 +25,8 @@ from vllm_omni.lora.request import LoRARequest
 from vllm_omni.outputs import OmniRequestOutput
 
 from verl_omni.pipelines.model_base import VllmOmniDiffusersPipelineBase, VllmOmniPipelineBase
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.pipelines.rollout_request import OmniRolloutRequest, alias_values_match
+from verl_omni.protocol.rollout_media import (
     ARTIFACT_PREFIX,
     ARTIFACT_SPECS,
     PRIMARY_ARTIFACT,
@@ -37,11 +38,10 @@ from verl_omni.pipelines.rollout_media import (
     requested_artifact_names,
     select_artifact,
 )
-from verl_omni.pipelines.rollout_request import OmniRolloutRequest, _alias_values_match
 from verl_omni.utils.misc.config import coerce_expert_parallel_size, resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
 from verl_omni.workers.rollout.replica import DiffusionOutput
-from verl_omni.workers.rollout.vllm.vllm_omni_strategy_base import OmniStrategyBase
+from verl_omni.workers.rollout.vllm.strategy_base import OmniStrategyBase
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -152,7 +152,7 @@ def _merge_artifact_sources(sources: list[Mapping[str, Any]], *, context: str) -
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError(f"{context}, artifact={name!r}: expected tensor, got {type(tensor).__name__}")
             if name in payload and (
-                payload[name].dtype != tensor.dtype or not _alias_values_match(payload[name], tensor)
+                payload[name].dtype != tensor.dtype or not alias_values_match(payload[name], tensor)
             ):
                 raise ValueError(f"{context}: conflicting artifact={name!r} in multimodal_output and images")
             payload[name] = tensor
@@ -223,8 +223,8 @@ class DiffusionStrategy(OmniStrategyBase):
 
     def worker_extension_cls(self, device_type: str) -> str:
         if device_type == "npu":
-            return "verl_omni.workers.rollout.vllm.npu_utils.vLLMOmniNPUColocateWorkerExtension"
-        return "verl_omni.workers.rollout.vllm.utils.vLLMOmniColocateWorkerExtension"
+            return "verl_omni.workers.rollout.vllm.utils.npu.vLLMOmniNPUColocateWorkerExtension"
+        return "verl_omni.workers.rollout.vllm.utils.colocate.vLLMOmniColocateWorkerExtension"
 
     def validate_configs(self) -> None:
         """Refuse expert parallelism the diffusion rollout cannot honor.
@@ -449,7 +449,7 @@ class DiffusionStrategy(OmniStrategyBase):
             if key == "extra_args":
                 continue
             if key in extra_args:
-                if not _alias_values_match(value, extra_args[key]):
+                if not alias_values_match(value, extra_args[key]):
                     raise ValueError(f"Conflicting diffusion sampling field {key!r} and extra_args.{key}")
                 del extra_args[key]
             if hasattr(OmniDiffusionSamplingParams, key):

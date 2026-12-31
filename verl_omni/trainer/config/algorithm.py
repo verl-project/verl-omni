@@ -20,9 +20,22 @@ from typing import Optional
 from verl.base_config import BaseConfig
 from verl.trainer.config.algorithm import AlgoConfig, RolloutCorrectionConfig
 
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import OLD_POLICY_DECAY_SCHEDULES
+__all__ = [
+    "OLD_POLICY_DECAY_SCHEDULES",
+    "DeterminismConfig",
+    "DiffusionAlgoConfig",
+    "OmniAlgoConfig",
+    "RolloutCorrectionConfig",
+]
 
-__all__ = ["DeterminismConfig", "DiffusionAlgoConfig", "OmniAlgoConfig", "RolloutCorrectionConfig"]
+
+OLD_POLICY_DECAY_SCHEDULES = {
+    "copy": (0, 0.0, 0.0, 0.0),
+    "linear_to_0_3": (0, 0.0, 0.001, 0.3),
+    "linear_to_0_5": (0, 0.0, 0.001, 0.5),
+    "linear_from_0_25_to_0_5": (0, 0.25, 0.001, 0.5),
+    "delayed_linear_to_0_999": (75, 0.0, 0.0075, 0.999),
+}
 
 
 @dataclass
