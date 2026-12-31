@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# DualGRPO async-reward e2e smoke (minimal runtime) on the v1 trainer
+# DualGRPO e2e smoke (minimal runtime) on the v1 trainer
 # (main_diffusion_v1, sync + TransferQueue), composite agent loop.
 #
 # Exercises:
 #   dummy parquet -> composite_single_turn_agent (AR rewrite + DiT images) ->
 #   MultiVisualRewardManager (named reward.models.ocr) on a dedicated reward pool ->
-#   AR reward/ar aggregation inside the agent loop -> FlowGRPO LoRA update.
+#   AR reward/ar aggregation in the trainer -> FlowGRPO LoRA update.
 #
-# GPU layout (async reward needs a reward pool separate from actor/rollout):
+# GPU layout (dedicated reward pool separate from actor/rollout):
 #   - NUM_GPUS_ACTOR:  colocated actor + rollout
 #   - NUM_GPUS_REWARD: OCR GenRM stand-in (tiny Qwen3-VL) via vLLM
 #
@@ -38,7 +38,7 @@ TOKENIZER_PATH=${TOKENIZER_PATH:-${MODEL_PATH}/tokenizer}
 REWARD_MODEL_PATH=${REWARD_MODEL_PATH:-${HOME}/models/tiny-random/qwen3-vl}
 REWARD_TP=${REWARD_TP:-1}
 ROLLOUT_TP=${ROLLOUT_TP:-1}
-DATA_DIR=${DATA_DIR:-${HOME}/data/dummy_dualgrpo_async_reward}
+DATA_DIR=${DATA_DIR:-${HOME}/data/dummy_dualgrpo}
 dummy_train_path=${TRAIN_FILES:-${DATA_DIR}/train.parquet}
 dummy_test_path=${VAL_FILES:-${DATA_DIR}/test.parquet}
 TOTAL_TRAIN_STEPS=${TOTAL_TRAIN_STEPS:-1}
@@ -153,7 +153,6 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     +reward.models.ocr.rollout.name=${REWARD_ENGINE} \
     +reward.models.ocr.rollout.tensor_model_parallel_size=${REWARD_TP} \
     +reward.models.ocr.rollout.gpu_memory_utilization=0.4 \
-    +reward.models.ocr.rollout.free_cache_engine=False \
     +reward.models.ocr.rollout.enforce_eager=True \
     +reward.models.ocr.rollout.prompt_length=${max_prompt_length} \
     +reward.models.ocr.rollout.response_length=32 \
@@ -167,7 +166,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     '+reward.reward_functions.dit.use_rollout_sampling_params=True' \
     trainer.logger=console \
     trainer.project_name=verl-test \
-    trainer.experiment_name=dualgrpo-qwen-image-async-reward-e2e \
+    trainer.experiment_name=dualgrpo-qwen-image-e2e \
     trainer.log_val_generations=0 \
     trainer.n_gpus_per_node=${NUM_GPUS_ACTOR} \
     trainer.nnodes=1 \
@@ -178,4 +177,4 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     trainer.total_training_steps=${TOTAL_TRAIN_STEPS} \
     "$@"
 
-echo "DualGRPO async-reward e2e test passed (training completed successfully)."
+echo "DualGRPO e2e test passed (training completed successfully)."
