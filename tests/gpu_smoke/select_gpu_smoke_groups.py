@@ -86,6 +86,8 @@ GROUP_PATTERNS = {
         "verl_omni/workers/engine/lora_adapter_mixin.py",
         "verl_omni/workers/engine/veomni/omni_impl.py",
         "verl_omni/workers/omni_engine_workers.py",
+        "verl_omni/models/transformers/fish_realtime1.py",
+        "verl_omni/pipelines/fish_realtime1/**",
         "verl_omni/pipelines/qwen3_omni/**",
         "verl_omni/models/transformers/qwen3_omni.py",
         "verl_omni/pipelines/minicpm/**",
