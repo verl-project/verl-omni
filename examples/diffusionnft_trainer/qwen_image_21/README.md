@@ -1,9 +1,9 @@
-# Qwen-Image 2.1 DiffusionNFT LoRA
+# Qwen-Image 2.1 DiffusionNFT
 
-Last updated: 12/13/2026
+Last updated: 12/23/2026
 
-Train LoRA adapters for text-to-image OCR or image editing with one to four ordered reference images.
-Only the DiT adapters receive updates. The base DiT, Qwen3-VL encoder, VAE, and reward model stay frozen.
+Train DiT LoRA adapters or the full DiT for text-to-image OCR or editing with one to four ordered reference images.
+The Qwen3-VL encoder, VAE, and reward model stay frozen in both modes.
 
 ## Model setup
 
@@ -11,9 +11,9 @@ Use a checkpoint with `processor`, `text_encoder`, `transformer`, `vae`, and `sc
 If `processor/config.json` is missing, the launcher needs write access to copy it from `text_encoder/config.json`.
 See [GPU dependencies](../../../pyproject.toml) for the current package versions.
 
-The 200-step OCR experiment used PyTorch 2.13.0+cu130, vLLM 0.30.0, Transformers 5.14.1, and a vLLM-Omni
+The 200-step LoRA OCR experiment used PyTorch 2.13.0+cu130, vLLM 0.30.0, Transformers 5.14.1, and a vLLM-Omni
 wheel built from `f35e1b592eeb5377b14dc5764e39089aa5321df6` with Diffusers pinned to 0.41.0.
-The editing experiment used PyTorch 2.14.0+cu130, vLLM 0.33.0, Transformers 5.19.0, Diffusers 0.43.0,
+The LoRA editing experiment used PyTorch 2.14.0+cu130, vLLM 0.33.0, Transformers 5.19.0, Diffusers 0.43.0,
 PEFT 0.22.0, and vLLM-Omni `6039984e3`.
 
 Use these checkpoint revisions to match the experiments. Set the local paths below to the downloaded directories.
@@ -75,19 +75,74 @@ python "$recipe/prepare_edit_data.py" --input-dir /data/unirl --output-dir /data
 
 ## Training
 
-Both launchers default to four GPUs, FSDP2 with BF16 and CPU offload, 512 × 512 images, 40 sampling steps, and
-20 updates. LoRA uses rank 64 and alpha 128 on the query, key, value, and output projections. Set
-`QWEN21_RESOLUTION` or `QWEN21_UPDATES` to override the defaults. Append Hydra overrides to the launcher command.
-
+All four launchers use the V1 synchronous trainer with four GPUs, FSDP2, CPU offload, 512 × 512 images,
+40 sampling steps, and 20 updates by default. Set `QWEN21_RESOLUTION` or `QWEN21_UPDATES` to change these defaults.
+Append Hydra overrides to the command or use `--cfg job` to inspect the configuration before training.
 The shared diffusion loop uses the Qwen-Image 2.1 prompt hook. vLLM-Omni prepares reference images and encodes prompts.
 
+### Full DiT training
+
+With `lora_rank=0`, FSDP2 updates FP32 weights at `1e-5` and computes in BF16. Rollout uses the old policy,
+refreshed every two steps. The reference policy stays frozen. Each step uses four prompts, two images per
+prompt, and four of 40 timesteps per image (`algorithm.timestep_fraction=0.1`). Set the fraction to `1.0`
+to train on every timestep. OCR samples 7,200 records with seed 42. Edit uses the full training split.
+
+We tested both tasks on four A800 80 GB GPUs. Keep `offload_policy=true` and set `fsdp_size` to the GPU count
+on one node. For mixed reference lengths, use an Edit micro-batch of one. The trainer saves and evaluates
+every five steps by default. The three-step examples skip both.
+
+**Text-to-image OCR**
+
+```bash
+export QWEN21_TRAIN_DATA=/data/qwen21-ocr/train.parquet
+export QWEN21_VAL_DATA=/data/qwen21-ocr/val.parquet
+export QWEN21_REWARD_MODEL_PATH=/models/Qwen3-VL-8B-Instruct
+export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-ocr-full
+QWEN21_UPDATES=3 bash "$recipe/run_qwen_image_21_ocr_full_v1.sh" \
+    trainer.resume_mode=disable trainer.save_freq=-1 trainer.test_freq=-1
+```
+
+**Save and restore OCR**
+
+Reuse the OCR paths above in the same shell. Save steps 3 and 4, then restore step 3 in a separate directory
+and repeat step 4, including the old-policy refresh. Allow space for three checkpoints (about 106 GiB each
+on four GPUs). For remote storage, copy the entire step directory, including `actor/old_policy` and `data.pt`,
+back to local storage before restoring. Use the same base model to rebuild the reference policy.
+
+```bash
+export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-ocr-full-save
+QWEN21_UPDATES=4 bash "$recipe/run_qwen_image_21_ocr_full_v1.sh" \
+    trainer.resume_mode=disable trainer.save_freq=3 trainer.test_freq=-1
+
+checkpoint="$QWEN21_OUTPUT_DIR/global_step_3"
+export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-ocr-full-restore
+QWEN21_UPDATES=4 bash "$recipe/run_qwen_image_21_ocr_full_v1.sh" \
+    trainer.resume_mode=resume_path "trainer.resume_from_path=$checkpoint" trainer.save_freq=3 trainer.test_freq=-1
+```
+
+**Image editing with PickScore**
+
+```bash
+export QWEN21_TRAIN_DATA=/data/qwen21-edit/train.parquet
+export QWEN21_VAL_DATA=/data/qwen21-edit/test.parquet
+export QWEN21_OUTPUT_DIR=/checkpoints/qwen21-edit-full
+export PICKSCORE_MODEL_PATH=/models/PickScore_v1
+processor=/models/CLIP-ViT-H-14-laion2B-s32B-b79K
+
+QWEN21_UPDATES=3 bash "$recipe/run_qwen_image_21_edit_full_v1.sh" \
+    "+reward.models.pickscore.executor.kwargs.processor_path=$processor" \
+    trainer.resume_mode=disable trainer.save_freq=-1 trainer.test_freq=-1
+```
+
+### LoRA training
+
+LoRA uses rank 64 and alpha 128 on the query, key, value, and output projections.
 For the four-GPU defaults, set the task paths from the corresponding section below and run
 `bash "$recipe/run_qwen_image_21_ocr_lora_v1.sh"` or `bash "$recipe/run_qwen_image_21_edit_lora_v1.sh"`.
-Append `--cfg job` to any launcher command to inspect the Hydra configuration before training.
 
 ## Reproduce the 200-step experiments
 
-Each run used one node with eight A800 80 GB GPUs, 512 × 512 images, and seed 42. Both runs used all
+Each LoRA run used one node with eight A800 80 GB GPUs, 512 × 512 images, and seed 42. Both runs used all
 10 training timesteps and 40 denoising steps for validation. Choose a fresh output directory for each run.
 
 ### Text-to-image OCR
