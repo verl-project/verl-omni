@@ -123,7 +123,14 @@ class DeterminismConfig(BaseConfig):
     # Master seed shared by deterministic components; required when enable=true.
     seed: Optional[int] = None
 
+    # Require deterministic PyTorch algorithms during diffusion FSDP actor updates.
+    strict_actor: bool = False
+
     def __post_init__(self):
+        if not isinstance(self.strict_actor, bool):
+            raise ValueError("trainer.determinism.strict_actor must be a boolean.")
+        if self.strict_actor and not self.enable:
+            raise ValueError("trainer.determinism.strict_actor=true requires trainer.determinism.enable=true.")
         if not self.enable:
             return
         if isinstance(self.seed, bool) or not isinstance(self.seed, int) or not 0 <= self.seed < 2**32:
