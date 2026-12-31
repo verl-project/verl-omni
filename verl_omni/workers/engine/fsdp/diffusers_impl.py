@@ -22,7 +22,7 @@ import shutil
 import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Iterator, Optional
 
 import torch
@@ -86,6 +86,30 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
+
+
+@contextmanager
+def _require_named_lora_state(module: torch.nn.Module) -> Iterator[None]:
+    """Allow missing frozen weights on resume, but never leave a policy at its initial values."""
+    if len(getattr(module, "peft_config", {}) or {}) < 2:
+        yield
+        return
+
+    missing = None
+
+    def record_missing(_module, incompatible_keys):
+        nonlocal missing
+        missing = next((key for key in incompatible_keys.missing_keys if "lora_" in key), None)
+
+    # The checkpoint manager loads adapter-only shards with strict=False.
+    # Wait for its barrier before reporting an incomplete shard to all ranks.
+    with module.register_load_state_dict_post_hook(record_missing):
+        yield
+    missing_by_rank = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(missing_by_rank, missing)
+    for rank, key in enumerate(missing_by_rank):
+        if key is not None:
+            raise ValueError(f"Cannot resume named LoRA policies: rank {rank} is missing {key}")
 
 
 def _cast_loaded_diffusers_module(
@@ -1010,9 +1034,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.module)
 
-        self.checkpoint_manager.load_checkpoint(
-            local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
-        )
+        with _require_named_lora_state(self.module):
+            self.checkpoint_manager.load_checkpoint(
+                local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+            )
 
         self._pending_aux_optimizer_state = None
         if state is not None:

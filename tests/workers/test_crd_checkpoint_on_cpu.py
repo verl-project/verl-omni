@@ -15,12 +15,57 @@
 
 import pytest
 import torch
-from peft import LoraConfig
+from peft import LoraConfig, inject_adapter_in_model
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
 from transformers import PretrainedConfig
 from verl.trainer.config import CheckpointConfig
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
 from tests.workers.crd_fsdp_checkpoint import Engine, assert_adapter_updates
+from verl_omni.workers.engine.fsdp.diffusers_impl import NFTDiffusersFSDPEngine
+
+
+def test_resume_requires_all_named_lora_factors(tmp_path):
+    torch.distributed.init_process_group("gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        config = CheckpointConfig(save_contents=["model"], load_contents=["model"], save_lora_only=True)
+
+        def make_model(*adapters):
+            model = torch.nn.Sequential(torch.nn.Linear(4, 4))
+            model.config = PretrainedConfig()
+            model.can_generate = lambda: False
+            for name in adapters:
+                inject_adapter_in_model(
+                    LoraConfig(r=2, target_modules=["0"], init_lora_weights=False), model, adapter_name=name
+                )
+            return fully_shard(model, mesh=mesh)
+
+        single = make_model("default")
+        path = str(tmp_path / "checkpoint")
+        FSDPCheckpointManager(single, checkpoint_config=config).save_checkpoint(path)
+        engine = object.__new__(NFTDiffusersFSDPEngine)
+        engine.module = make_model("default", "old")
+        engine.checkpoint_manager = FSDPCheckpointManager(engine.module, checkpoint_config=config)
+        engine.aux_optimizers = {}
+        engine.expected_aux_optimizers = ()
+        engine._is_offload_param = engine._is_offload_optimizer = False
+        with pytest.raises(ValueError, match=r"missing.*lora_.*\.old\."):
+            engine.load_checkpoint(path, del_local_after_load=False)
+
+        # The base is intentionally absent. Both named adapters must still be restored.
+        saved = make_model("default", "old")
+        FSDPCheckpointManager(saved, checkpoint_config=config).save_checkpoint(path)
+        frozen = engine.module.state_dict()["0.base_layer.weight"].to_local().clone()
+        engine.load_checkpoint(path, del_local_after_load=False)
+        state = engine.module.state_dict()
+        for key, tensor in saved.state_dict().items():
+            if "lora_" in key:
+                torch.testing.assert_close(state[key].to_local(), tensor.to_local())
+        torch.testing.assert_close(state["0.base_layer.weight"].to_local(), frozen)
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 @pytest.mark.parametrize("lora_only", [False, True])
