@@ -76,7 +76,7 @@ def build(source_model_path: Path, output_dir: Path, seed: int = 42) -> Path:
     from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSConfig
     from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
     from qwen_tts.core.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Config
-    from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Model
+    from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import EuclideanCodebook, Qwen3TTSTokenizerV2Model
 
     torch.manual_seed(seed)
 
@@ -95,6 +95,10 @@ def build(source_model_path: Path, output_dir: Path, seed: int = 42) -> Path:
     tokenizer_config.encoder_config.num_quantizers = 16
     tokenizer_config.decoder_config.num_quantizers = 16
     tokenizer = Qwen3TTSTokenizerV2Model(tokenizer_config).to(torch.bfloat16)
+    # The default zero codebooks decode every token sequence to silence.
+    for codebook in tokenizer.decoder.quantizer.modules():
+        if isinstance(codebook, EuclideanCodebook):
+            torch.nn.init.normal_(codebook.embedding_sum)
 
     def _populate(staging_dir: Path) -> None:
         _save_model(model, staging_dir)

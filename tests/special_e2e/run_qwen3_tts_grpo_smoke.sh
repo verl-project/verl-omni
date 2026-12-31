@@ -90,4 +90,7 @@ packed = [int(count) for count in re.findall(r"Qwen3-TTS talker micro-batch pack
 if not packed or max(packed) < 2:
     raise SystemExit(f"Expected a talker micro-batch with at least 2 packed samples, observed {packed!r}")
 PY
+"${PYTHON_BIN}" tests/special_e2e/check_diffusion_numerical_health.py \
+    --log "${OUTPUT_DIR}/train.log" --steps 1 2 \
+    --loss-keys actor/loss critic/rewards/mean --require-positive-grad-norm
 echo "Qwen3-TTS GRPO e2e smoke passed; artifacts: ${WORK_DIR}"
