@@ -120,6 +120,13 @@ The PR body **must** include:
 4. A note that a **human submitter** has reviewed every changed line — pure
    code-agent PRs are not allowed.
 
+## GitHub comments, replies, and reviews
+
+When posting an AI-assisted comment, reply, or review from a human account,
+disclose that it was AI-assisted. Name the tool or model only when verified.
+Follow `docs/community/ai-collaboration.md`. Pure human posts stay unmarked.
+Agents still draft the text and wait for word-for-word human approval.
+
 ## Pre-commit
 
 Ensure hooks pass before committing (`pre-commit install` once). If you touched
@@ -132,4 +139,5 @@ regenerated `_generated_*.yaml` (see [config rule](../../rules/config.md)).
 - ❌ `[BREAKING]` after the module bracket (`[cfg] [BREAKING]`) instead of before it.
 - ❌ Opening a PR without the duplicate-work checks.
 - ❌ Omitting the AI-assistance disclosure or trailers.
+- ❌ Posting an AI-assisted comment, reply, or review without a clear disclosure.
 - ❌ Committing a stale `_generated_*.yaml`.

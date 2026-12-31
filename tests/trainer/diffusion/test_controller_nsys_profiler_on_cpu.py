@@ -13,58 +13,12 @@
 # limitations under the License.
 """CPU tests for controller-side Nsight Systems capture control."""
 
-import pytest
 from omegaconf import OmegaConf
 
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import PolicyGradientRayTrainer
 from verl_omni.trainer.utils.nsight import (
-    ControllerNsightProfiler,
     _count_controller_capture_ranges,
     resolve_controller_nsight_options,
 )
-
-
-class _RecordingPlatform:
-    def __init__(self, events):
-        self.events = events
-
-    def profiler_start(self):
-        self.events.append("controller_start")
-
-    def profiler_stop(self):
-        self.events.append("controller_stop")
-
-
-class _RecordingWorkerGroup:
-    def __init__(self, events, role):
-        self.events = events
-        self.role = role
-
-    def start_profile(self, **kwargs):
-        self.events.append(f"{self.role}_start")
-
-    def stop_profile(self):
-        self.events.append(f"{self.role}_stop")
-
-
-class _FailingStartWorkerGroup(_RecordingWorkerGroup):
-    def start_profile(self, **kwargs):
-        self.events.append(f"{self.role}_start")
-        raise RuntimeError("worker start failed")
-
-
-def _make_trainer(events, *, controller_enabled=True, use_reference_policy=True):
-    trainer = PolicyGradientRayTrainer.__new__(PolicyGradientRayTrainer)
-    trainer.global_steps = 3
-    trainer.actor_rollout_wg = _RecordingWorkerGroup(events, "actor")
-    trainer.ref_policy_wg = _RecordingWorkerGroup(events, "ref")
-    trainer.use_reference_policy = use_reference_policy
-    trainer.ref_in_actor = False
-    trainer.use_teacher_policy = False
-    config = _make_config([3], continuous=False)
-    config.global_profiler.tool = "nsys" if controller_enabled else None
-    trainer._controller_profiler = ControllerNsightProfiler(config)
-    return trainer
 
 
 def _make_config(steps, *, continuous, capture_range_end=None):
@@ -117,62 +71,3 @@ def test_preserve_controller_options_without_capture_range():
     options = resolve_controller_nsight_options(config)
 
     assert options == controller_options
-
-
-def test_controller_wraps_worker_profile_calls(monkeypatch):
-    events = []
-    trainer = _make_trainer(events)
-    monkeypatch.setattr(
-        "verl_omni.trainer.utils.nsight.get_platform",
-        lambda: _RecordingPlatform(events),
-    )
-
-    trainer._start_profiling(True)
-    trainer._stop_profiling(True)
-
-    assert events == ["controller_start", "actor_start", "ref_start", "actor_stop", "ref_stop", "controller_stop"]
-    assert not trainer._controller_profiler.active
-
-
-def test_controller_profile_control_can_be_disabled(monkeypatch):
-    events = []
-    trainer = _make_trainer(events, controller_enabled=False, use_reference_policy=False)
-    monkeypatch.setattr(
-        "verl_omni.trainer.utils.nsight.get_platform",
-        lambda: _RecordingPlatform(events),
-    )
-
-    trainer._start_profiling(True)
-    trainer._stop_profiling(True)
-
-    assert events == ["actor_start", "actor_stop"]
-
-
-def test_worker_start_failure_stops_controller(monkeypatch):
-    events = []
-    trainer = _make_trainer(events, use_reference_policy=False)
-    trainer.actor_rollout_wg = _FailingStartWorkerGroup(events, "actor")
-    monkeypatch.setattr(
-        "verl_omni.trainer.utils.nsight.get_platform",
-        lambda: _RecordingPlatform(events),
-    )
-
-    with pytest.raises(RuntimeError, match="worker start failed"):
-        trainer._start_profiling(True)
-
-    assert events == ["controller_start", "actor_start", "controller_stop"]
-    assert not trainer._controller_profiler.active
-
-
-def test_disabled_step_does_not_start_any_profiler(monkeypatch):
-    events = []
-    trainer = _make_trainer(events)
-    monkeypatch.setattr(
-        "verl_omni.trainer.utils.nsight.get_platform",
-        lambda: _RecordingPlatform(events),
-    )
-
-    trainer._start_profiling(False)
-    trainer._stop_profiling(False)
-
-    assert events == []

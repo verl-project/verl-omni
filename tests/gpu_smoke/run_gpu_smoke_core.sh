@@ -64,7 +64,11 @@ run_test 11 "Boogu-Image adapter tests" \
         tests/utils/test_boogu_image_flops_counter.py \
         tests/workers/test_fsdp_lora_collection_gpu.py
 
-run_test 12 "MiniMax-H3 offload placeholders with GPU tensors" \
+run_test 12 "MiniCPM-o 4.5 duplex streaming encoder" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
+    python3 -m pytest -q -p no:cacheprovider --timeout=300 tests/models/test_minicpm_o_duplex_encoder.py
+
+run_test 13 "MiniMax-H3 offload placeholders with GPU tensors" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     python3 -m pytest -q -p no:cacheprovider --timeout=300 tests/pipelines/test_minimax_h3_meta_output.py
 
