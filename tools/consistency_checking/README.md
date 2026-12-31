@@ -1,6 +1,6 @@
 # Diffusion consistency checking
 
-Last updated: 12/29/2026
+Last updated: 12/31/2026
 
 These tools compare saved training and rollout evidence. They separate numerical
 log-probability differences from a declared scheduler-input contract violation;
@@ -13,6 +13,7 @@ module/operator localization uses the existing [#620 workflow](../../docs/perf/d
 | `compare_rollout_artifacts.py` | Compare decoded JPEGs, normalized per-sample records and dump order against a single-step fixture. |
 | `compare_tq_rollout.py` | Compare two independent V1 diffusion TransferQueue receipts for tensor equality and raw put submission order. |
 | `compare_step1_training.py` | Compare two saved step-1 training batches and their optimizer updates against an independent fixture on CPU. |
+| [`layered_gpu_replay.py`](#run-the-single-gpu-sd35-replay) | Run two SD3.5 updates in fresh processes and compare the three saved layers on CPU. |
 | [SD3.5 recipe](sd3/README.md) | Collect a fixed real rollout/actor first-forward pair, retain independent pins and replay it on CPU. |
 
 For the normal V1 PPO/SDE trainer, enable the capture library through the existing
@@ -240,5 +241,92 @@ fails. Only `exact` exits successfully.
 The CLI loads the two small payloads into host memory. It compares the evidence
 supplied by the producer. The `stepped` flag records a producer declaration.
 The tiny SGD test verifies a nonzero update by comparing the weights before
-and after each optimizer step. Live capture, multi-rank
-shards and repeated-row/padded training schedules require separate validation.
+and after each optimizer step. Multi-rank shards and repeated or padded
+training schedules are outside the single-step fixture.
+
+### Run the single-GPU SD3.5 replay
+
+Use a checkout with the rollout artifact comparator, TQ probe, step-1 capture
+and strict FSDP actor determinism. Install the GPU dependencies and supply a
+local SD3.5 Medium Diffusers directory including its tokenizers. Pick one idle
+GPU and a new output directory shared by the local Ray workers.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python tools/consistency_checking/layered_gpu_replay.py \
+    run replay-pair --model "$SD35_MODEL" > report.json
+```
+
+This runs two fresh V1 sync jobs sequentially on that device. Each performs
+one Flow-GRPO update with one FSDP2 rank, BF16, LoRA rank 32 and alpha 64,
+parameter offload, no optimizer offload, seed 42 and strict actor determinism.
+Each job samples two 384×384 images for each of two prompts and scores JPEG
+compressibility. The fixed recipe disables resume, checkpoint writes and
+validation. See `sd35_replay.py` for the prompts and Hydra overrides.
+
+Before launch the tool writes `train.parquet`, `artifacts.json` and
+`training.json`. Both manifests come from the planned prompt tokens, sample
+slots and SD3.5 Medium architecture. Keep the manifests and both `left/`
+and `right/` directories together, including the parquet file, `job.json`,
+`hydra/.hydra/config.yaml`, `rollouts/`, `tq-*/` and `capture/`. Move the
+whole archive without editing the original paths. The reader uses those
+paths as identifiers and only opens files under the replay directory.
+
+Recheck a completed pair with the same recipe, Hydra, PyYAML, PyArrow, Pillow and
+CPU PyTorch. This reads the saved files without starting Ray or loading weights.
+
+```bash
+python tools/consistency_checking/layered_gpu_replay.py compare replay-pair
+```
+
+- **Artifacts** check decoded pixels, 384×384 geometry, normalized records
+  and fixture order. Only the step-1 index is allowed. Record `i` must
+  reference `i.jpg` (zero-based), even after relocation. Within each run
+  the full trajectory UID binds each export to its training row. For this
+  single JPEG reward only, the JSON number must equal the one FP32
+  `rm_scores` value promoted to a Python float, including the sign of zero.
+  There is no rounding back to FP32 or tolerance.
+- **TQ** checks raw submission order across runs independently of execution.
+  Both can submit the same noncanonical order. Within each run the gate
+  matches `all_latents`, `all_timesteps` and `rollout_log_probs` by
+  `(gen_batch_seq, prompt_index, session, output)` to the actor capture.
+  It checks dtype, shape, finiteness and SHA-256 of contiguous native bytes.
+  TQ stores receipts, so direct byte comparison across runs uses the saved
+  actor tensors. Receipts cannot establish controller acknowledgement.
+- **Training** checks rewards, reductions, those three trajectories plus
+  `old_log_probs`, gradients and updated parameters. Prompt embeddings are
+  outside this inventory. Actor microbatches and timestep slots must follow
+  the independent schedule.
+
+Version 2 binds each side to a shared pair ID, unique TQ directory, training
+run ID and saved Hydra configuration. The reader checks the observed settings
+against the launch recipe and key defaults, including strict actor mode.
+It also compares the full saved configs after verifying and removing the
+four per-job output paths (checkpoints, rollouts, TQ and training capture).
+The archived Parquet must match both job digests and the ordered input rows
+including the original prompts and JPEG reward routing.
+
+Before each launch the gate checks the SD3.5 Medium architecture and hashes
+model components from `model_index.json` by logical path, following links
+and rejecting cycles. Only verified SHA-256 blobs from a revision-pinned
+Hugging Face snapshot can reuse a digest within the pair, while the file
+identity and timestamps remain unchanged. Ordinary directories are hashed
+twice. Each job reports `model_check_seconds` separately from training
+`seconds`. The source digest, visible GPU UUID, CUDA and package versions
+must also agree. These checks
+detect accidental mixing. They assume trusted local producers and immutable
+inputs during training. They cannot attest individual worker kernels.
+
+Use top-level `status` for acceptance. Exit 0 requires `exact` with
+`conditions_verified=true`. Exit 1 means comparable evidence differs.
+Exit 3 means `incomplete` and takes precedence over numerical differences.
+Old archives lack runtime evidence and cannot pass. Inspect
+`comparison_status`, `cross_layer` and `layers` for their numerical results.
+`first_difference` prioritizes rollout tensors and inputs before reductions,
+actor order, gradients and parameters. The asynchronous export and raw put
+order are separate diagnostics. This priority cannot establish causality.
+A nonzero training exit stops the pair. Set any time limit in the runner.
+
+For sizing, an earlier pair on a single RTX 4090 with PyTorch 2.14.0+cu130
+and vLLM 0.33.0 used about 20 GiB of GPU memory, 190 MiB of output and
+18 minutes overall. Allow extra time for the two model reads in version 2.
+This is a manual check outside GPU CI.
