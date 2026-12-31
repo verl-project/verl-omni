@@ -21,10 +21,12 @@ the loaded module.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sys
 import types
+from collections import OrderedDict
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -117,6 +119,144 @@ def patch_minicpm_whisper_self_attn(module) -> None:
         _wrap_whisper_attn_forward(layer.self_attn)
 
 
+_FROZEN_ENCODER_CACHE_MAXSIZE = 128
+_HASH_C1 = 0x517CC1B727220A95
+_HASH_C2 = 0x2545F4914F6CDD1D
+_HASH_C3 = 0x6C8E9CF570932BD5
+_HASH_C4 = 0x369DEA0F31A53F85
+
+
+def _tensor_content_digest(tensor: Any) -> tuple[str, tuple[int, ...], str, Any]:
+    import torch
+
+    contiguous = tensor.detach().contiguous()
+    shape = tuple(contiguous.shape)
+    dtype = str(contiguous.dtype)
+    if contiguous.numel() == 0:
+        return ("empty", shape, dtype, b"")
+    if contiguous.device.type == "cpu":
+        raw = memoryview(contiguous.reshape(-1).view(torch.uint8).numpy())
+        return ("cpu", shape, dtype, hashlib.sha256(raw).digest())
+    # Hash accelerator tensors on-device to avoid full-tensor D2H copies per slice/clip.
+    raw_bytes = contiguous.reshape(-1).view(torch.uint8)
+    pad = (-raw_bytes.numel()) % 8
+    if pad:
+        raw_bytes = torch.nn.functional.pad(raw_bytes, (0, pad))
+    words = raw_bytes.view(torch.int64)
+    positions = torch.arange(1, words.numel() + 1, device=words.device, dtype=torch.int64)
+    mixed_a = (words ^ (positions * _HASH_C1)) * _HASH_C2
+    digest_a = (mixed_a ^ (mixed_a >> 31)).sum()
+    mixed_b = ((words + positions * _HASH_C3) ^ (words >> 17)) * _HASH_C4
+    digest_b = (mixed_b ^ (mixed_b >> 29)).sum()
+    return ("device", shape, dtype, tuple(torch.stack((digest_a, digest_b)).tolist()))
+
+
+def _can_cache_frozen_submodule(submodule: Any) -> bool:
+    import torch
+
+    if submodule is None or not isinstance(submodule, torch.nn.Module):
+        return False
+    params = list(submodule.parameters())
+    if not params or any(param.requires_grad for param in params):
+        return False
+    for child in submodule.modules():
+        if isinstance(child, torch.nn.Dropout) and child.p > 0 and child.training:
+            return False
+    return True
+
+
+def _lru_get(cache: OrderedDict, key: Any) -> Any:
+    cached = cache.get(key)
+    if cached is not None:
+        cache.move_to_end(key)
+    return cached
+
+
+def _lru_put(cache: OrderedDict, key: Any, value: Any) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > _FROZEN_ENCODER_CACHE_MAXSIZE:
+        cache.popitem(last=False)
+
+
+def _get_frozen_encoder_cache(module: Any, attr_name: str, *submodules: Any) -> OrderedDict | None:
+    if not all(_can_cache_frozen_submodule(submodule) for submodule in submodules):
+        return None
+    cache = getattr(module, attr_name, None)
+    if cache is None:
+        cache = OrderedDict()
+        setattr(module, attr_name, cache)
+    return cache
+
+
+def _materialize_cached_tensor(cached: Any, target_device: Any) -> Any:
+    if cached.device == target_device:
+        return cached.clone()
+    return cached.to(device=target_device, non_blocking=True)
+
+
+def _encode_vision_sample(
+    module: Any,
+    original: Any,
+    data: dict[str, Any],
+    values: Any,
+    tgt_size: Any,
+    vision_cache: OrderedDict | None,
+) -> Any:
+    import torch
+
+    cache_key = None
+    if (
+        vision_cache is not None
+        and isinstance(values, (list, tuple))
+        and all(isinstance(slice_tensor, torch.Tensor) for slice_tensor in values)
+    ):
+        tgt_key = tuple(int(dim) for dim in torch.as_tensor(tgt_size).reshape(-1).tolist())
+        cache_key = (tuple(_tensor_content_digest(slice_tensor) for slice_tensor in values), tgt_key)
+        cached = _lru_get(vision_cache, cache_key)
+        if cached is not None:
+            target_device = next(module.vpm.parameters()).device
+            return [_materialize_cached_tensor(cached, target_device)]
+    row_data = dict(data)
+    row_data["pixel_values"] = [values]
+    row_data["tgt_sizes"] = [tgt_size]
+    output = original(row_data)
+    if vision_cache is not None and cache_key is not None and output and isinstance(output[0], torch.Tensor):
+        _lru_put(vision_cache, cache_key, output[0].detach().cpu().clone())
+    return output
+
+
+def _encode_audio_clip(
+    module: Any,
+    original: Any,
+    data: dict[str, Any],
+    clip_features: Any,
+    length: int,
+    chunk_length: Any,
+    dummy: bool,
+    audio_cache: OrderedDict | None,
+    kwargs: dict[str, Any],
+) -> Any:
+    import torch
+
+    cache_key = None
+    if audio_cache is not None:
+        cache_key = (_tensor_content_digest(clip_features), int(length), float(chunk_length))
+        cached = _lru_get(audio_cache, cache_key)
+        if cached is not None:
+            target_device = next(module.apm.parameters()).device
+            return _materialize_cached_tensor(cached, target_device)
+    clip_data = dict(data)
+    clip_data["audio_features"] = clip_features
+    # The remote hstacks per-sample 1-D tensors; nested python
+    # lists raise TypeError inside get_audio_embedding.
+    clip_data["audio_feature_lens"] = [torch.tensor([length], dtype=torch.long, device=clip_features.device)]
+    clip_emb = original(clip_data, chunk_length=chunk_length, dummy=dummy, **kwargs)[0][0]
+    if audio_cache is not None and cache_key is not None and isinstance(clip_emb, torch.Tensor):
+        _lru_put(audio_cache, cache_key, clip_emb.detach().cpu().clone())
+    return clip_emb
+
+
 def patch_minicpm_get_vision_embedding(module) -> None:
     """Run the vision tower one sample (or one packed example) at a time.
 
@@ -138,11 +278,15 @@ def patch_minicpm_get_vision_embedding(module) -> None:
             return [[] for _ in rows]
         import torch
 
+        vision_cache = _get_frozen_encoder_cache(
+            self,
+            "_verl_omni_vision_emb_cache",
+            getattr(self, "vpm", None),
+            getattr(self, "resampler", None),
+        )
+
         def _row(values, tgt_size):
-            row_data = dict(data)
-            row_data["pixel_values"] = [values]
-            row_data["tgt_sizes"] = [tgt_size]
-            return _original(row_data)
+            return _encode_vision_sample(self, _original, data, values, tgt_size, vision_cache)
 
         with torch.no_grad():
             packed_counts = data.get("packed_vision_slices") if isinstance(data, dict) else None
@@ -273,14 +417,21 @@ def patch_minicpm_get_audio_embedding(module) -> None:
         if len(flat_lens) != len(features):
             raise ValueError(f"Audio clips ({len(features)}) and audio_feature_lens ({len(flat_lens)}) disagree.")
         with torch.no_grad():
-            clip_embeddings = []
-            for index, length in enumerate(flat_lens):
-                clip_data = dict(data)
-                clip_data["audio_features"] = features[index : index + 1, :, :length].contiguous()
-                # The remote hstacks per-sample 1-D tensors; nested python
-                # lists raise TypeError inside get_audio_embedding.
-                clip_data["audio_feature_lens"] = [torch.tensor([length], dtype=torch.long, device=features.device)]
-                clip_embeddings.append(original(clip_data, chunk_length=chunk_length, dummy=dummy, **kwargs)[0][0])
+            audio_cache = _get_frozen_encoder_cache(self, "_verl_omni_audio_emb_cache", getattr(self, "apm", None))
+            clip_embeddings = [
+                _encode_audio_clip(
+                    self,
+                    original,
+                    data,
+                    features[index : index + 1, :, :length].contiguous(),
+                    length,
+                    chunk_length,
+                    dummy,
+                    audio_cache,
+                    kwargs,
+                )
+                for index, length in enumerate(flat_lens)
+            ]
         grouped = []
         offset = 0
         for row in lens_raw:

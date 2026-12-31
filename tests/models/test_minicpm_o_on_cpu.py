@@ -542,3 +542,133 @@ def test_patch_get_audio_embedding_rejects_clip_len_disagreement():
             {"audio_features": torch.zeros(2, 80, 10), "audio_feature_lens": [torch.tensor([10])]},
             chunk_length=1.0,
         )
+
+
+def test_patch_get_vision_embedding_caches_only_when_frozen_without_active_dropout():
+    from verl_omni.models.transformers import minicpm_o
+
+    module = _VisionTowerModule()
+    module.vpm = nn.Sequential(nn.Linear(4, 4), nn.Dropout(p=0.0))
+    module.resampler = nn.Linear(4, 4)
+    for param in (*module.vpm.parameters(), *module.resampler.parameters()):
+        param.requires_grad_(False)
+    minicpm_o.patch_minicpm_get_vision_embedding(module)
+
+    slice_tensor = torch.full((3, 2, 2), 2.5)
+    data = {
+        "pixel_values": [[slice_tensor]],
+        "tgt_sizes": [torch.tensor([[1, 2]], dtype=torch.int32)],
+    }
+    first = module.get_vision_embedding(data)
+    second = module.get_vision_embedding(data)
+    assert len(module.tower_calls) == 1
+    assert torch.equal(first[0], second[0])
+    # Mutating a returned tensor must not corrupt the cached embedding.
+    second[0].zero_()
+    third = module.get_vision_embedding(data)
+    assert len(module.tower_calls) == 1
+    assert torch.equal(third[0], first[0])
+
+    # Changing tgt_sizes misses the cache.
+    module.get_vision_embedding(
+        {"pixel_values": [[slice_tensor]], "tgt_sizes": [torch.tensor([[2, 1]], dtype=torch.int32)]}
+    )
+    assert len(module.tower_calls) == 2
+
+    # Swapping pixel values misses the cache (position-sensitive content digest).
+    varied = torch.arange(12, dtype=torch.float32).reshape(3, 2, 2)
+    swapped = varied.clone()
+    swapped[0, 0, 0], swapped[0, 0, 1] = varied[0, 0, 1].clone(), varied[0, 0, 0].clone()
+    module.get_vision_embedding({"pixel_values": [[varied]], "tgt_sizes": [torch.tensor([[1, 2]], dtype=torch.int32)]})
+    module.get_vision_embedding({"pixel_values": [[swapped]], "tgt_sizes": [torch.tensor([[1, 2]], dtype=torch.int32)]})
+    assert len(module.tower_calls) == 4
+
+    # Active nonzero dropout in training mode disables caching.
+    module.vpm.add_module("drop", nn.Dropout(p=0.1))
+    module.train()
+    module.get_vision_embedding(data)
+    assert len(module.tower_calls) == 5
+
+    # Unfreezing any encoder parameter disables caching.
+    module.eval()
+    next(module.resampler.parameters()).requires_grad_(True)
+    module.get_vision_embedding(data)
+    assert len(module.tower_calls) == 6
+
+
+def test_patch_get_vision_embedding_lru_evicts_oldest_entry(monkeypatch):
+    from verl_omni.models.transformers import minicpm_o
+
+    monkeypatch.setattr(minicpm_o, "_FROZEN_ENCODER_CACHE_MAXSIZE", 2)
+    module = _VisionTowerModule()
+    module.vpm = nn.Linear(4, 4)
+    module.resampler = nn.Linear(4, 4)
+    for param in (*module.vpm.parameters(), *module.resampler.parameters()):
+        param.requires_grad_(False)
+    minicpm_o.patch_minicpm_get_vision_embedding(module)
+
+    tgt = [torch.tensor([[1, 1]], dtype=torch.int32)]
+    s1 = [[torch.full((3, 2, 2), 1.0)]]
+    s2 = [[torch.full((3, 2, 2), 2.0)]]
+    s3 = [[torch.full((3, 2, 2), 3.0)]]
+
+    module.get_vision_embedding({"pixel_values": s1, "tgt_sizes": tgt})
+    module.get_vision_embedding({"pixel_values": s2, "tgt_sizes": tgt})
+    module.get_vision_embedding({"pixel_values": s1, "tgt_sizes": tgt})  # refresh s1, s2 is oldest
+    module.get_vision_embedding({"pixel_values": s3, "tgt_sizes": tgt})  # evicts s2
+    assert len(module.tower_calls) == 3
+    assert len(module._verl_omni_vision_emb_cache) == 2
+
+    module.get_vision_embedding({"pixel_values": s1, "tgt_sizes": tgt})  # still cached
+    assert len(module.tower_calls) == 3
+    module.get_vision_embedding({"pixel_values": s2, "tgt_sizes": tgt})  # evicted -> recomputed
+    assert len(module.tower_calls) == 4
+
+
+def test_patch_get_audio_embedding_caches_only_when_frozen_and_keys_on_clip_metadata():
+    from verl_omni.models.transformers import minicpm_o
+
+    module = _fresh_audio_module()
+    for param in module.apm.parameters():
+        param.requires_grad_(False)
+    module.train()
+    minicpm_o.patch_minicpm_get_audio_embedding(module)
+
+    features = torch.randn(2, 80, 10)
+    features[1] = features[0]
+    result = module.get_audio_embedding(
+        {"audio_features": features, "audio_feature_lens": [torch.tensor([8]), torch.tensor([8])]},
+        chunk_length=1.0,
+    )
+    assert len(module.original_calls) == 1
+    assert torch.equal(result[0][0], result[1][0])
+
+    # Changing clip length or chunk_length misses the cache.
+    module.get_audio_embedding(
+        {"audio_features": features[:1], "audio_feature_lens": [torch.tensor([6])]},
+        chunk_length=1.0,
+    )
+    assert len(module.original_calls) == 2
+    module.get_audio_embedding(
+        {"audio_features": features[:1], "audio_feature_lens": [torch.tensor([8])]},
+        chunk_length=2.0,
+    )
+    assert len(module.original_calls) == 3
+
+    # Active nonzero dropout disables caching.
+    module.apm.drop = nn.Dropout(p=0.1)
+    module.train()
+    module.get_audio_embedding(
+        {"audio_features": features[:1], "audio_feature_lens": [torch.tensor([8])]},
+        chunk_length=1.0,
+    )
+    assert len(module.original_calls) == 4
+
+    # Unfreezing apm disables caching.
+    module.eval()
+    next(module.apm.parameters()).requires_grad_(True)
+    module.get_audio_embedding(
+        {"audio_features": features[:1], "audio_feature_lens": [torch.tensor([8])]},
+        chunk_length=1.0,
+    )
+    assert len(module.original_calls) == 5
