@@ -66,6 +66,47 @@ def _configure_wan_scheduler(
     scheduler.set_timesteps(num_inference_steps, device=device, sigmas=sigmas)
 
 
+def _resolve_compute_dtype(module: Optional[torch.nn.Module]) -> Optional[torch.dtype]:
+    """Resolve the active floating-point compute dtype for *module*.
+
+    Checks FSDP mixed-precision metadata before falling back to module/parameter
+    dtypes so fp32 master weights running under bf16 compute still resolve bf16.
+    """
+    if module is None:
+        return None
+    dtype = getattr(module, "_verl_fsdp_param_dtype", None)
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    dtype = getattr(getattr(module, "mixed_precision", None), "param_dtype", None)
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    get_fsdp_state = getattr(module, "_get_fsdp_state", None)
+    if callable(get_fsdp_state):
+        try:
+            mp_policy = getattr(get_fsdp_state(), "_mp_policy", None)
+        except (AttributeError, RuntimeError, TypeError):
+            mp_policy = None
+        dtype = getattr(mp_policy, "param_dtype", None)
+        if isinstance(dtype, torch.dtype):
+            return dtype
+    dtype = getattr(module, "dtype", None)
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    parameters = getattr(module, "parameters", None)
+    if callable(parameters):
+        for param in parameters():
+            if param.is_floating_point():
+                return param.dtype
+    return None
+
+
+def _cast_floating(tensor: Optional[torch.Tensor], dtype: Optional[torch.dtype]) -> Optional[torch.Tensor]:
+    """Cast *tensor* to *dtype* when it is a floating-point tensor in a different dtype."""
+    if tensor is not None and dtype is not None and tensor.is_floating_point() and tensor.dtype != dtype:
+        return tensor.to(dtype=dtype)
+    return tensor
+
+
 @DiffusionModelBase.register("WanPipeline", algorithm="dance_grpo")
 class Wan22DanceGRPO(DiffusionModelBase):
     """Training adapter for the Wan2.2 diffusion model with DanceGRPO.
@@ -81,6 +122,11 @@ class Wan22DanceGRPO(DiffusionModelBase):
     @classmethod
     def preserve_fp32_modules(cls) -> bool:
         """Use one dtype because Wan blocks mix direct fp32 and bf16 parameters under FSDP1."""
+        return False
+
+    @classmethod
+    def fsdp_cast_forward_inputs(cls) -> bool:
+        """Keep fractional float32 timesteps uncast by FSDP root forward input hooks."""
         return False
 
     @classmethod
@@ -154,9 +200,11 @@ class Wan22DanceGRPO(DiffusionModelBase):
         # Slice to current denoising step
         hidden_states = latents[:, step]  # (B, C, F, H, W)
 
-        # Wan2.2 transformer expects integer timesteps in [0, 1000] range.
-        # Scheduler timesteps are already in that range, pass directly as long.
-        timestep = timesteps[:, step].long()
+        # Shifted FlowMatch scheduler timesteps (e.g. sd3_time_shift with shift=5.0)
+        # are fractional floats in [0, 1000]. Preserve the exact recorded values to
+        # match Wan22DanceGRPOPipelineWithLogProb on rollout; truncating via .long()
+        # introduces train-rollout velocity and log-prob mismatch on non-integer steps.
+        timestep = timesteps[:, step]
 
         # Apply mask to encoder_hidden_states: zero out padded positions.
         # WanTransformer3DModel does not accept an attention_mask parameter,
@@ -166,6 +214,15 @@ class Wan22DanceGRPO(DiffusionModelBase):
             prompt_embeds = prompt_embeds * prompt_embeds_mask.unsqueeze(-1).float()
         if do_true_cfg and negative_prompt_embeds_mask is not None:
             negative_prompt_embeds = negative_prompt_embeds * negative_prompt_embeds_mask.unsqueeze(-1).float()
+
+        # FSDP root input casting is disabled to preserve exact float32 timesteps,
+        # so cast floating activation tensors to the active compute dtype explicitly
+        # after masking (which promotes masked embeddings to float32).
+        compute_dtype = _resolve_compute_dtype(module)
+        hidden_states = _cast_floating(hidden_states, compute_dtype)
+        prompt_embeds = _cast_floating(prompt_embeds, compute_dtype)
+        if do_true_cfg:
+            negative_prompt_embeds = _cast_floating(negative_prompt_embeds, compute_dtype)
 
         # Build positive model inputs
         model_inputs = {
