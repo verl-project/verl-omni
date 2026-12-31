@@ -75,3 +75,38 @@ For the validation accuracy curve, select
 This metric counts correct answers independently of format credit.
 Validation runs before training and every five steps through step 100.
 The script saves sharded checkpoints every 25 steps.
+
+## Temporal audio reasoning
+
+[Temporal LALM](https://huggingface.co/datasets/gamma-lab-umd/temporal-lalm)
+asks which sound starts first, ends last, or lasts longest. This recipe creates
+a custom training split from the published benchmark. Report results as
+held-out accuracy on this split. Scores on the full benchmark would include
+training examples.
+
+From the repository root, download the pinned Parquet file with embedded MP3s.
+Use a fresh output directory on storage shared by all workers. The converter
+groups questions by decoded recording and searches seeded 70/15/15 splits
+for balanced question counts, task and answer distributions, and audio durations.
+With seed 42 and SoundFile 0.14.0 (libsndfile 1.2.2), train, validation and test
+contain 1,159, 249 and 249 questions from 502, 108 and 108 recordings, respectively.
+
+```bash
+hf download gamma-lab-umd/temporal-lalm --repo-type dataset \
+    --revision f087079b206c9087c25343b2c04aab1620102500 \
+    data/train-00000-of-00001.parquet --local-dir /data/temporal-lalm
+python -m examples.gspo_trainer.data_process.temporal_lalm \
+    --input-parquet /data/temporal-lalm/data/train-00000-of-00001.parquet \
+    --output-dir /data/temporal --seed 42
+
+export MODEL_PATH=/data/realtime1-mini-thinker
+export TRAIN_FILE=/data/temporal/train.parquet
+export VAL_FILE=/data/temporal/validation.parquet
+bash examples/grpo_trainer/fish_realtime1/run_fish_realtime1_grpo_temporal.sh \
+    data.filter_overlong_prompts=false data.dataloader_num_workers=2 \
+    trainer.default_local_dir=/data/checkpoints/fish-temporal
+```
+
+The launcher reuses the full Thinker recipe and allows a second epoch to reach
+100 updates. Track `val-core/temporal-lalm/acc/mean@1` every five steps. Reserve
+`test.parquet` for the final comparison with the starting checkpoint.

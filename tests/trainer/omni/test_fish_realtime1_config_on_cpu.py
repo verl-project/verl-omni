@@ -16,12 +16,14 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 from hydra import compose, initialize_config_dir
 
 
-def test_full_audio_grpo_launcher(tmp_path):
+@pytest.mark.parametrize("task,epochs", [("audiomcq", 1), ("temporal", 2)])
+def test_full_audio_grpo_launcher(tmp_path, task, epochs):
     root = Path(__file__).resolve().parents[3]
-    launcher = root / "examples/grpo_trainer/fish_realtime1/run_fish_realtime1_grpo_audiomcq.sh"
+    launcher = root / f"examples/grpo_trainer/fish_realtime1/run_fish_realtime1_grpo_{task}.sh"
     stub = tmp_path / "python3"
     stub.write_text("#!/bin/bash\nprintf '%s\\n' \"$@\"\nexit 37\n")
     stub.chmod(0o755)
@@ -48,3 +50,4 @@ def test_full_audio_grpo_launcher(tmp_path):
     assert cfg.algorithm.rollout_correction.rollout_is == "token"
     assert cfg.algorithm.rollout_correction.rollout_is_threshold == 2.0
     assert cfg.trainer.total_training_steps == 2
+    assert cfg.trainer.total_epochs == epochs
