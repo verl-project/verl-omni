@@ -65,7 +65,7 @@ def test_ast_allows_shared_interfaces_and_public_adapter_reuse() -> None:
     ("path", "statement", "expected_codes"),
     [
         ("verl_omni/workers/diffusion_tq.py", ADAPTER_IMPORT, {"VO001"}),
-        ("verl_omni/pipelines/rollout_media.py", ADAPTER_IMPORT, {"VO001"}),
+        ("verl_omni/protocol/rollout_media.py", ADAPTER_IMPORT, {"VO001"}),
         ("verl_omni/pipelines/__init__.py", ADAPTER_IMPORT, set()),
         ("verl_omni/workers/rollout/strategy.py", "from .. import engine", {"VO002"}),
         (

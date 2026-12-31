@@ -24,7 +24,7 @@ from omegaconf import OmegaConf
 from PIL import Image
 from verl.utils.logger.tracking import Tracking, ValidationGenerationsLogger
 
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
 
 
