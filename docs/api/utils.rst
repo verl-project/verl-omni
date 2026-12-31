@@ -66,8 +66,8 @@ the :doc:`workers` section.
 vLLM-Omni LoRA Hooks
 ----------------------
 
-See :class:`verl_omni.workers.rollout.vllm.omni_utils.OmniTensorLoRARequest` and
-:class:`verl_omni.workers.rollout.vllm.omni_utils.VLLMOmniHijack` in the
+See :class:`verl_omni.workers.rollout.vllm.utils.omni.OmniTensorLoRARequest` and
+:class:`verl_omni.workers.rollout.vllm.utils.omni.VLLMOmniHijack` in the
 :doc:`rollout` section.
 
 Tracking Utilities

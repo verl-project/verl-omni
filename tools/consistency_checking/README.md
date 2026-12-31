@@ -8,7 +8,7 @@ module/operator localization uses the existing [#620 workflow](../../docs/perf/d
 
 | Entry | Purpose |
 | --- | --- |
-| `check_diffusion_consistency.py` | Validate pinned metadata and MSProbe dumps, then compare saved log probabilities on CPU. The existing `scripts/check_diffusion_consistency.py` command forwards here. |
+| `check_diffusion_consistency.py` | Validate pinned metadata and MSProbe dumps, then compare saved log probabilities on CPU. |
 | `replay_diffusion_trainer_capture.py` | Read shared trainer capture events and compare every saved driver row/timestep; diagnose recognized timestep/sigma contracts in saved engine probes. |
 | `compare_rollout_artifacts.py` | Compare decoded JPEGs, normalized per-sample records and dump order against a single-step fixture. |
 | `compare_tq_rollout.py` | Compare two independent V1 diffusion TransferQueue receipts for tensor equality and raw put submission order. |

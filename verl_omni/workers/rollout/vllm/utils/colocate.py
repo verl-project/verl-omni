@@ -27,8 +27,8 @@ from verl.workers.rollout.vllm.utils.vllm_utils import (
 )
 from vllm_omni.diffusion.worker.diffusion_worker import CustomPipelineWorkerExtension
 
-from verl_omni.workers.rollout.vllm.omni_utils import OmniTensorLoRARequest, VLLMOmniHijack
-from verl_omni.workers.rollout.vllm.zmq_utils import make_update_zmq_handle
+from verl_omni.workers.rollout.vllm.utils.omni import OmniTensorLoRARequest, VLLMOmniHijack
+from verl_omni.workers.rollout.vllm.utils.zmq import make_update_zmq_handle
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -71,7 +71,7 @@ def _bucket_is_delta_flush(weights: list) -> bool:
     always leads a flush, so the first bucket's first entry decides the routing.
     Real checkpoint tensor names never start with ``__delta_``.
     """
-    from verl_omni.workers.rollout.vllm.delta_apply import SPEC_NAME
+    from verl_omni.workers.rollout.vllm.utils.delta_apply import SPEC_NAME
 
     return bool(weights) and weights[0][0].partition("#")[0] == SPEC_NAME
 
@@ -193,7 +193,7 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         channel as sentinel-named tensors: ``delta_flush=None`` (the stock ServerAdapter
         path, which passes no flag) sniffs the first bucket, and a ``__delta_spec__``
         sentinel routes the stream to the in-place delta apply
-        (:mod:`verl_omni.workers.rollout.vllm.delta_apply`).
+        (:mod:`verl_omni.workers.rollout.vllm.utils.delta_apply`).
         """
 
         from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
@@ -233,10 +233,10 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         preparation in :meth:`update_weights_from_ipc` stays untouched for
         full-weight syncs; where a gate fires, the run fails closed at the first
         delta sync. Flush reassembly and the in-place apply live in
-        :mod:`verl_omni.workers.rollout.vllm.delta_apply`.
+        :mod:`verl_omni.workers.rollout.vllm.utils.delta_apply`.
         """
-        from verl_omni.workers.rollout.vllm.delta_apply import DeltaFlushReceiver
-        from verl_omni.workers.rollout.vllm.npu_utils import _is_npu_platform
+        from verl_omni.workers.rollout.vllm.utils.delta_apply import DeltaFlushReceiver
+        from verl_omni.workers.rollout.vllm.utils.npu import _is_npu_platform
 
         if "applier" not in state:
             if _is_npu_platform():

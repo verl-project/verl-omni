@@ -15,7 +15,8 @@
 """Select GPU smoke groups from changed files and assign CUDA devices.
 
 A changed file outside the push filter of ``gpu_smoke.yml`` selects nothing; a diff made only of
-such files yields an empty plan with runner size ``none``.
+such files yields an empty plan with runner size ``none``. A ``verl_omni/**`` file matching no
+explicit rule is classified by the first matching bucket in ``BUCKET_RULES``.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import fnmatch
 import functools
 import importlib.util
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -129,6 +131,38 @@ GROUP_PATTERNS = {
     ),
 }
 
+BUCKET_RULES: tuple[tuple[str, str | tuple[str, ...]], ...] = (
+    ("verl_omni/model_merger/**", "ci-core"),
+    ("verl_omni/tools/agent_helper/**", "ci-core"),
+    ("verl_omni/tools/trajectory/**", "ci-core"),
+    ("verl_omni/tools/image_gen.py", "ci-core"),
+    ("verl_omni/tools/tq_rollout_probe.py", "ci-e2e-diffusion"),
+    ("verl_omni/tools/consistency_capture.py", "ci-e2e-diffusion"),
+    ("verl_omni/utils/agentic/**", ("ci-core", "ci-e2e-omni")),
+    ("verl_omni/models/transformers/minicpm_o.py", "ci-e2e-omni"),
+    ("verl_omni/models/transformers/qwen3_tts.py", "ci-e2e-omni"),
+    ("verl_omni/utils/duplex/**", "ci-e2e-omni"),
+    ("verl_omni/__init__.py", GROUP_ORDER),
+    ("verl_omni/checkpoint_engine/__init__.py", GROUP_ORDER),
+    ("verl_omni/experimental/**", GROUP_ORDER),
+    ("verl_omni/models/__init__.py", GROUP_ORDER),
+    ("verl_omni/protocol/**", GROUP_ORDER),
+    ("verl_omni/trainer/config/**", GROUP_ORDER),
+    ("verl_omni/trainer/distillation/**", GROUP_ORDER),
+    ("verl_omni/trainer/utils/**", GROUP_ORDER),
+    ("verl_omni/trainer/*", GROUP_ORDER),
+    ("verl_omni/tools/__init__.py", GROUP_ORDER),
+    ("verl_omni/tools/numa.py", GROUP_ORDER),
+    ("verl_omni/utils/__init__.py", GROUP_ORDER),
+    ("verl_omni/utils/dataset/**", GROUP_ORDER),
+    ("verl_omni/utils/distributed/**", GROUP_ORDER),
+    ("verl_omni/utils/logger/**", GROUP_ORDER),
+    ("verl_omni/utils/mfu/**", GROUP_ORDER),
+    ("verl_omni/utils/misc/**", GROUP_ORDER),
+    ("verl_omni/utils/reward_score/**", GROUP_ORDER),
+    ("verl_omni/version/**", "none"),
+)
+
 FULL_SUITE_PATTERNS = (
     ".github/actions/gpu-smoke-prepare/**",
     ".github/actions/gpu-smoke-upload-logs/**",
@@ -156,6 +190,38 @@ def normalize_path(path: str) -> str:
 
 def matches_any(path: str, patterns: Iterable[str]) -> bool:
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+
+
+@functools.cache
+def _bucket_regex(pattern: str) -> re.Pattern[str]:
+    return _load_plan_module()._compile_glob(pattern)
+
+
+def matches_bucket(path: str, pattern: str) -> bool:
+    return bool(_bucket_regex(pattern).match(path))
+
+
+def _bucket_groups(path: str) -> tuple[str, ...] | None:
+    for pattern, groups in BUCKET_RULES:
+        if matches_bucket(path, pattern):
+            if groups == "none":
+                return ()
+            return (groups,) if isinstance(groups, str) else groups
+    return None
+
+
+def classify(path: str) -> str | None:
+    """Return the rule that classifies ``path``, or None for the all-groups fallback."""
+    path = normalize_path(path)
+    if matches_any(path, FULL_SUITE_PATTERNS):
+        return "full_suite"
+    explicit = [group_name for group_name, patterns in GROUP_PATTERNS.items() if matches_any(path, patterns)]
+    if explicit:
+        return "explicit:" + ",".join(explicit)
+    for pattern, _ in BUCKET_RULES:
+        if matches_bucket(path, pattern):
+            return "bucket:" + pattern
+    return None
 
 
 def all_group_names() -> list[str]:
@@ -204,9 +270,14 @@ def select_group_names(changed_files: Iterable[str]) -> list[str]:
                 matched = True
 
         if not matched:
+            if path.startswith("verl_omni/"):
+                bucket_groups = _bucket_groups(path)
+                if bucket_groups is not None:
+                    selected.update(bucket_groups)
+                    continue
             return all_group_names()
 
-    return [group_name for group_name in GROUP_ORDER if group_name in selected] or all_group_names()
+    return [group_name for group_name in GROUP_ORDER if group_name in selected]
 
 
 def runner_size_for(total_gpus: int) -> str:

@@ -21,7 +21,7 @@ import pytest
 import torch
 
 with pytest.MonkeyPatch.context() as path:
-    path.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    path.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools" / "offline_microbatch_tuner"))
     worker = importlib.import_module("ar_token_budget_worker")
 
 _training_data = worker._training_data

@@ -30,8 +30,8 @@ from vllm_omni.engine.arg_utils import OmniEngineArgs
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 
 from verl_omni.workers.config import DiffusionRolloutConfig
-from verl_omni.workers.rollout.vllm import vllm_omni_async_server as server_module
-from verl_omni.workers.rollout.vllm import vllm_omni_diffusion_strategy as strategy_module
+from verl_omni.workers.rollout.vllm import async_server as server_module
+from verl_omni.workers.rollout.vllm import diffusion_strategy as strategy_module
 
 
 def _prepare(monkeypatch, *, config=None, algorithm="diffusion_nft", typed=1, cli=None, parallel=None, **kwargs):

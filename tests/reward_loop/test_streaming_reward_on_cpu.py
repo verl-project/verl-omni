@@ -21,7 +21,7 @@ import torch
 from omegaconf import OmegaConf
 from verl.protocol import DataProto
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_manager.multi import MultiVisualRewardManager
 from verl_omni.reward_loop.streaming import create_async_reward_client, merge_reward_outputs
 from verl_omni.utils.misc.config import validate_config

@@ -67,17 +67,6 @@ Model Base
 
 .. autoclass:: verl_omni.pipelines.model_base.VllmOmniDiffusersPipelineBase
 
-Pipeline Helpers
-~~~~~~~~~~~~~~~~~
-
-Convenience wrappers that dispatch to the registered subclass for the
-current architecture. The Diffusers FSDP engine and the agent loop call
-into these helpers rather than touching the registry directly.
-
-.. automodule:: verl_omni.pipelines.utils
-   :members: build_scheduler, set_timesteps,
-             prepare_model_inputs, forward_and_sample_previous_step
-
 Schedulers
 ~~~~~~~~~~~~~~~~~
 

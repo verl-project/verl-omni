@@ -56,7 +56,7 @@ from typing import Any
 
 import numpy as np
 
-from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -140,7 +140,7 @@ class DuplexStrategy(ARStrategy):
     @staticmethod
     def engine_client_factory() -> type:
         """The server's duplex engine client, imported lazily (the server module imports this one)."""
-        from verl_omni.workers.rollout.vllm.vllm_omni_async_server import _RolloutDuplexOmni
+        from verl_omni.workers.rollout.vllm.async_server import _RolloutDuplexOmni
 
         return _RolloutDuplexOmni
 

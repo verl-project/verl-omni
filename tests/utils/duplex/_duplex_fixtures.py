@@ -27,9 +27,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from verl_omni.utils.duplex.replay import ContextLayout
+from verl_omni.utils.duplex.replay_payload import DuplexRefAudio
+
 LISTEN_TOKEN_ID = 151664
 SPEAK_CONTENT_TOKEN_ID = 88
 CHUNK_EOS_TOKEN_ID = 151665
+TURN_EOS_TOKEN_ID = 151666
+SPEAK_TOKEN_ID = 151667
 
 _UNIT_NS = 1_000_000_000
 #: A terminator's lookahead restatement: no draw, boundary stream.
@@ -281,3 +286,58 @@ def listening_then_speaking_wires(
         listening,
         *speaking_wires(session_id=session_id, seed=seed, speak_units=speak_units, barge_in=barge_in),
     ]
+
+
+def interruption_event(*, onset_s: float = 2.0, end_s: float = 5.0) -> dict[str, Any]:
+    """An interruption episode's event mapping: the interrupting speech's onset and end."""
+    return {"axis": "interruption", "interrupt_speech_onset_s": onset_s, "interrupt_speech_end_s": end_s}
+
+
+class FakeDuplexLayout:
+    """A toy :class:`~verl_omni.utils.duplex.replay.DuplexReplayLayout`.
+
+    Fixed framing ids; a 16 kHz stream of 16000-sample units pooling to ten
+    embeddings at ten embeddings per second, so one unit is one second of
+    audio. The context is ``[9101, 9102, <instructions id>]`` where the
+    instructions id is the character-code sum of the effective text; a
+    reference block is ``ref_audio_rows`` copies of the unit token between
+    the prefix (closed by ``9108``) and the suffix (opened by ``9109``). The
+    fixture model bundles no default reference clip, so a build without an
+    explicit ``ref_audio`` carries no reference block.
+    """
+
+    DEFAULT_INSTRUCTIONS = "Fixture duplex session."
+
+    unit_token_id = 9001
+    unit_end_token_id = 9002
+    audio_placeholder_token_id = 9004
+    unit_samples = 16000
+    sample_rate_hz = 16000
+    audio_embeddings_per_second = 10.0
+
+    def context_layout(self, instructions: str | None, *, ref_audio_rows: int | None) -> ContextLayout:
+        if ref_audio_rows is not None and int(ref_audio_rows) <= 0:
+            raise ValueError(f"the embedded reference audio must span at least one placeholder, got {ref_audio_rows}")
+        text = instructions or self.DEFAULT_INSTRUCTIONS
+        prefix_ids = [9101, 9102, sum(map(ord, text))]
+        suffix_ids = [9107]
+        reference_ids: list[int] = []
+        if ref_audio_rows is not None:
+            prefix_ids.append(9108)
+            reference_ids = [self.unit_token_id] * int(ref_audio_rows)
+            suffix_ids.insert(0, 9109)
+        return ContextLayout(
+            prefix_ids=prefix_ids, reference_ids=reference_ids, suffix_ids=suffix_ids, instructions=text
+        )
+
+    def decision_token_ids(self) -> frozenset[int]:
+        return frozenset({LISTEN_TOKEN_ID, SPEAK_TOKEN_ID, TURN_EOS_TOKEN_ID, CHUNK_EOS_TOKEN_ID})
+
+    def silence_token_ids(self) -> frozenset[int]:
+        return frozenset({LISTEN_TOKEN_ID})
+
+    def audio_tokens_for_samples(self, sample_count: int) -> int:
+        return max(0, int(sample_count)) // 1600
+
+    def resolve_default_ref_audio(self, model_path: str | None) -> DuplexRefAudio | None:
+        return None

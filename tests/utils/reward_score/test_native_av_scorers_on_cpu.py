@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 import torch
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
 
 # Load only scorers, avoiding top-level engine/rollout auto-registration on CPU.
 _PACKAGE = "native_av_scorers_under_test"

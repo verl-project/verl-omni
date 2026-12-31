@@ -214,6 +214,17 @@ class DiffusionModelBase(ABC):
         return True
 
     @classmethod
+    def fsdp_cast_forward_inputs(cls) -> bool:
+        """Whether FSDP mixed precision casts root forward inputs to ``param_dtype``.
+
+        Adapters that must preserve exact ``float32`` scalar or timestep inputs
+        (such as fractional FlowMatch timesteps) should override this to return
+        ``False`` and cast floating activations explicitly in
+        :meth:`prepare_model_inputs`.
+        """
+        return True
+
+    @classmethod
     def get_fsdp_ignored_module_names(cls, model_config) -> list[str]:
         """Submodule name components to leave unsharded under FSDP2 (default: none).
 
