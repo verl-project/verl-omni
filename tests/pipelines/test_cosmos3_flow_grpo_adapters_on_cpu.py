@@ -545,7 +545,15 @@ def test_load_weights_startup_vs_incremental_bucket(monkeypatch):
 def test_validate_lora_config_enforces_allowlist_and_fsdp_prefix(bad_prefixes):
     good_cfg = SimpleNamespace(
         lora_rank=8,
-        target_modules=["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"],
+        target_modules=[
+            "add_q_proj",
+            "add_k_proj",
+            "add_v_proj",
+            "to_add_out",
+            "mlp_moe_gen.gate_proj",
+            "mlp_moe_gen.up_proj",
+            "mlp_moe_gen.down_proj",
+        ],
         fsdp_layer_prefixes=["layers."],
     )
     Cosmos3FlowGRPO.validate_lora_config(good_cfg)
@@ -557,6 +565,15 @@ def test_validate_lora_config_enforces_allowlist_and_fsdp_prefix(bad_prefixes):
     )
     with pytest.raises(ValueError, match="fsdp_layer_prefixes"):
         Cosmos3FlowGRPO.validate_lora_config(bad_prefix_cfg)
+
+    for str_target in ("add_q_proj", "mlp_moe_gen.gate_proj", "all-linear"):
+        bad_str_cfg = SimpleNamespace(
+            lora_rank=8,
+            target_modules=str_target,
+            fsdp_layer_prefixes=["layers."],
+        )
+        with pytest.raises(ValueError):
+            Cosmos3FlowGRPO.validate_lora_config(bad_str_cfg)
 
 
 def test_validate_engine_config_rejects_sp_gt_1():

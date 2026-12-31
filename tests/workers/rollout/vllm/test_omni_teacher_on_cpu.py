@@ -20,8 +20,8 @@ import pytest
 from omegaconf import OmegaConf
 from vllm import SamplingParams
 
-from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy
-from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniReplica
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.async_server import vLLMOmniReplica
 
 
 def _output():
@@ -34,7 +34,7 @@ def _output():
 
 @pytest.mark.parametrize("stage_index", [0, 1])
 def test_teacher_scores_follow_selected_stage_and_next_token_alignment(stage_index, monkeypatch):
-    import verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy as module
+    import verl_omni.workers.rollout.vllm.ar_strategy as module
 
     extract = MagicMock(wraps=module.extract_prompt_logprobs)
     monkeypatch.setattr(module, "extract_prompt_logprobs", extract)
@@ -128,7 +128,7 @@ def test_student_keeps_sampled_logprobs_without_teacher_fields():
 def test_teacher_model_loading_inherits_engine_trust_without_overwriting_explicit_value(
     monkeypatch, explicit, expected
 ):
-    import verl_omni.workers.rollout.vllm.vllm_omni_async_server as module
+    import verl_omni.workers.rollout.vllm.async_server as module
 
     init = MagicMock(return_value=None)
 
@@ -156,7 +156,7 @@ def test_teacher_model_loading_inherits_engine_trust_without_overwriting_explici
 def test_teacher_model_loading_tolerates_null_engine_kwargs(monkeypatch, engine_kwargs):
     # A teacher config may leave engine_kwargs unset or explicitly null; the lookup
     # must default to empty and skip the ar-only rewrite instead of raising.
-    import verl_omni.workers.rollout.vllm.vllm_omni_async_server as module
+    import verl_omni.workers.rollout.vllm.async_server as module
 
     init = MagicMock(return_value=None)
 
@@ -176,7 +176,7 @@ def test_teacher_model_loading_tolerates_null_engine_kwargs(monkeypatch, engine_
 
 
 def test_teacher_replica_passes_identity_to_upstream(monkeypatch):
-    import verl_omni.workers.rollout.vllm.vllm_omni_async_server as module
+    import verl_omni.workers.rollout.vllm.async_server as module
 
     init = MagicMock(return_value=None)
 
@@ -194,7 +194,7 @@ def test_teacher_replica_passes_identity_to_upstream(monkeypatch):
 
 def test_teacher_hidden_states_opt_in_maps_flag_and_extracts_payload():
     from verl_omni.pipelines.rollout_request import OmniRolloutRequest
-    from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import _extract_teacher_hidden_states
+    from verl_omni.workers.rollout.vllm.ar_strategy import _extract_teacher_hidden_states
 
     server = SimpleNamespace(
         config=SimpleNamespace(max_model_len=64, prompt_length=32, response_length=8),

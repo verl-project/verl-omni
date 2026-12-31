@@ -16,6 +16,7 @@ on:
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
       - "tests/utils/**"
+      - "tests/model_merger/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
       - .github/qwen_tts_pin.txt
@@ -99,6 +100,10 @@ jobs:
           echo "changed-files=${changed_files}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         if: steps.resolve-mode.outputs.mode != 'none'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        if: steps.resolve-mode.outputs.mode != 'none'
+        with:
+          enable-cache: false
       - id: resolve-groups
         if: steps.resolve-mode.outputs.mode != 'none'
         env:
@@ -112,14 +117,15 @@ jobs:
               "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
               --paginate \
               --jq '.[] | .filename, (.previous_filename // empty)' > changed_files.txt
-            plan_json="$(python3 tests/gpu_smoke/select_gpu_smoke_groups.py --changed-files-file changed_files.txt)"
+            plan_json="$(uv run --no-project --python 3.12 --with pyyaml python3 tests/gpu_smoke/select_gpu_smoke_groups.py --changed-files-file changed_files.txt)"
           elif [[ "${mode}" == "all" ]]; then
-            plan_json="$(python3 tests/gpu_smoke/select_gpu_smoke_groups.py --all)"
+            plan_json="$(uv run --no-project --python 3.12 --with pyyaml python3 tests/gpu_smoke/select_gpu_smoke_groups.py --all)"
           else
-            plan_json="$(python3 tests/gpu_smoke/select_gpu_smoke_groups.py --groups "${mode}")"
+            plan_json="$(uv run --no-project --python 3.12 --with pyyaml python3 tests/gpu_smoke/select_gpu_smoke_groups.py --groups "${mode}")"
           fi
 
           echo "Resolved GPU smoke plan: ${plan_json}"
+          echo "selector: mode=${mode} groups=$(jq -r '.group_count' <<< "${plan_json}")"
           echo "groups-json=${plan_json}" >> "$GITHUB_OUTPUT"
           PLAN_JSON="${plan_json}" python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
@@ -131,7 +137,7 @@ jobs:
           print(f"runner-size={plan['runner_size']}")
           PY
       - id: create-runner
-        if: steps.resolve-mode.outputs.mode != 'none'
+        if: steps.resolve-mode.outputs.mode != 'none' && steps.resolve-groups.outputs.group-count != '0'
         continue-on-error: true
         uses: volcengine/vemlp-github-runner@v1
         with:
@@ -139,10 +145,10 @@ jobs:
           faas-url: "${{ env.DYNAMIC_RUNNER_ENDPOINT }}"
           mlp-image: "${{ env.IMAGE }}"
       - name: Wait before retrying runner creation
-        if: steps.resolve-mode.outputs.mode != 'none' && steps.create-runner.outcome == 'failure'
+        if: steps.resolve-mode.outputs.mode != 'none' && steps.resolve-groups.outputs.group-count != '0' && steps.create-runner.outcome == 'failure'
         run: sleep 15
       - id: create-runner-retry
-        if: steps.resolve-mode.outputs.mode != 'none' && steps.create-runner.outcome == 'failure'
+        if: steps.resolve-mode.outputs.mode != 'none' && steps.resolve-groups.outputs.group-count != '0' && steps.create-runner.outcome == 'failure'
         uses: volcengine/vemlp-github-runner@v1
         with:
           mode: "create"
@@ -153,7 +159,8 @@ jobs:
     needs: setup_runner
     if: >-
       !cancelled() && needs.setup_runner.result == 'success' &&
-      needs.setup_runner.outputs.mode != 'none'
+      needs.setup_runner.outputs.mode != 'none' &&
+      needs.setup_runner.outputs.group-count != '0'
     runs-on: ["${{ needs.setup_runner.outputs.runner-label || needs.setup_runner.outputs.runner-size || 'L20x8' }}"]
     timeout-minutes: ${{ needs.setup_runner.outputs.group-count == '1' && 60 || 90 }}
     env:
