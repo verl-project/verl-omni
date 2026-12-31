@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 12/21/2026.
+Last updated: 12/29/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -17,6 +17,7 @@ By default, verl-omni RL training is **not bitwise reproducible**: identical con
 | Actor-rollout generation determinism (worker subprocess + env propagation; serial `max_num_seqs=1` for diffusion) | ✅ Supported |
 | Unified determinism config and seed policy | ✅ Supported |
 | Diffusion sampling determinism — V1 `sync`, seeded SDE windows | ✅ Supported |
+| Strict PyTorch algorithms during diffusion FSDP actor updates | Opt-in |
 | End-to-end bitwise-aligned reward curves | 🚧 Future |
 
 For the upstream full-determinism feature (actor rollout, FSDP/Megatron, trainer backend), see verl's [`docs/advance/determinism.md`](https://github.com/verl-project/verl/blob/main/docs/advance/determinism.md). verl-omni adopts those layers incrementally. `trainer.determinism` is the single user-facing entrypoint for the supported configuration and seed policy; per-component `full_determinism` flags remain available for component-local runs.
@@ -65,6 +66,22 @@ The entrypoints then run the existing component-level export chain: `export_full
 Policy-owned values in `ray_init.runtime_env.env_vars` must be present and match the unified policy. A conflicting value such as `VERL_FULL_DETERMINISM=0` or a different `PYTHONHASHSEED` is rejected before `ray.init()`, as is an `env_vars=null` override that drops an exported value; unrelated settings such as `OMP_NUM_THREADS` are preserved. The trainer entrypoint must also initialize Ray itself: if Ray is already initialized, enabling the policy fails before any remote work because an existing cluster cannot receive the policy runtime environment.
 
 This policy configures the supported determinism layers; it does not by itself guarantee bitwise equality across request-completion order, distributed reductions, gradient accumulation, checkpoint resume, or async scheduling. End-to-end bitwise reward curves remain future work.
+
+### Strict PyTorch algorithms for diffusion FSDP actor updates
+
+With the unified policy enabled, verl requests deterministic algorithms in warning mode. PyTorch's native Flash Attention backward can still produce different query gradients for identical inputs. This can change the actor's parameter update.
+
+To require deterministic PyTorch algorithms during diffusion FSDP or FSDP2 actor updates, add these overrides to your training command.
+
+```bash
+trainer.determinism.enable=true \
+trainer.determinism.seed=42 \
+trainer.determinism.strict_actor=true
+```
+
+`strict_actor` defaults to `false` and requires the unified policy and a valid seed. The worker applies strict mode to all training mini-batches in the update, including backward and optimizer steps. PyTorch raises if it detects an operation without a deterministic implementation. The worker restores both PyTorch settings even if the update fails.
+
+The setting is process-wide during the update. Use it only when the worker runs updates serially without concurrent work. Deterministic kernels can take more time and memory. Custom kernels outside PyTorch's checks and end-to-end reproducibility remain outside this guarantee.
 
 ### Reward inference determinism
 
@@ -127,7 +144,7 @@ Both actor rollouts and GRM scoring run on `vLLMOmniHttpServer` (`rollout.name=v
 
 ### Env export before `ray.init()`
 
-When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.config.export_full_determinism_env`:
+When determinism is requested by `actor_rollout_ref.rollout.full_determinism=true`, legacy `reward.reward_model.rollout.full_determinism=true`, or any named engine `reward.models.<name>` whose effective rollout config (merging `reward.reward_model.rollout` with per-model `rollout` overrides) has `full_determinism=true`, `main_diffusion_v1.run_diffusion_v1`, `main_diffusion.run_diffusion`, and `main_omni.run_omni` (both V1 and offline paths via `launch_ray_task_runner`) export the job-wide determinism **routing switch** env vars in the main process **before** `ray.init()` via `verl_omni.utils.misc.config.export_full_determinism_env`:
 
 - `VERL_FULL_DETERMINISM=1`, `PYTHONHASHSEED=<seed>`
 
@@ -216,7 +233,13 @@ The seeding contract runs on CPU in CI:
 pytest tests/pipelines/test_sd3_sde_window_seed_on_cpu.py -v
 ```
 
-For an end-to-end replay, run the V1 SD3.5 recipe twice with separate output roots and identical overrides (all settings above, plus the reward determinism settings), and point `trainer.rollout_data_dir` at a per-run directory. Each run writes its rollout images and a per-step JSONL (`input`, `gts`, `score`, `step`). The two runs must produce bitwise-identical dumped images and identical JSONL rewards. A differing `sde_window` is a seeding bug, not kernel nondeterminism.
+Run the V1 SD3.5 recipe twice with identical overrides (including the reward
+determinism settings) and separate `trainer.rollout_data_dir` directories.
+Use the [rollout artifact comparator](../../tools/consistency_checking/README.md#compare-v1-rollout-images-and-records)
+to check a saved step against an independent prompt and sample list. Both runs
+must match in decoded image dimensions and pixels, normalized JSONL records
+including per-sample rewards, and sample order. A differing `sde_window`
+indicates a seeding bug.
 
 ### TransferQueue rollout receipt check
 
@@ -249,14 +272,14 @@ acknowledgement are outside this check.
 The unified configuration, seed conflict handling, loader generator, parameterized entrypoint ordering, and real generated-config propagation are covered on CPU:
 
 ```bash
-pytest tests/utils/test_determinism_on_cpu.py tests/trainer/test_determinism_policy_on_cpu.py -v
+pytest tests/utils/distributed/test_determinism_on_cpu.py tests/trainer/test_determinism_policy_on_cpu.py -v
 ```
 
 Component-level actor-rollout and reward checks:
 
 ```bash
 # CPU contract tests (worker subprocess hook, server/strategy defaults, V0/V1 entrypoint env export)
-pytest tests/workers/rollout/rollout_vllm/test_vllm_omni_determinism_on_cpu.py \
+pytest tests/workers/rollout/vllm/test_vllm_omni_determinism_on_cpu.py \
   tests/trainer/diffusion/test_diffusion_determinism_env_on_cpu.py -v
 
 # GPU actor-rollout two-run replay (2 GPUs)

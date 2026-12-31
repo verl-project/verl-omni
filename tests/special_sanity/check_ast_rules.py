@@ -20,16 +20,14 @@ from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import PurePosixPath
 
-CORE_DIRECTORIES = ("verl_omni/trainer/", "verl_omni/workers/", "verl_omni/agent_loop/")
+CORE_DIRECTORIES = ("verl_omni/trainer/", "verl_omni/workers/", "verl_omni/agent_loop/", "verl_omni/protocol/")
 SHARED_PIPELINE_MODULES = {
     "diffusion_rollout_output",
     "model_base",
     "non_diffusers_model_base",
     "request_batch",
-    "rollout_media",
     "rollout_request",
     "schedulers",
-    "utils",
 }
 SHARED_AGENT_LOOP_MODULES = {
     "__init__",
@@ -77,6 +75,23 @@ TRAINER_NAME_EXEMPT_CLASSES = {
 }
 EXPERIMENTAL_AGENT_LOOP_EXEMPT_FILES = {"verl_omni/experimental/nitrobrew_opd_agent_loop.py"}
 WORKER_FILES = ("verl_omni/workers/engine_workers.py", "verl_omni/workers/omni_engine_workers.py")
+TOP_LEVEL_PACKAGES = frozenset(
+    {
+        "agent_loop",
+        "checkpoint_engine",
+        "experimental",
+        "model_merger",
+        "models",
+        "pipelines",
+        "protocol",
+        "reward_loop",
+        "tools",
+        "trainer",
+        "utils",
+        "version",
+        "workers",
+    }
+)
 TRAINING_BASES = {
     "DiffusionModelBase",
     "DiffusionModelARBase",
@@ -88,7 +103,7 @@ SHARED_CONTRACT_FILES = {
     "verl_omni/pipelines/model_base.py",
     "verl_omni/pipelines/non_diffusers_model_base.py",
     "verl_omni/pipelines/rollout_request.py",
-    "verl_omni/pipelines/rollout_media.py",
+    "verl_omni/protocol/rollout_media.py",
     "verl_omni/pipelines/request_batch.py",
     "verl_omni/pipelines/diffusion_rollout_output.py",
 }
@@ -1330,6 +1345,28 @@ def _is_trainer_name(name: str) -> bool:
     return re.search(r"(?:Trainer|TaskRunner)(?:V\d+)?(?:Colocate|Separate)?(?:Sync|Async)?$", name) is not None
 
 
+_VO034_MESSAGE = (
+    "A shared helper lives in a verl_omni/utils/<domain>/ package (misc, logger, distributed, agentic, dataset, mfu, "
+    "reward_score) and a helper one subsystem uses lives next to its owner (trainer/utils/, workers/engine/<backend>/, "
+    "workers/rollout/<backend>/); add a utils/<domain>/ package instead of a module at the utils/ root."
+)
+_VO035_MESSAGE = (
+    "A new top-level package is an infrastructure change with its own RFC: add it to TOP_LEVEL_PACKAGES in "
+    "check_ast_rules.py in a prerequisite PR that cites the RFC."
+)
+
+
+def _layout_findings(path: str) -> Iterator[tuple[int, str, str]]:
+    """Yield module-placement violations for one verl_omni file path."""
+    parts = PurePosixPath(path).parts
+    if len(parts) < 3:
+        return
+    if parts[1] not in TOP_LEVEL_PACKAGES:
+        yield 1, "VO035", _VO035_MESSAGE
+    if parts[1] == "utils" and len(parts) == 3 and parts[-1] != "__init__.py":
+        yield 1, "VO034", _VO034_MESSAGE
+
+
 def _trainer_classes(path: str, tree: ast.AST, aliases: dict[str, str]) -> Iterator[tuple[int, str, str]]:
     if not path.startswith("verl_omni/trainer/"):
         return
@@ -1422,6 +1459,7 @@ def findings(path: str, tree: ast.AST) -> Iterator[tuple[int, str, str]]:
     if not path.startswith("verl_omni/"):
         return
     yield from _private_imports(path, tree)
+    yield from _layout_findings(path)
     if path.startswith(CORE_DIRECTORIES):
         yield from _model_dispatch(tree)
     if path.startswith("verl_omni/pipelines/") and len(PurePosixPath(path).parts) > 3:

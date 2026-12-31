@@ -22,7 +22,7 @@ import shutil
 import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Iterator, Optional
 
 import torch
@@ -67,25 +67,49 @@ from verl.workers.engine.spec import ShardSpec
 from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase
-from verl_omni.pipelines.utils import (
+from verl_omni.utils.misc.config import resolve_lora_config
+from verl_omni.workers.config import DiffusionModelConfig
+from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
+from verl_omni.workers.engine.fsdp.diffusion_compile import _maybe_compile_repeated_blocks
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
+from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
+from verl_omni.workers.engine.lora_export import export_lora_for_sync
+from verl_omni.workers.utils.diffusion import (
     build_scheduler,
     forward,
     forward_and_sample_previous_step,
     prepare_model_inputs,
     prepare_noisy_latents,
 )
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.diffusion_compile import _maybe_compile_repeated_blocks
-from verl_omni.utils.fsdp_utils import apply_fsdp2
-from verl_omni.workers.config import DiffusionModelConfig
-from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
-from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
-from verl_omni.workers.engine.lora_export import export_lora_for_sync
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
+
+
+@contextmanager
+def _require_named_lora_state(module: torch.nn.Module) -> Iterator[None]:
+    """Allow missing frozen weights on resume, but never leave a policy at its initial values."""
+    if len(getattr(module, "peft_config", {}) or {}) < 2:
+        yield
+        return
+
+    missing = None
+
+    def record_missing(_module, incompatible_keys):
+        nonlocal missing
+        missing = next((key for key in incompatible_keys.missing_keys if "lora_" in key), None)
+
+    # The checkpoint manager loads adapter-only shards with strict=False.
+    # Wait for its barrier before reporting an incomplete shard to all ranks.
+    with module.register_load_state_dict_post_hook(record_missing):
+        yield
+    missing_by_rank = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(missing_by_rank, missing)
+    for rank, key in enumerate(missing_by_rank):
+        if key is not None:
+            raise ValueError(f"Cannot resume named LoRA policies: rank {rank} is missing {key}")
 
 
 def _cast_loaded_diffusers_module(
@@ -501,9 +525,13 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
-
-        return optimizer
+        adapter = DiffusionModelBase.get_class(self.model_config)
+        groups = adapter.get_optimizer_param_groups(module, self.model_config)
+        if groups is None:
+            return build_optimizer(module.parameters(), self.optimizer_config)
+        if self.engine_config.strategy == "fsdp" and not self.engine_config.use_orig_params:
+            raise ValueError("Optimizer parameter groups require use_orig_params=True under FSDP1 or use FSDP2")
+        return build_optimizer(groups, self.optimizer_config)
 
     def _build_lr_scheduler(self, optimizer):
         from verl.utils.tensor.torch_functional import (
@@ -1006,9 +1034,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.module)
 
-        self.checkpoint_manager.load_checkpoint(
-            local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
-        )
+        with _require_named_lora_state(self.module):
+            self.checkpoint_manager.load_checkpoint(
+                local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+            )
 
         self._pending_aux_optimizer_state = None
         if state is not None:
@@ -1893,7 +1922,7 @@ class CompositeARFSDPEngineWithLMHead(FSDPEngineWithLMHead):
 
         verl's ``FSDPEngine._build_fsdp_module`` calls upstream
         ``verl.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2`` without ``ignored_names``. For FSDP2
-        we temporarily point that call at ``verl_omni.utils.fsdp_utils.apply_fsdp2``
+        we temporarily point that call at ``verl_omni.workers.engine.fsdp.utils.fsdp_utils.apply_fsdp2``
         with names from ``DiffusionModelARBase.get_fsdp_ignored_module_names``.
         FSDP1 keeps the parent path unchanged.
         """
@@ -1907,7 +1936,7 @@ class CompositeARFSDPEngineWithLMHead(FSDPEngineWithLMHead):
 
         import verl.workers.engine.fsdp.transformer_impl as transformer_impl
 
-        from verl_omni.utils.fsdp_utils import apply_fsdp2 as omni_apply_fsdp2
+        from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2 as omni_apply_fsdp2
 
         def apply_fsdp2_with_ignored(model, fsdp_kwargs, config):
             return omni_apply_fsdp2(model, fsdp_kwargs, config, ignored_names=ignored_names)

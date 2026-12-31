@@ -17,7 +17,8 @@ import logging
 import math
 import os
 import time
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -59,13 +60,12 @@ from verl.workers.utils.losses import ppo_loss
 
 # Register nitrobrew / nitrobrew_reverse_kl aggregate into verl's loss registry.
 import verl_omni.trainer.distillation.losses as _omni_distill_losses  # noqa: E402, F401
-from verl_omni.pipelines.utils import build_scheduler
-from verl_omni.utils.config import LoRASettings, resolve_lora_config
 from verl_omni.utils.mfu import (
     DiffusionFlopsCounter,
     allgather_diffusion_flops_meta,
     collect_diffusion_flops_meta,
 )
+from verl_omni.utils.misc.config import LoRASettings, resolve_lora_config
 from verl_omni.workers.config import (
     DiffusionActorConfig,
     DiffusionModelConfig,
@@ -76,12 +76,25 @@ from verl_omni.workers.config.omni.distillation import HIDDEN_STATE_LOSS_MODES, 
 from verl_omni.workers.diffusion_tq import DiffusionTrajectoryMaterializer, TrajectoryCacheAction
 from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size
-from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id
+from verl_omni.workers.rollout.vllm.utils.zmq import make_update_zmq_handle, make_update_zmq_id
+from verl_omni.workers.utils.diffusion import build_scheduler
 from verl_omni.workers.utils.losses import diffusion_loss, omni_loss
 from verl_omni.workers.utils.padding import normalize_position_ids
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+@contextmanager
+def _strict_actor_update() -> Iterator[None]:
+    """Restore process-wide PyTorch settings before the worker serves other roles."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
 
 
 def _get_engine_lora_config(engine, adapter_name: str = "default") -> dict | None:
@@ -1078,7 +1091,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if getattr(self, "_teacher_unembeds", None):
             data["teacher_unembeds"] = NonTensorData(self._teacher_unembeds)
             data["teacher_key_to_id"] = NonTensorData({key: i for i, key in enumerate(self._teacher_key_vocab)})
-        output = self.actor.train_mini_batch(data=data)
+        strict = self.config.actor.get("strict_deterministic_algorithms", False)
+        with _strict_actor_update() if strict else nullcontext():
+            output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)

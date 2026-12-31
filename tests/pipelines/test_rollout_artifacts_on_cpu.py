@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from verl_omni.pipelines.diffusion_rollout_output import with_media_artifacts, wrap_rollout_postprocessor
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     MediaArtifact,
     MediaSpec,
     artifact_fields,
@@ -28,7 +28,7 @@ from verl_omni.pipelines.rollout_media import (
     select_artifact,
     validate_artifacts,
 )
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 @pytest.mark.parametrize("layout", ["TCHW", "CTHW", "THWC"])

@@ -25,10 +25,10 @@ import torch
 from omegaconf import OmegaConf
 from PIL import Image
 
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
 from verl_omni.trainer.diffusion import ray_diffusion_trainer as v0
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1 as V1
-from verl_omni.utils import tracking
+from verl_omni.utils.logger import tracking
 
 
 def _dump_image_previews(tmp_path, version, latents, previews, max_samples=None):
@@ -109,7 +109,7 @@ def test_latent_primary_dumps_declared_preview_without_axis_guessing(monkeypatch
         captured.append(output)
         Path(path).write_bytes(b"video")
 
-    monkeypatch.setattr(v0, "_export_video", export)
+    monkeypatch.setattr(v0, "export_video", export)
     args = dict(
         inputs=["one", "two"],
         outputs=latents,
@@ -161,7 +161,7 @@ def test_wandb_uses_named_preview_and_retains_best_effort_io(monkeypatch, tmp_pa
             raise OSError("simulated encoder failure")
         Path(path).write_bytes(b"video")
 
-    monkeypatch.setattr(tracking, "_export_video", export)
+    monkeypatch.setattr(tracking, "export_video", export)
     wrapped, _, media = tracking.wrap_val_samples_for_wandb([("prompt", preview, 1.0)], output_dir=str(tmp_path))
     assert bool(media) is not export_fails
     if export_fails:
@@ -176,7 +176,7 @@ def test_artifact_export_preserves_fractional_fps(monkeypatch, tmp_path):
     )
     commands = []
     monkeypatch.setattr(tracking.subprocess, "run", lambda command, **kwargs: commands.append(command))
-    tracking._export_video(preview, str(tmp_path / "preview.mp4"), fps=24, ffmpeg_exe="/fake/ffmpeg")
+    tracking.export_video(preview, str(tmp_path / "preview.mp4"), fps=24, ffmpeg_exe="/fake/ffmpeg")
     command = commands[0]
     assert command[command.index("-r") + 1] == "29.97"
 
@@ -211,7 +211,7 @@ def test_intentionally_absent_previews_skip_validation_logging(monkeypatch, vers
     wrapper = Mock()
     media_logger = Mock()
     validate_outputs = Mock()
-    monkeypatch.setattr(tracking, "_export_video", encoder)
+    monkeypatch.setattr(tracking, "export_video", encoder)
     monkeypatch.setattr(tracking, "wrap_val_samples_for_wandb", wrapper)
     monkeypatch.setattr(tracking, "log_wandb_media", media_logger)
     monkeypatch.setattr(v0, "_validate_generation_outputs", validate_outputs)
@@ -235,7 +235,7 @@ def test_partially_absent_previews_still_fail_validation_logging(monkeypatch, ve
         validation_generations_logger=Mock(),
     )
     encoder = Mock()
-    monkeypatch.setattr(tracking, "_export_video", encoder)
+    monkeypatch.setattr(tracking, "export_video", encoder)
     preview = MediaArtifact(MediaSpec("image", "decoded", "CHW"), torch.zeros(3, 2, 2, dtype=torch.uint8))
     log = v0.BaseRayDiffusionTrainer._maybe_log_val_generations if version == 0 else V1._maybe_log_val_generations
 
@@ -251,7 +251,7 @@ def test_partially_absent_previews_still_fail_validation_logging(monkeypatch, ve
 def test_capped_dump_validates_audio_for_unretained_rows(monkeypatch, tmp_path, version, invalid_audio):
     context = SimpleNamespace(global_steps=1, _dump_executor=Mock())
     encoder = Mock()
-    monkeypatch.setattr(v0, "_export_video", encoder)
+    monkeypatch.setattr(v0, "export_video", encoder)
     dump = v0.BaseRayDiffusionTrainer._dump_generations if version == 0 else V1._dump_generations
     sample_rates = [32000, 32000 if invalid_audio.ndim == 3 else 0]
     with pytest.raises(ValueError, match="audio"):
@@ -346,7 +346,7 @@ def test_mixed_preview_shapes_do_not_abort_the_dump(monkeypatch, tmp_path, versi
         captured.append(output)
         Path(path).write_bytes(b"video")
 
-    monkeypatch.setattr(v0, "_export_video", export)
+    monkeypatch.setattr(v0, "export_video", export)
     previews = [
         MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=12), torch.zeros(3, 3, 4, 5, dtype=torch.uint8)),
         MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=12), torch.zeros(2, 3, 2, 2, dtype=torch.uint8)),

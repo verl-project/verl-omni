@@ -28,7 +28,7 @@ from verl.trainer.ppo.utils import Role
 
 from verl_omni.trainer import main_diffusion
 from verl_omni.trainer.diffusion import ray_diffusion_trainer
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 
 
 def _compose_config(*overrides):

@@ -21,6 +21,7 @@ and cannot share a pytest process with other files).
 import asyncio
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
@@ -36,6 +37,8 @@ from transformers import PreTrainedTokenizerFast
 from verl import DataProto
 from verl.utils.tensor import tensordict_utils as tu
 
+from tests.agent_loop.test_composite_agent_loop_tq_on_cpu import _ar_output, _diffusion_output, _worker_cls
+from tests.trainer.diffusion.test_v1_streaming_dataloader_on_cpu import _make_actor, _sample
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopManager, OmniRewardLoopWorker
 from verl_omni.reward_loop.reward_model_executor import NativeRewardExecutor
 from verl_omni.trainer.diffusion.diffusion_metric_utils import compute_reward_extra_metrics_diffusion
@@ -103,6 +106,69 @@ def test_reward_extra_info_survives_tq_metric_read():
             metrics = compute_reward_extra_metrics_diffusion({key: [row[key] for row in rows] for key in keys})
             assert metrics["critic/reward/clap/errors/count"] == 1
             assert metrics["critic/reward/clap/errors/mean"] == 0.5
+    finally:
+        tq.close()
+
+
+def test_prompt_with_failed_cleanup_never_reaches_the_batch(monkeypatch):
+    """With drop_incomplete_groups enabled, replace the failed prompt and keep the healthy one.
+
+    Ray startup dominates this test, but a real queue verifies which rows survive a partial write.
+    """
+    put, clear = tq.async_kv_batch_put, tq.async_kv_clear
+
+    async def fail_second_diffusion_put(*, keys, **kwargs):
+        if keys == ["p0_1_0"]:
+            raise RuntimeError("put failed")
+        return await put(keys=keys, **kwargs)
+
+    async def fail_clear(*, keys, **kwargs):
+        if keys[0].startswith("p0_"):
+            raise RuntimeError("clear failed")
+        return await clear(keys=keys, **kwargs)
+
+    async def write(index):
+        uid = f"p{index}"
+        await tq.async_kv_put(
+            key=uid, partition_id="train", tag={"is_prompt": True, "status": "running", "global_steps": index}
+        )
+        images = [_diffusion_output(0), _diffusion_output(1)]
+        # Rows with different fields are written in separate puts.
+        images[1].reward_score = None
+        await object.__new__(_worker_cls())._write_prompt(
+            [(0, _ar_output(score=1.0, trace_idx=0), images)],
+            uid=uid,
+            validate=False,
+            images_per_trace=2,
+            global_steps=index,
+            prompt={"gen_batch_seq": 0, "index": index},
+        )
+
+    refill_calls = []
+
+    def refill(num_prompts):
+        refill_calls.append(num_prompts)
+        if num_prompts == 1:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(asyncio.run, write(2)).result(timeout=30)
+        return num_prompts
+
+    ray.init(address="local", num_cpus=4, num_gpus=0, include_dashboard=False)
+    try:
+        tq.init()
+        monkeypatch.setattr(tq, "async_kv_batch_put", fail_second_diffusion_put)
+        monkeypatch.setattr(tq, "async_kv_clear", fail_clear)
+        with pytest.raises(RuntimeError, match="clear failed"):
+            asyncio.run(write(0))
+        asyncio.run(write(1))
+        assert "p0_0_0" in tq.kv_list()["train"]
+
+        actor = _make_actor(refill=refill, train_batch_size=2, drop_incomplete_groups=True)
+        batch, metrics, _ = _sample(actor, batch_size=2)
+        assert refill_calls == [2, 1]
+        assert sorted(batch.keys) == ["p1_0_0", "p1_1_0", "p2_0_0", "p2_1_0"]
+        assert metrics["training/rollout_failure/refilled_prompts"] == 1
+        assert sorted(tq.kv_list()["train"]) == sorted(batch.keys)
     finally:
         tq.close()
 

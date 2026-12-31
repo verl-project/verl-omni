@@ -366,7 +366,7 @@ def test_val_viz_provider_reads_config_json_and_builds_1d_raw_prompt_array(tmp_p
 
     from omegaconf import OmegaConf
 
-    from verl_omni.utils.agentic_val_viz import resolve_agentic_val_viz_provider
+    from verl_omni.utils.agentic.agentic_val_viz import resolve_agentic_val_viz_provider
 
     assert resolve_agentic_val_viz_provider(None) is None
     assert resolve_agentic_val_viz_provider(OmegaConf.create({"agentic_image_gen": {}})) is None
@@ -451,7 +451,7 @@ def test_holdout_case_validation_and_unique_indices(tmp_path):
 
     import pytest
 
-    from verl_omni.utils.agentic_val_viz import load_val_viz_cases
+    from verl_omni.utils.agentic.agentic_val_viz import load_val_viz_cases
 
     path = tmp_path / "cases.json"
     case = dict(sample_index=7, task_type="plan", user_request="city", viz_id="a")

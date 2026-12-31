@@ -129,7 +129,10 @@ class Qwen3OmniThinkerAdapter(OmniModelBase):
                 freeze_audio=overrides.get("freeze_audio_tower", False),
             )
         if overrides.get("experts_implementation") == "ascend_grouped_mm":
-            from verl_omni.models.transformers.qwen3_omni import enable_ascend_grouped_mm, enable_ascend_rmsnorm_rope
+            from verl_omni.models.transformers.qwen3_omni import (
+                enable_ascend_grouped_mm,
+                enable_ascend_rmsnorm_rope,
+            )
 
             enable_ascend_grouped_mm(module.thinker.model)
             enable_ascend_rmsnorm_rope()
