@@ -49,10 +49,6 @@ The talker variant adds (``_validate_tiny_talker_config``):
 * ``num_vq == 1`` and ``num_text_tokens >= vocab_size`` — the adapter rejects
   the multi-codebook layout, and ``emb_text`` indexes every replayed thinker token
 
-``--with-ref-audio`` also copies the checkpoint's bundled ``assets/HT_ref_audio.wav``
-(~190 KB): the duplex runtime embeds it in every audio session and refuses to open
-one without it, so a duplex smoke's checkpoint must carry it.
-
 Usage:
     python tests/special_e2e/build_minicpmo_tiny_random.py \
         --output-dir ~/models/tiny-random/MiniCPM-o-4_5
@@ -101,8 +97,6 @@ _SOURCE_FILES = (
     "special_tokens_map.json",
     "added_tokens.json",
 )
-# The duplex runtime's bundled reference clip; only a duplex checkpoint needs it.
-_REF_AUDIO_FILE = "assets/HT_ref_audio.wav"
 
 # Tiny overrides applied on top of the source config.json. Sub-dicts merge into
 # the source section; every touched key must exist there (an upstream rename
@@ -217,17 +211,11 @@ def _validate_tiny_talker_config(config: dict) -> None:
         )
 
 
-def _source_files(with_ref_audio: bool) -> list[str]:
-    """The source files a build copies: the pinned set, plus the reference clip on request."""
-    return [*_SOURCE_FILES, *([_REF_AUDIO_FILE] if with_ref_audio else [])]
-
-
-def _source_dir(source_model: str, required: list[str]) -> str:
-    """Resolve ``source_model`` to a local directory holding every file in ``required``.
+def _source_dir(source_model: str) -> str:
+    """Resolve ``source_model`` to a local directory holding the source files.
 
     Uses a local path or the Hugging Face cache when possible and otherwise
-    downloads only the pinned small files (never weights). A partial cache —
-    one predating a file the build now needs — triggers the same download.
+    downloads only the pinned small files (never weights).
     """
     local = os.path.expanduser(source_model)
     if os.path.isdir(local):
@@ -235,27 +223,23 @@ def _source_dir(source_model: str, required: list[str]) -> str:
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
 
-    kwargs = {"allow_patterns": list(required)}
+    patterns = list(_SOURCE_FILES)
+    kwargs = {"allow_patterns": patterns}
     if source_model == DEFAULT_SOURCE_MODEL:
         kwargs["revision"] = DEFAULT_SOURCE_REVISION
     try:
-        cached = snapshot_download(source_model, local_files_only=True, **kwargs)
+        return snapshot_download(source_model, local_files_only=True, **kwargs)
     except LocalEntryNotFoundError:
-        cached = None
-    if cached is not None and all(os.path.isfile(os.path.join(cached, name)) for name in required):
-        return cached
-    return snapshot_download(source_model, **kwargs)
+        return snapshot_download(source_model, **kwargs)
 
 
-def _copy_source_files(source_dir: str, output_dir: str, *, names: list[str]) -> None:
-    """Copy the source ``names`` into ``output_dir``, creating subdirectories (idempotent)."""
-    for name in names:
+def _copy_source_files(source_dir: str, output_dir: str) -> None:
+    """Copy the pinned source files into ``output_dir`` (idempotent)."""
+    for name in _SOURCE_FILES:
         source = os.path.join(source_dir, name)
         if not os.path.isfile(source):
             raise FileNotFoundError(f"{name} is missing from the MiniCPM-o source at {source_dir}.")
-        destination = os.path.join(output_dir, name)
-        os.makedirs(os.path.dirname(destination) or output_dir, exist_ok=True)
-        shutil.copy2(source, destination)
+        shutil.copy2(source, os.path.join(output_dir, name))
 
 
 def _build_model(output_dir: str, *, seed: int, dtype: torch.dtype, init_tts: bool = False) -> None:
@@ -379,15 +363,12 @@ def _carries_tts_stage(output_dir: Path) -> bool:
     return True
 
 
-def _checkpoint_is_complete(output_dir: Path, variant: str = "thinker", *, with_ref_audio: bool = False) -> bool:
-    """The no-``--force`` skip gate: the talker variant additionally needs the saved TTS stage, and a
-    duplex build the bundled reference clip."""
+def _checkpoint_is_complete(output_dir: Path, variant: str = "thinker") -> bool:
+    """The no-``--force`` skip gate; the talker variant additionally needs the saved TTS stage."""
     if not ((output_dir / "model.safetensors").is_file() and is_json_object_file(output_dir / "config.json")):
         return False
-    if variant == "talker" and not _carries_tts_stage(output_dir):
-        # A thinker checkpoint satisfies the base predicate but cannot train the talker.
-        return False
-    return not with_ref_audio or (output_dir / _REF_AUDIO_FILE).is_file()
+    # A thinker checkpoint satisfies the base predicate but cannot train the talker.
+    return variant != "talker" or _carries_tts_stage(output_dir)
 
 
 def build(
@@ -398,16 +379,14 @@ def build(
     dtype: torch.dtype = torch.bfloat16,
     force: bool = True,
     variant: str = "thinker",
-    with_ref_audio: bool = False,
 ) -> str:
     """Construct and save the tiny MiniCPM-o 4.5 checkpoint of ``variant`` at ``output_dir``."""
     output_dir = os.path.expanduser(output_dir)
-    source_files = _source_files(with_ref_audio)
-    source_dir = _source_dir(source_model, source_files)
+    source_dir = _source_dir(source_model)
 
     def _populate(staging_dir: Path) -> None:
         staging = str(staging_dir)
-        _copy_source_files(source_dir, staging, names=source_files)
+        _copy_source_files(source_dir, staging)
         with open(os.path.join(staging, "config.json"), encoding="utf-8") as handle:
             source_config = json.load(handle)
         shrunk_config = _shrink_config(source_config, variant)
@@ -422,7 +401,7 @@ def build(
     publish_checkpoint_atomically(
         output_dir,
         _populate,
-        is_complete=lambda path: _checkpoint_is_complete(path, variant, with_ref_audio=with_ref_audio),
+        is_complete=lambda path: _checkpoint_is_complete(path, variant),
         force=force,
         publish_last=("config.json", "model.safetensors"),
     )
@@ -442,26 +421,15 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dtype", choices=["float16", "bfloat16", "float32"], default="bfloat16")
     parser.add_argument("--force", action="store_true", help="Rebuild even when output-dir already contains weights.")
-    parser.add_argument(
-        "--with-ref-audio",
-        action="store_true",
-        help="Also copy the bundled assets/HT_ref_audio.wav the duplex runtime embeds in every audio session.",
-    )
     args = parser.parse_args()
 
     output_dir = os.path.expanduser(args.output_dir or DEFAULT_OUTPUT_DIRS[args.variant])
-    if not args.force and _checkpoint_is_complete(Path(output_dir), args.variant, with_ref_audio=args.with_ref_audio):
+    if not args.force and _checkpoint_is_complete(Path(output_dir), args.variant):
         print(f"Tiny MiniCPM-o {args.variant} checkpoint already present at {output_dir}")
         return
     dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}[args.dtype]
     output_dir = build(
-        output_dir,
-        source_model=args.source_model,
-        seed=args.seed,
-        dtype=dtype,
-        force=args.force,
-        variant=args.variant,
-        with_ref_audio=args.with_ref_audio,
+        output_dir, source_model=args.source_model, seed=args.seed, dtype=dtype, force=args.force, variant=args.variant
     )
     print(f"Tiny MiniCPM-o {args.variant} checkpoint ready at {output_dir}")
 

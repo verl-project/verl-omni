@@ -258,10 +258,6 @@ clamped to 0, and event anchors stay relative to that clamped window.
    tokens (verl's `actor/kl_loss`) stays bounded; and a 10–20-episode
    transcript spot-check of dumped replays after the run finds no silence
    collapse or repetitive speech.
-3. **GPU smoke**: `tests/special_e2e/run_minicpmo_duplex_grpo_smoke.sh` runs
-   the recipe for two steps on a tiny random checkpoint over synthetic
-   episodes and asserts the step count and the reward, advantage and KL
-   columns on the train log; it rides the `ci-e2e-omni` group.
 
 On 4×H800 with the stage-0 fixes (the runner table sized to the session
 capacity, parked sessions releasing their slots, CUDA graphs inside the
