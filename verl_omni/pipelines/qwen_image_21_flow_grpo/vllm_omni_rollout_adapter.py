@@ -34,10 +34,10 @@ from verl_omni.pipelines.diffusion_rollout_output import (
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.request_batch import sample_per_sample_sde_windows, sde_window_generator_for_step
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import condition_images_from_payload, prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
-from verl_omni.pipelines.utils import seeded_or_entropy_generator
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.workers.utils.diffusion import seeded_or_entropy_generator
 
 from .common import configure_scheduler, image_shape, target_image_mask, validate_base_pipeline
 

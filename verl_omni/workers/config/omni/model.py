@@ -26,7 +26,7 @@ from verl.utils.misc.fs import copy_to_local
 from verl.utils.misc.import_utils import import_external_libs
 from verl.workers.config.model import MtpConfig
 
-from verl_omni.utils.fs import resolve_model_local_dir
+from verl_omni.utils.misc.fs import resolve_model_local_dir
 
 __all__ = ["OmniModelConfig"]
 
@@ -100,7 +100,7 @@ class OmniModelConfig(BaseConfig):
     enable_activation_offload: bool = False
     use_remove_padding: bool = True
 
-    # bitwise-equal actor and rollout log-probs; see verl_omni.utils.config for the required settings
+    # bitwise-equal actor and rollout log-probs; see verl_omni.utils.misc.config for the required settings
     true_on_policy: bool = False
 
     # fsdp / megatron lora related

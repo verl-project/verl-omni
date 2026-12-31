@@ -139,7 +139,7 @@ def runtime_manager(monkeypatch, request):
     from vllm_omni.lora.manager import DiffusionLoRAManager
 
     from verl_omni.pipelines.qwen_image_flow_grpo.vllm_omni_rollout_adapter import QwenImagePipelineWithLogProb
-    from verl_omni.utils.vllm_omni.utils import VLLMOmniHijack
+    from verl_omni.workers.rollout.vllm.utils.omni import VLLMOmniHijack
 
     backend, architecture = request.param
     model_kwargs = {"joint_attention_dim": 32}
@@ -162,7 +162,7 @@ def runtime_manager(monkeypatch, request):
     monkeypatch.setattr(qwen, "Attention", lambda **_: torch.nn.Identity())
     monkeypatch.setattr(VLLMOmniHijack, "_patched", False)
     monkeypatch.setattr(DiffusionLoRAManager, "_load_adapter", DiffusionLoRAManager._load_adapter)
-    monkeypatch.setattr("verl_omni.utils.vllm_omni.utils.VLLMHijack.hijack", lambda: None)
+    monkeypatch.setattr("verl_omni.workers.rollout.vllm.utils.omni.VLLMHijack.hijack", lambda: None)
     VLLMOmniHijack.hijack()
     with set_current_vllm_config(VllmConfig()):
         transformer = transformer_class(
@@ -184,7 +184,7 @@ def runtime_manager(monkeypatch, request):
 
 @pytest.mark.parametrize("case", ["unmapped", "full", "zero_init", "output_only"])
 def test_export_load_bind_activate_contract(runtime_manager, monkeypatch, case):
-    from verl_omni.utils.vllm_omni.utils import OmniTensorLoRARequest
+    from verl_omni.workers.rollout.vllm.utils.omni import OmniTensorLoRARequest
 
     manager, params, config, architecture = runtime_manager
     if case == "zero_init":
@@ -237,7 +237,7 @@ def _assert_bound_weights(manager, mapped):
 
 
 def test_export_replace_and_remove_adapter_clears_previous_weights(runtime_manager):
-    from verl_omni.utils.vllm_omni.utils import OmniTensorLoRARequest
+    from verl_omni.workers.rollout.vllm.utils.omni import OmniTensorLoRARequest
 
     manager, params, config, _ = runtime_manager
     for factor in (1.0, -0.5):

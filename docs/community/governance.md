@@ -1,8 +1,10 @@
 # Governance
 
-Last updated: 12/22/2026
+Last updated: 12/31/2026
 
 VeRL-Omni is an open-source project. Committer status is earned through contribution, maintenance, and stewardship — not purchased or assigned by company affiliation.
+
+GitHub discussion and AI-assistance disclosure norms are in [AI collaboration](ai-collaboration.md).
 
 ## Values
 
@@ -57,9 +59,9 @@ Directory rules cover the whole tree unless a more specific path below overrides
 | --- | --- |
 | `verl_omni/trainer/` | [@chenyingshu](https://github.com/chenyingshu), [@NancyFyong](https://github.com/NancyFyong), [@WenzheWang](https://github.com/WenzheWang), [@WEIXILIN0307](https://github.com/WEIXILIN0307), [@hbhflw2000](https://github.com/hbhflw2000) |
 | `verl_omni/workers/` | [@cr-gao](https://github.com/cr-gao), [@zhtmike](https://github.com/zhtmike) |
-| `verl_omni/agent_loop/` <br> `verl_omni/workers/rollout/` <br> `verl_omni/utils/vllm_omni/` | [@knlnguyen1901](https://github.com/knlnguyen1901), [@Sky-Trigger](https://github.com/Sky-Trigger), [@NancyFyong](https://github.com/NancyFyong), [@ZihaoW123](https://github.com/ZihaoW123), [@WEIXILIN0307](https://github.com/WEIXILIN0307) |
+| `verl_omni/agent_loop/` <br> `verl_omni/workers/rollout/` | [@knlnguyen1901](https://github.com/knlnguyen1901), [@Sky-Trigger](https://github.com/Sky-Trigger), [@NancyFyong](https://github.com/NancyFyong), [@ZihaoW123](https://github.com/ZihaoW123), [@WEIXILIN0307](https://github.com/WEIXILIN0307) |
 | `verl_omni/reward_loop/` <br> `verl_omni/utils/reward_score/` | [@ruihanglix](https://github.com/ruihanglix), [@chenyingshu](https://github.com/chenyingshu), [@Sky-Trigger](https://github.com/Sky-Trigger), [@ZihaoW123](https://github.com/ZihaoW123), [@WEIXILIN0307](https://github.com/WEIXILIN0307) |
-| `verl_omni/pipelines/` | [@chenyingshu](https://github.com/chenyingshu), [@NancyFyong](https://github.com/NancyFyong), [@ZihaoW123](https://github.com/ZihaoW123), [@knlnguyen1901](https://github.com/knlnguyen1901) |
+| `verl_omni/pipelines/` <br> `verl_omni/protocol/` | [@chenyingshu](https://github.com/chenyingshu), [@NancyFyong](https://github.com/NancyFyong), [@ZihaoW123](https://github.com/ZihaoW123), [@knlnguyen1901](https://github.com/knlnguyen1901) |
 | `verl_omni/utils/dataset/` <br> `examples/` | [@chenyingshu](https://github.com/chenyingshu), [@NancyFyong](https://github.com/NancyFyong) |
 | `tests/` <br> `.github/` <br> `scripts/` <br> `docker/` <br> `docs/` <br> `.agents/` | [@wtomin](https://github.com/wtomin) |
 | `docker/*.npu` <br> `.github/workflows/*npu*` <br> `tests/*npu*/` <br> `docs/**/*npu*.md` | [@mengchengTang](https://github.com/mengchengTang) |

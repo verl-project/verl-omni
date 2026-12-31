@@ -489,7 +489,7 @@ def test_judge_parse_ok_rate_is_derived_and_trainer_safe():
 
     from verl.trainer.ppo.metric_utils import process_validation_metrics
 
-    from verl_omni.utils.metrics_utils import AgenticRewardMetrics, judge_parse_ok_rate
+    from verl_omni.utils.misc.metrics_utils import AgenticRewardMetrics, judge_parse_ok_rate
 
     no_judge = compute_score("smoke", solution_str=_gen())
     judged = compute_score("smoke", solution_str=_closed())

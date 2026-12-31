@@ -14,8 +14,8 @@ live elsewhere — link to them, do not copy them:
   tuning (rollout batching, actor MFU, async reward, OOM triage).
 - [profile skill](../profile/SKILL.md) + `docs/perf/profiler.md` — trace
   collection for the trainer/mode actually being run.
-- [self-review skill](../code-review/SKILL.md) — the Performance review
-  category that consumes your evidence at PR time.
+- [code-review skill](../code-review/SKILL.md) — the Performance checks that
+  consume your evidence at PR time.
 
 ## Step 0 — Classify the request
 
@@ -94,8 +94,8 @@ full-step numbers).
 Not a campaign controller or auto-tuner — experiment campaigns belong to the
 experiment-lifecycle work (#810) when it lands; this skill covers one
 hypothesis at a time. Config-knob tuning without code changes stays in the
-tuning guide. At review time, hand the Step 3 report to the self-review
-skill's Performance category instead of re-arguing the numbers.
+tuning guide. At review time, hand the Step 3 report to the code-review
+skill's Performance checks instead of re-arguing the numbers.
 
 <!--
 MAINTAINER GUIDE — keep this skill a workflow router: the conventions live

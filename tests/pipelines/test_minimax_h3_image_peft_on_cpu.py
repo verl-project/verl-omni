@@ -31,8 +31,8 @@ from verl_omni.pipelines.minimax_h3_image_diffusion_nft.diffusers_training_adapt
     MiniMaxH3ImageDiffusionNFT,
     _actor_model_class,
 )
-from verl_omni.utils import fsdp_utils
 from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
+from verl_omni.workers.engine.fsdp.utils import fsdp_utils
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin
 
 assert version.parse(diffusers.__version__) >= version.parse("0.43.0"), "diffusers >= 0.43.0 required"

@@ -177,8 +177,8 @@ class TestLoraAwareWiring:
     def test_setup_installs_lora_aware_checkpoint_manager(self):
         from verl.checkpoint_engine import CheckpointEngineRegistry
 
+        from verl_omni.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
         from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
-        from verl_omni.workers.checkpoint_engine import OmniCheckpointEngineManager, OmniRolloutPoolHandle
 
         trainer = OmniPPOTrainerSeparateAsync(_compose_config())
         with (

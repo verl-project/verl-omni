@@ -27,7 +27,9 @@ from typing import Any
 import numpy as np
 import torch
 
+from verl_omni.pipelines.minicpm.duplex_training import MiniCPMODuplexTrainingMixin
 from verl_omni.pipelines.model_base import OmniModelBase
+from verl_omni.utils.duplex.replay_payload import replay_payloads_from_batch
 
 # Keys routed into MiniCPMO's ``data`` dict instead of ``self.llm(**kwargs)``.
 _MINICPM_DATA_KEYS = (
@@ -93,13 +95,15 @@ class MiniCPMO:
 
 
 @OmniModelBase.register("MiniCPMO", stage="thinker")
-class MiniCPMThinkerAdapter(OmniModelBase):
+class MiniCPMThinkerAdapter(MiniCPMODuplexTrainingMixin, OmniModelBase):
     """Thinker-stage training adapter for MiniCPM-o.
 
     Handles model setup that is required before verl's FSDP engine loads and
     wraps the model: sub-module stripping, remote-code patching, forward
     redirection for verl's call convention, frozen-tower FSDP2 handling, and
-    processor/tokenizer configuration shared with the rollout.
+    processor/tokenizer configuration shared with the rollout. The duplex
+    mixin adds the explicit-bounds media branch and the two-stage measure a
+    duplex batch takes; every other batch runs the thinker-only path.
     """
 
     auto_model_class = MiniCPMO
@@ -197,7 +201,12 @@ class MiniCPMThinkerAdapter(OmniModelBase):
 
         Args:
             model_inputs: Standard language-model inputs prepared by verl.
-            micro_batch: The micro batch being prepared (unused).
+            micro_batch: The micro batch being prepared; a duplex batch (one
+                carrying the ``duplex_replay`` payloads) takes the
+                explicit-bounds media branch instead of the marker scan — the
+                engine's duplex layout uses bare audio placeholders without
+                ``<|audio_start|>`` markers, so the bounds must arrive with
+                the replay instead of being re-derived from markers.
             model_config: The ``OmniModelConfig`` carrying the processor.
 
         Returns:
@@ -212,8 +221,12 @@ class MiniCPMThinkerAdapter(OmniModelBase):
         model_inputs.pop("image_sizes", None)
         # Split into the remote forward's data dict plus the inner LLM's kwargs.
         data, llm_kwargs = split_minicpm_forward_kwargs(model_inputs)
-        # Re-derive the media bounds from the ids and cross-check the span counts.
-        _apply_media_bounds(data, model_config)
+        duplex_replays = replay_payloads_from_batch(micro_batch)
+        if duplex_replays is not None:
+            cls._apply_duplex_media(data, duplex_replays)
+        else:
+            # Re-derive the media bounds from the ids and cross-check the span counts.
+            _apply_media_bounds(data, model_config)
         if _is_packed_batch(data):
             # Fold the per-sample media into MiniCPMO's single-row packed layout.
             _merge_packed_media(data)
@@ -477,9 +490,10 @@ def _require_span_count(spans: list[list[int]], expected: int, kind: str) -> Non
 
 def _merge_packed_media(data: dict[str, Any]) -> None:
     """Fold the per-sample media into one pseudo-row, sample-major to match the id scan."""
-    # Per-example slice counts for the patched vision tower's re-split;
-    # must be taken before the fold flattens the structure away.
+    # Per-example slice/clip counts for the patched towers' re-split (vision runs
+    # per example; audio resets its streaming history per example); taken before the fold.
     data["packed_vision_slices"] = [len(sample) for sample in data["pixel_values"]]
+    data["packed_audio_clips"] = [len(sample) for sample in data["audio_feature_lens"]]
     data["pixel_values"] = [[slice_ for sample in data["pixel_values"] for slice_ in sample]]
     tgt_sizes = [sample for sample in data["tgt_sizes"] if int(sample.numel()) > 0]
     data["tgt_sizes"] = [torch.cat(tgt_sizes, dim=0)] if tgt_sizes else [torch.zeros(0, 2, dtype=torch.int32)]

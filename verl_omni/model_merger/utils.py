@@ -120,15 +120,30 @@ def tree_files(root: Path) -> list[Path]:
 
 @contextmanager
 def publication_directory(target: Path) -> Iterator[Path]:
-    """Publish owned sibling staging atomically without replacing any existing target (Linux)."""
+    """Publish owned sibling staging atomically without replacing any existing target."""
     # rename() can replace an empty directory created by a non-cooperating writer.
-    # RENAME_NOREPLACE also closes that race; the lock serializes cooperating exporters.
+    # RENAME_NOREPLACE / RENAME_EXCL also close that race; the lock serializes cooperating exporters.
     libc = ctypes.CDLL(None, use_errno=True)
     rename = getattr(libc, "renameat2", None)
-    if rename is None:
-        raise RuntimeError("Atomic no-replace publishing requires Linux renameat2")
-    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    rename.restype = ctypes.c_int
+    if rename is not None:
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+
+        def publish(staging: Path) -> int:
+            assert rename is not None
+            return rename(-100, os.fsencode(staging), -100, os.fsencode(target), 1)
+
+    else:
+        rename_excl = getattr(libc, "renamex_np", None)
+        if rename_excl is None:
+            raise RuntimeError("Atomic no-replace publishing requires Linux renameat2 or macOS renamex_np")
+        rename_excl.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        rename_excl.restype = ctypes.c_int
+
+        def publish(staging: Path) -> int:
+            assert rename_excl is not None
+            return rename_excl(os.fsencode(staging), os.fsencode(target), 0x4)  # RENAME_EXCL
+
     lock = target.parent / f".{target.name}.merge.lock"
     with lock.open("x"):
         staging = None
@@ -137,7 +152,7 @@ def publication_directory(target: Path) -> Iterator[Path]:
                 raise FileExistsError(target)
             staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.merge-", dir=target.parent))
             yield staging
-            if rename(-100, os.fsencode(staging), -100, os.fsencode(target), 1) != 0:
+            if publish(staging) != 0:
                 error = ctypes.get_errno()
                 raise OSError(error, os.strerror(error), str(target))
         finally:

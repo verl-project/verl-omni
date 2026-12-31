@@ -178,6 +178,9 @@ trainer:
     # Master seed shared by deterministic components; required when enable=true.
     seed: null
 
+    # Require deterministic PyTorch algorithms during diffusion FSDP actor updates.
+    strict_actor: false
+
   # Number of epochs in training
   total_epochs: 30
 
@@ -647,7 +650,7 @@ skip:
 omni_skip:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs.
-  _target_: verl_omni.utils.skip.OmniSkipConfig
+  _target_: verl_omni.trainer.utils.skip.OmniSkipConfig
 
   # Colocated reward-model scoring.
   reward:

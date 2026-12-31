@@ -54,7 +54,7 @@ def test_copy_and_ema_respect_cpu_offload_policy(monkeypatch, policy):
     """Check copy and EMA values, adapter restoration, and manual-load policy guards."""
     import verl.workers.engine.fsdp.utils.fsdp_utils as upstream
 
-    import verl_omni.utils.fsdp_utils as local
+    import verl_omni.workers.engine.fsdp.utils.fsdp_utils as local
 
     loads = []
     monkeypatch.setattr(upstream, "fsdp_version", lambda module: 2)

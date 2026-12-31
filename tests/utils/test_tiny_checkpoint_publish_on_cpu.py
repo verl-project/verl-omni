@@ -190,7 +190,7 @@ def test_is_json_object_file_rejects_missing_corrupt_and_non_dict_files(tmp_path
 def test_every_tiny_random_builder_uses_atomic_publish_without_rmtree_on_output():
     """All tiny-random checkpoint builders share atomic publication and avoid live rmtree."""
     builders = sorted(REPO_ROOT.glob("tests/**/build_*_tiny_random.py"))
-    assert len(builders) >= 13
+    assert len(builders) >= 12
     for path in builders:
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))

@@ -17,8 +17,8 @@ import pytest
 import torch
 
 from verl_omni.pipelines.model_base import DiffusionI2IModelBase, DiffusionModelBase
-from verl_omni.pipelines.utils import prepare_model_inputs
 from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
+from verl_omni.workers.utils.diffusion import prepare_model_inputs
 
 
 def _model_config(architecture: str) -> DiffusionModelConfig:

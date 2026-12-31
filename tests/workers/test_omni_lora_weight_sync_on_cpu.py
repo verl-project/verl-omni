@@ -27,7 +27,7 @@ import pytest
 import torch
 
 import verl_omni.workers.engine_workers as ew
-from verl_omni.utils.config import LoRASettings
+from verl_omni.utils.misc.config import LoRASettings
 
 
 def _lora_settings(*, enabled=True, merge=False) -> LoRASettings:
@@ -151,7 +151,7 @@ def test_lora_fast_path_stamp_gated_to_rollout_rank_zero():
     ],
 )
 def test_lora_fast_path_rejected_rpc_does_not_publish_weight_version(reply, stage_ids):
-    from verl_omni.workers.rollout.vllm_rollout.vllm_omni_async_server import (
+    from verl_omni.workers.rollout.vllm.async_server import (
         vLLMOmniHttpServer,
         vLLMOmniServerAdapter,
     )

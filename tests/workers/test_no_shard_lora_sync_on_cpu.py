@@ -34,7 +34,7 @@ class Tiny(torch.nn.Module):
 
 def test_no_shard_repeated_lora_sync(tmp_path):
     # Load the utilities without registering rollout engines and pipelines.
-    path = Path(__file__).resolve().parents[2] / "verl_omni/utils/fsdp_utils.py"
+    path = Path(__file__).resolve().parents[2] / "verl_omni/workers/engine/fsdp/utils/fsdp_utils.py"
     spec = importlib.util.spec_from_file_location("fsdp_utils_under_test", path)
     assert spec is not None and spec.loader is not None
     fsdp_utils = importlib.util.module_from_spec(spec)
@@ -89,7 +89,7 @@ def test_no_shard_lora_sync_drops_nested_fsdp_wrapper_names(tmp_path):
     """Per-block auto wrap puts ``_fsdp_wrapped_module`` inside LoRA names; rollout binding needs clean names."""
     from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 
-    path = Path(__file__).resolve().parents[2] / "verl_omni/utils/fsdp_utils.py"
+    path = Path(__file__).resolve().parents[2] / "verl_omni/workers/engine/fsdp/utils/fsdp_utils.py"
     spec = importlib.util.spec_from_file_location("fsdp_utils_under_test_nested", path)
     assert spec is not None and spec.loader is not None
     fsdp_utils = importlib.util.module_from_spec(spec)

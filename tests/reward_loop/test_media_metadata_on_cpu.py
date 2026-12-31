@@ -88,7 +88,7 @@ async def test_generated_media_reaches_scorer(monkeypatch, manager_cls, transpor
 @pytest.mark.parametrize("preview_name", ["video_preview", None])
 async def test_latent_primary_and_decoded_artifacts_reach_real_reward_managers(monkeypatch, manager_cls, preview_name):
     """Reward reconstruction preserves latent responses and explicit preview selection."""
-    from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec, artifact_fields
+    from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec, artifact_fields
     from verl_omni.utils.reward_score.clap import _get_audio
 
     latent = torch.zeros(16, 2, 2, 2, dtype=torch.float16)
@@ -132,7 +132,7 @@ async def test_latent_primary_and_decoded_artifacts_reach_real_reward_managers(m
 async def test_decoded_audio_primary_is_self_describing_not_inferred_from_pixel_config(
     monkeypatch, manager_cls, mismatch
 ):
-    from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
+    from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
     from verl_omni.utils.reward_score.clap import _get_audio
 
     audio = torch.ones(2, 16)
@@ -179,7 +179,7 @@ async def test_decoded_audio_primary_is_self_describing_not_inferred_from_pixel_
 )
 async def test_conflicting_generated_media_sources_fail_before_scoring(monkeypatch, manager_cls, field, value):
     """Contradictory preview selectors fail before invoking a scorer."""
-    from verl_omni.pipelines.rollout_media import ArtifactContractError
+    from verl_omni.protocol.rollout_media import ArtifactContractError
 
     data, _ = _data(monkeypatch, "top")
     if field == "preview_artifact":
@@ -196,7 +196,7 @@ async def test_conflicting_generated_media_sources_fail_before_scoring(monkeypat
 @pytest.mark.asyncio
 async def test_gpu_smoke_image_fixture_declares_media_kind(monkeypatch):
     """The visual-reward GPU smoke fixture is raw uint8 pixels plus an explicit kind."""
-    from verl_omni.pipelines.rollout_media import ArtifactContractError
+    from verl_omni.protocol.rollout_media import ArtifactContractError
     from verl_omni.utils.reward_score.jpeg_compressibility import compute_score
     from verl_omni.utils.reward_score.reward_utils import visual_reward_frames
 
@@ -252,7 +252,7 @@ async def test_gpu_smoke_image_fixture_declares_media_kind(monkeypatch):
     ],
 )
 async def test_primary_projection_is_exact_with_matching_nans(monkeypatch, manager_cls, projection):
-    from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
+    from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 
     primary = torch.tensor([float("nan"), float("inf"), -float("inf"), 1.0, 2.0, 3.0]).reshape(1, 2, 3)
     if projection == "matching_infinities":

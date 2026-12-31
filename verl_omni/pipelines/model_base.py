@@ -225,6 +225,17 @@ class DiffusionModelBase(ABC):
         return True
 
     @classmethod
+    def fsdp_cast_forward_inputs(cls) -> bool:
+        """Whether FSDP mixed precision casts root forward inputs to ``param_dtype``.
+
+        Adapters that must preserve exact ``float32`` scalar or timestep inputs
+        (such as fractional FlowMatch timesteps) should override this to return
+        ``False`` and cast floating activations explicitly in
+        :meth:`prepare_model_inputs`.
+        """
+        return True
+
+    @classmethod
     def get_fsdp_ignored_module_names(cls, model_config) -> list[str]:
         """Submodule name components to leave unsharded under FSDP2 (default: none).
 
@@ -280,6 +291,13 @@ class DiffusionModelBase(ABC):
         alternate processor path when the model directory should not be
         modified in place.
         """
+        return None
+
+    @classmethod
+    def get_optimizer_param_groups(
+        cls, module: torch.nn.Module, model_config: DiffusionModelConfig
+    ) -> Optional[list[dict[str, Any]]]:
+        """Return optimizer groups for the wrapped FSDP module, or None to use all parameters."""
         return None
 
     @classmethod

@@ -39,8 +39,8 @@ from verl_omni.pipelines.minimax_h3_image_flow_grpo.common import (
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.request_batch import sample_per_sample_sde_windows
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 __all__ = ["MiniMaxH3ImageFlowGRPOPipeline"]
 

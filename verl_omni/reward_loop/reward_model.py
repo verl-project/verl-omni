@@ -24,7 +24,7 @@ from omegaconf import OmegaConf
 from verl.experimental.reward_loop.reward_model import RewardModelManager
 from verl.single_controller.ray.base import split_resource_pool
 
-from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.misc.asyncio_utils import await_owned
 from verl_omni.workers.config.reward import (
     EngineRewardModelConfig,
     NativeRewardModelConfig,
@@ -366,7 +366,7 @@ def _prepare_engine_config(model, base_config, fallback_model=None):
     engine_kwargs = config.rollout.get("engine_kwargs") or {}
     vllm_kwargs = engine_kwargs.get("vllm") or {}
     if config.rollout.name == "vllm" and vllm_kwargs.get("runner") == "pooling":
-        worker_extension_cls = "verl_omni.workers.rollout.vllm_rollout.pooling_utils.PoolingRewardModelWorkerExtension"
+        worker_extension_cls = "verl_omni.workers.rollout.vllm.utils.pooling.PoolingRewardModelWorkerExtension"
         if vllm_kwargs.get("worker_extension_cls") is None:
             config.rollout.engine_kwargs.vllm.worker_extension_cls = worker_extension_cls
     return config

@@ -26,7 +26,7 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
-from verl_omni.utils.fsdp_utils import export_fsdp_lora_adapter
+from verl_omni.workers.engine.fsdp.utils.fsdp_utils import export_fsdp_lora_adapter
 
 from .architectures import _PIPELINES, _TRANSFORMERS
 from .base_model_merger import BaseModelMerger, MergeResult

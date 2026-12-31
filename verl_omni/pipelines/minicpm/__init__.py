@@ -13,12 +13,16 @@
 # limitations under the License.
 """MiniCPM omni pipeline adapters."""
 
+from .duplex_layout import MiniCPMODuplexLayout
+from .duplex_rollout_adapter import MiniCPMODuplexRolloutAdapter
 from .omni_rollout_adapter import MiniCPMORolloutAdapter
 from .reward_decode import MiniCPMNaiveRewardManager
 from .talker_training_adapter import MiniCPMTalkerAdapter
 from .thinker_training_adapter import MiniCPMThinkerAdapter
 
 __all__ = [
+    "MiniCPMODuplexLayout",
+    "MiniCPMODuplexRolloutAdapter",
     "MiniCPMNaiveRewardManager",
     "MiniCPMORolloutAdapter",
     "MiniCPMTalkerAdapter",
