@@ -1,7 +1,7 @@
 (separate_async_omni)=
 # Separate-Async RL Training for Omni AR Models
 
-Last updated: 12/22/2026
+Last updated: 12/30/2026
 
 `trainer.v1.trainer_mode=omni_separate_async` runs training and rollout on
 separate GPU pools for omni AR models (Qwen3-Omni thinker, MiniCPM-o 4.5
@@ -236,7 +236,7 @@ pytest -s --asyncio-mode=auto \
     tests/trainer/omni/test_ray_omni_trainer_separate_async_on_cpu.py \
     tests/workers/rollout/test_omni_rollout_recovery_on_cpu.py \
     tests/workers/test_omni_fsdp_engine_on_cpu.py \
-    tests/utils/test_minicpmo_gspo_separate_async_launcher_on_cpu.py \
+    tests/utils/test_omni_gspo_dapo_launchers_on_cpu.py \
     tests/pipelines/test_minicpm_lora_sync_names_on_cpu.py
 ```
 

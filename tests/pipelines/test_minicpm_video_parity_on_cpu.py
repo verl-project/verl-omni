@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from transformers.feature_extraction_utils import BatchFeature
 
 _STACK_MISSING = importlib.util.find_spec("verl") is None or importlib.util.find_spec("vllm_omni") is None
 
@@ -107,7 +108,8 @@ class _StubProcessor:
 
     def __call__(self, text=None, images=None, audios=None, **kwargs):
         self.calls.append({"text": text, "images": images, "audios": audios, **kwargs})
-        return {"input_ids": torch.tensor([self.tokenizer.encode(text if isinstance(text, str) else text[0])])}
+        ids = self.tokenizer.encode(text if isinstance(text, str) else text[0])
+        return BatchFeature({"input_ids": torch.tensor([ids])})
 
 
 def _tokens() -> MiniCPMMediaTokens:
@@ -200,15 +202,25 @@ def test_processor_call_routes_videos_through_the_images_channel():
     assert call["text"] == [f"Describe the clip.{MINICPM_IMAGE_SLOT * 3}"]
 
 
-def test_processor_call_strips_verl_video_sampling_kwargs():
+def test_verl_replays_expanded_minicpm_video_and_audio_slots():
+    """Stripping special tokens on decode would move MiniCPM-o frame and audio slots to the end."""
+    from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
+
     processor = bind_minicpm_processor(_StubProcessor())
-    processor(
-        text=["Describe."],
-        videos=[_frames(2)],
-        video_metadata=[{"fps": 1.0}],
-        do_sample_frames=False,
-    )
+    worker = object.__new__(AgentLoopWorker)
+    worker.processor = processor
+    worker.tokenizer = processor.tokenizer
+    media = {"videos": [(_frames(2), {"fps": 1.0})], "audios": [b"wav"]}
+    output = SimpleNamespace(multi_modal_data=media, mm_processor_kwargs={})
+    clip = "<image><unk><unk></image>" * 2
+    audio = "<|audio_start|><unk><unk><|audio_end|>"
+    ids = processor.tokenizer.encode(f"{clip} with {audio} describe.")
+    worker._compute_multi_modal_inputs(output, torch.tensor([ids]))
+
     call = processor.calls[-1]
+    assert call["text"] == [f"{MINICPM_IMAGE_SLOT * 2} with {MINICPM_AUDIO_SLOT} describe."]
+    assert len(call["images"]) == 2
+    assert call["audios"] == media["audios"]
     assert "video_metadata" not in call and "do_sample_frames" not in call
 
 

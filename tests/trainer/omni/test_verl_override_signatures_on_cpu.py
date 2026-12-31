@@ -11,18 +11,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Trainer overrides accept every call verl makes to the method they replace."""
+"""Contracts between the V1 trainers and the pinned verl runtime."""
 
 import importlib
 import inspect
 import pkgutil
 import types
+from copy import deepcopy
 
 import pytest
+from omegaconf import OmegaConf
+from verl.trainer.ppo.v1.streaming_dataloader import (
+    StreamingDataloader,
+    StreamingDataloaderAsync,
+    resolve_gen_batch_size,
+    resolve_streaming_dataloader_cls,
+)
+from verl.trainer.ppo.v1.trainer_base import TRAINER_REGISTRY
+from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerClient, LLMServerManager
 
 import verl_omni.trainer.diffusion.v1 as diffusion_v1
 import verl_omni.trainer.omni as omni
+from verl_omni.trainer.omni.streaming_dataloader import create_omni_streaming_dataloader_actor_cls
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
+from verl_omni.workers.rollout.diffusion_llm_server import DiffusionWholeSampleRetryLLMServerClient
 
 TRAINER_PACKAGES = (omni, diffusion_v1)
 VERL_MODULE_PREFIX = "verl."
@@ -113,3 +125,53 @@ def test_sweep_reaches_the_verl_metric_hook():
 def test_override_accepts_every_call_of_the_verl_method(owner: type, name: str, base: type):
     violations = _signature_violations(vars(owner)[name], vars(base)[name])
     assert not violations, f"{owner.__name__}.{name} vs {base.__name__}.{name}: " + "; ".join(violations)
+
+
+def test_verl_manager_builds_client_from_actor_handle():
+    """Colocate-async failed when the manager became an actor and lost get_client."""
+    handle = object()
+    config = OmegaConf.create({})
+    sync = LLMServerManager.build_client(handle, config)
+    omni_async = LLMServerManager.build_client(handle, config, client_cls=FullyAsyncLLMServerClient)
+    diffusion_async = LLMServerManager.build_client(
+        handle, config, client_cls=DiffusionWholeSampleRetryLLMServerClient, only_hybrid=True, request_timeout_s=12.5
+    )
+
+    assert not hasattr(LLMServerManager, "get_client")
+    assert isinstance(sync, LLMServerClient)
+    assert isinstance(omni_async, FullyAsyncLLMServerClient)
+    assert isinstance(diffusion_async, DiffusionWholeSampleRetryLLMServerClient)
+    assert diffusion_async.only_hybrid is True
+    assert diffusion_async.request_timeout_s == 12.5
+    for client in (sync, omni_async, diffusion_async):
+        assert client.config is config
+        assert client._load_balancer is handle
+
+
+@pytest.mark.parametrize(
+    "trainer_mode",
+    sorted(diffusion_v1.DIFFUSION_TRAINER_REGISTRY)
+    + sorted(mode for mode in TRAINER_REGISTRY if mode.startswith("omni_")),
+)
+def test_verl_resolves_data_actor_mode_and_batch_size(trainer_mode: str, monkeypatch):
+    """Exact mode comparisons sent omni_sync to the async loader with one prompt per batch."""
+    config = OmegaConf.create(
+        {
+            "trainer": {"v1": {"trainer_mode": trainer_mode, "sampler": {}}},
+            "data": {"train_batch_size": 8},
+            "algorithm": {},
+        }
+    )
+    if trainer_mode.startswith("omni_"):
+        actor_cls = create_omni_streaming_dataloader_actor_cls(config).__ray_metadata__.modified_class
+
+        def capture_verl_config(self, *, config, **kwargs):
+            self.config_at_init = deepcopy(config)
+
+        monkeypatch.setattr(StreamingDataloader, "__init__", capture_verl_config)
+        config = actor_cls(config=config, tokenizer=None, processor=None).config_at_init
+        assert f"omni_{config.trainer.v1.trainer_mode}" == trainer_mode
+
+    sync = trainer_mode in {"sync", "omni_sync"}
+    assert resolve_streaming_dataloader_cls(config) is (StreamingDataloader if sync else StreamingDataloaderAsync)
+    assert resolve_gen_batch_size(config) == (8 if sync else 1)

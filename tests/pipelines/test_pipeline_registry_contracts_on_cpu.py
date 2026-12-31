@@ -280,6 +280,71 @@ def test_online_diffusion_adapters_pair_with_vllm_rollout_registrations() -> Non
     assert not extra_rollout, f"Rollout adapters missing DiffusionModelBase registration: {extra_rollout}"
 
 
+_REFERENCE_OVERFLOW_CASES = (
+    ("BooguImagePipeline", "flow_grpo", 1, "single reference image"),
+    ("BooguImagePipeline", "diffusion_nft", 1, "single reference image"),
+    ("QwenImageEditPlusPipeline", "flow_grpo", 1, "exactly one condition image"),
+    ("QwenImage21Pipeline", "flow_grpo", 0, "text-to-image requests only"),
+)
+
+
+def test_registered_reference_image_caps_have_adapter_coverage() -> None:
+    """Qwen-Image 2.1 gained reference inputs beyond its NFT replay capacity."""
+    from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+
+    from verl_omni.pipelines.model_base import VllmOmniPipelineBase
+
+    registered = {
+        key
+        for key in VllmOmniPipelineBase._registry
+        if get_diffusion_model_metadata(key[0]).max_multimodal_image_inputs is not None
+    }
+    covered_here = {(arch, algo) for arch, algo, _, _ in _REFERENCE_OVERFLOW_CASES}
+    # PDMD inherits FlowGRPO's Ref2VA replay path, which shares the NFT block layout.
+    covered_by_pipeline_tests = {
+        ("MiniMaxH3Pipeline", "diffusion_nft"),
+        ("MiniMaxH3Pipeline", "flow_grpo"),
+        ("MiniMaxH3Pipeline", "pdmd"),
+        ("MiniMaxH3ImagePipeline", "diffusion_nft"),
+        ("MiniMaxH3ImagePipeline", "flow_grpo"),
+        ("QwenImage21Pipeline", "diffusion_nft"),
+    }
+    assert registered == covered_here | covered_by_pipeline_tests
+
+
+@pytest.mark.parametrize(("architecture", "algorithm", "slots", "error"), _REFERENCE_OVERFLOW_CASES)
+def test_rollout_rejects_reference_overflow_before_encoding(architecture, algorithm, slots, error):
+    """Single-reference and text-only adapters must enforce their own replay limits."""
+    from unittest.mock import Mock
+
+    import torch
+    from PIL import Image
+    from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    from verl_omni.pipelines.model_base import VllmOmniPipelineBase
+
+    pipeline = object.__new__(VllmOmniPipelineBase.get_class(architecture, algorithm))
+    torch.nn.Module.__init__(pipeline)
+    pipeline.encode_prompt = Mock()
+    pipeline.diffuse = Mock()
+    cap = get_diffusion_model_metadata(architecture).max_multimodal_image_inputs
+    assert cap is not None and cap >= slots
+    counts = [slots + 1]
+    if cap > slots + 1:
+        counts.append(cap)
+    for count in counts:
+        prompt = {"prompt_ids": [1], "multi_modal_data": {"image": [Image.new("RGB", (32, 32))] * count}}
+        sampling = OmniDiffusionSamplingParams(seed=1, height=32, width=32)
+        request = OmniDiffusionRequest(prompt=prompt, sampling_params=sampling, request_id="test")
+        with pytest.raises(ValueError, match=error):
+            pipeline.forward(DiffusionRequestBatch(requests=[request]))
+    pipeline.encode_prompt.assert_not_called()
+    pipeline.diffuse.assert_not_called()
+
+
 def test_runtime_registries_satisfy_stateless_and_io_spec_contracts() -> None:
     import verl_omni.pipelines  # noqa: F401
     from verl_omni.pipelines.model_base import (
