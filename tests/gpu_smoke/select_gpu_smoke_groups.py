@@ -146,6 +146,7 @@ BUCKET_RULES: tuple[tuple[str, str | tuple[str, ...]], ...] = (
     ("verl_omni/checkpoint_engine/__init__.py", GROUP_ORDER),
     ("verl_omni/experimental/**", GROUP_ORDER),
     ("verl_omni/models/__init__.py", GROUP_ORDER),
+    ("verl_omni/protocol/**", GROUP_ORDER),
     ("verl_omni/trainer/config/**", GROUP_ORDER),
     ("verl_omni/trainer/distillation/**", GROUP_ORDER),
     ("verl_omni/trainer/utils/**", GROUP_ORDER),
