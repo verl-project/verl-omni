@@ -352,6 +352,22 @@ def test_weighted_partition_assigns_unknown_id_to_a_single_shard(shell_runtime):
     assert sum(placements) == 1
 
 
+def test_weighted_partition_splits_odd_ids_by_weight(shell_runtime):
+    """Ids 3 and 7 split 7 to shard 0 and 3 to shard 1; id parity would keep both on shard 1."""
+    _, scripts, _, _ = shell_runtime
+    probe = _probe_script(scripts, "probe_odd_weights.sh", [3, 7])
+    assert _probe_shard_ids(shell_runtime, "fixture", probe, 0) == {7}
+    assert _probe_shard_ids(shell_runtime, "fixture", probe, 1) == {3}
+
+
+def test_weighted_partition_gives_unknown_id_the_median_weight(shell_runtime):
+    """With [0, 3, 99], 99 takes the median weight (375) and fills shard 0 while 0 and 3 fill shard 1."""
+    _, scripts, _, _ = shell_runtime
+    probe = _probe_script(scripts, "probe_median_weight.sh", [0, 3, 99])
+    assert _probe_shard_ids(shell_runtime, "fixture", probe, 0) == {99}
+    assert _probe_shard_ids(shell_runtime, "fixture", probe, 1) == {0, 3}
+
+
 @pytest.mark.parametrize("shard", ["-1", "2", "bad", "00"])
 def test_invalid_shard_never_cleans_or_launches_devices(shell_runtime, shard):
     """Reject malformed selection before any process cleanup can run."""

@@ -77,6 +77,8 @@ GROUP_PATTERNS = {
         "tests/utils/test_boogu_image_flops_counter.py",
         "tests/workers/test_fsdp_lora_collection_gpu.py",
         "tests/pipelines/test_minimax_h3_meta_output.py",
+        "verl_omni/pipelines/minimax_h3_diffusion_nft/**",
+        "verl_omni/pipelines/minimax_h3_flow_grpo/**",
         "verl_omni/models/transformers/qwen3_omni.py",
         "verl_omni/agent_loop/**",
         "verl_omni/reward_loop/**",

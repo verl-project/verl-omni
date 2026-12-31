@@ -156,6 +156,15 @@ def test_core_gpu_stack_files_select_the_ci_core_group():
         assert selector.select_group_names([path]) == ["ci-core"], path
 
 
+def test_minimax_h3_rollout_adapters_select_core_and_diffusion():
+    selector = _load_selector()
+    for path in (
+        "verl_omni/pipelines/minimax_h3_diffusion_nft/vllm_omni_rollout_adapter.py",
+        "verl_omni/pipelines/minimax_h3_flow_grpo/vllm_omni_rollout_adapter.py",
+    ):
+        assert selector.select_group_names([path]) == ["ci-core", "ci-e2e-diffusion"], path
+
+
 def test_omni_e2e_runner_forwards_trainer_args_to_every_run_test():
     # A run_test that drops the trainer args silently loses the configured
     # rendezvous port range, so every launched command must forward them.

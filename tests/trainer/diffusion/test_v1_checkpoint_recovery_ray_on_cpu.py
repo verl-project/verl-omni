@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Real TransferQueue recovery and named-media integration checks for L2 smoke."""
+"""Real TransferQueue recovery and named-media integration checks for the L1 CPU job."""
 
 import asyncio
 import json

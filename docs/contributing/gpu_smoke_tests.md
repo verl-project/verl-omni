@@ -249,6 +249,7 @@ example `verl_omni/utils/reward_score/pickscore_reward.py` and `imagebind.py` se
 | Changed paths | Selected group |
 |---|---|
 | `verl_omni/workers/**`, `verl_omni/agent_loop/**`, `verl_omni/reward_loop/**`, `tests/model_merger/test_boogu_image_*.py`, matching GPU tests | `ci-core` |
+| `verl_omni/pipelines/minimax_h3_diffusion_nft/**`, `verl_omni/pipelines/minimax_h3_flow_grpo/**` (the H3 offload-placeholder regression runs in core; `verl_omni/pipelines/**` still selects the diffusion lane too) | `ci-core` + `ci-e2e-diffusion` |
 | `verl_omni/model_merger/**`, `verl_omni/tools/agent_helper/**`, `verl_omni/tools/trajectory/**`, `verl_omni/tools/image_gen.py` (Boogu merger tests and the agent-loop tools run in core) | `ci-core` |
 | `verl_omni/utils/agentic/**` (agent-loop and omni trainer imports) | `ci-core` + `ci-e2e-omni` |
 | `verl_omni/trainer/omni/**`, `verl_omni/trainer/config/omni/**`, `tests/special_e2e/*omni*`, `verl_omni/pipelines/qwen3_omni/**`, `verl_omni/pipelines/minicpm/**`, omni e2e scripts | `ci-e2e-omni` |

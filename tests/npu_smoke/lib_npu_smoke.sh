@@ -3,6 +3,9 @@
 set -euo pipefail
 
 NPU_SMOKE_CALLER_SCRIPT="${BASH_SOURCE[1]:-}"
+if [[ -n "${NPU_SMOKE_CALLER_SCRIPT}" && "${NPU_SMOKE_CALLER_SCRIPT}" != /* ]]; then
+    NPU_SMOKE_CALLER_SCRIPT="$(cd "$(dirname "${NPU_SMOKE_CALLER_SCRIPT}")" && pwd)/$(basename "${NPU_SMOKE_CALLER_SCRIPT}")"
+fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_ROOT}"
@@ -95,8 +98,7 @@ declare -a TEST_RESULTS=()
 declare -a TEST_DURATIONS=()
 declare -a TEST_LOG_FILES=()
 
-# Measured seconds per test id from the green shard summaries.
-# Measured seconds per case id (green shard summaries); ids without a row use the median.
+# Measured seconds per test id from the green shard summaries; ids without a row use the median.
 declare -A NPU_SMOKE_TEST_WEIGHTS=(
     [0]=172 [3]=156 [4]=434 [5]=256 [6]=244 [7]=375 [11]=79 [12]=405 [13]=166 [14]=54
     [15]=109 [16]=37 [17]=417 [28]=173 [30]=38
