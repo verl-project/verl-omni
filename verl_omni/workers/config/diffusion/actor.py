@@ -301,6 +301,8 @@ class FSDPDiffusionActorConfig(DiffusionActorConfig):
     # Defer FSDP reduce-scatter until the last (micro-batch, timestep) backward.
     # Off by default: unsharded grads sit on GPU until that last backward.
     use_no_sync_for_gradient_accumulation: bool = False
+    # Derived from trainer.determinism.strict_actor for the actor role only.
+    strict_deterministic_algorithms: bool = False
 
     def __post_init__(self):
         """Validate diffusion FSDP actor configuration parameters."""

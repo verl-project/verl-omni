@@ -741,6 +741,7 @@ trainer:
     _target_: verl_omni.trainer.config.DeterminismConfig
     enable: false
     seed: null
+    strict_actor: false
   total_epochs: 30
   total_training_steps: null
   project_name: verl_examples
@@ -885,7 +886,7 @@ skip:
     steps: []
     action: cache
 omni_skip:
-  _target_: verl_omni.utils.skip.OmniSkipConfig
+  _target_: verl_omni.trainer.utils.skip.OmniSkipConfig
   reward:
     enable: false
     dump_dir: ~/.verl/stage_dump

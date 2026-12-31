@@ -19,7 +19,7 @@ import torch
 from omegaconf import OmegaConf
 from verl import DataProto
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_manager import MultiAudioRewardManager, MultiVisualRewardManager
 from verl_omni.utils.reward_score.scorers import squim as squim_module
 

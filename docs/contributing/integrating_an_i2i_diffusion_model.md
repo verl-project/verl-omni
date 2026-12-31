@@ -296,7 +296,7 @@ Subclass the upstream vLLM-Omni I2I pipeline and register the same
 architecture/algorithm pair:
 
 ```python
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 
 @VllmOmniPipelineBase.register("MyEditPipeline", algorithm="flow_grpo")

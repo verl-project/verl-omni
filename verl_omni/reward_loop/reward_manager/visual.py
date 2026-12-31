@@ -22,7 +22,7 @@ from verl import DataProto
 from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase
 from verl.experimental.reward_loop.reward_score import default_compute_score as _upstream_default_compute_score
 
-from verl_omni.pipelines.rollout_media import PRIMARY_ARTIFACT, ArtifactContractError
+from verl_omni.protocol.rollout_media import PRIMARY_ARTIFACT, ArtifactContractError
 from verl_omni.utils.reward_score import default_compute_score_image
 from verl_omni.workers.config.reward import DEPRECATED_VISUAL_MANAGER_MESSAGE
 

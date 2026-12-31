@@ -24,8 +24,8 @@ from vllm_omni.outputs import OmniRequestOutput
 
 from verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter import MiniMaxH3DiffusionNFTPipeline
 from verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter import MiniMaxH3PipelineWithLogProb
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 def _make_h3_rollout_output(
@@ -227,7 +227,7 @@ def test_rewards_reject_undeclared_channels_first_input():
 def test_named_video_is_exported_to_real_mp4(monkeypatch):
     import shutil
 
-    from verl_omni.utils.tracking import wrap_val_samples_for_wandb
+    from verl_omni.utils.logger.tracking import wrap_val_samples_for_wandb
 
     preview = _generate(monkeypatch).artifacts["video_preview"]
     wrapped, temp, media = wrap_val_samples_for_wandb([("prompt", preview, 0.5)])
@@ -255,7 +255,7 @@ def test_dump_consumes_adapter_normalized_preview(layout, shape, monkeypatch, tm
         seen.append(tuple(output.data.shape))
         open(path, "wb").close()
 
-    monkeypatch.setattr(trainer, "_export_video", export)
+    monkeypatch.setattr(trainer, "export_video", export)
     trainer.BaseRayDiffusionTrainer._dump_generations(
         SimpleNamespace(global_steps=1),
         inputs=["a", "b"],

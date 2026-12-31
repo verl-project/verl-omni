@@ -31,8 +31,8 @@ from verl.utils import hf_tokenizer
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.misc.fs import copy_to_local
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError
-from verl_omni.utils.asyncio_utils import await_owned, settle_owned
+from verl_omni.protocol.rollout_media import ArtifactContractError
+from verl_omni.utils.misc.asyncio_utils import await_owned, settle_owned
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.utils.reward_score.scorers.registry import import_from_spec
 from verl_omni.workers.config.reward import RewardModelSpec, is_engine_backend

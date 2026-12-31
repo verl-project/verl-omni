@@ -195,7 +195,7 @@ actor_rollout_ref:
   When `true`, skip the DiT policy-gradient update and do not build the DiT training engine.
   Weight sync then exports only `text_encoder.*`, so `actor_rollout_ref.rollout.load_format` must be
   non-dummy (for example `safetensors`) and the rollout must load pretrained DiT weights itself.
-- `actor_rollout_ref.model.attn_backend`: Diffusers attention backend. One of `native`, `_native_npu`, `flash_varlen_hub`, `_flash_3_varlen_hub`. Must stay consistent with `rollout.rollout_attn_backend`.
+- `actor_rollout_ref.model.attn_backend`: Diffusers attention backend. One of `native`, `_native_cudnn`, `_native_npu`, `flash_varlen_hub`, `_flash_3_varlen_hub`. Must stay consistent with `rollout.rollout_attn_backend`.
 - `actor_rollout_ref.model.use_regional_compile`: Compile repeated Diffusers transformer blocks before FSDP2 sharding. This currently requires `actor_rollout_ref.actor.strategy=fsdp2` and `actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=1`.
 - `actor_rollout_ref.model.regional_compile_options`: Keyword arguments forwarded to Diffusers `compile_repeated_blocks` and then to `torch.compile`. By default, `fullgraph=False` permits eager boundaries around code that cannot be compiled, while `dynamic=True` supports input-dependent shapes. Other `torch.compile` keyword arguments can also be supplied after validation for the target workload.
 - `actor_rollout_ref.model.lora_rank`: LoRA rank; `> 0` enables LoRA.
@@ -213,7 +213,7 @@ actor_rollout_ref:
 #### LoRA config resolution
 
 The trainer and the VeOmni diffusion engine use the `LoRASettings` returned
-by `verl_omni.utils.config.resolve_lora_config` to decide whether to enable LoRA.
+by `verl_omni.utils.misc.config.resolve_lora_config` to decide whether to enable LoRA.
 
 - Set the rank with `actor_rollout_ref.model.lora_rank`. A positive nested
   `model.lora.rank` raises a `ValueError` unless `lora_rank` has the same value.
@@ -296,9 +296,10 @@ actor_rollout_ref:
 
 #### Projected distribution matching distillation (PDMD)
 
-PDMD requires a separately installed model adapter. Set `actor_rollout_ref.model.external_lib`
-to the Python module that registers the adapter for your architecture and `pdmd`.
-The MiniMax H3 adapter and training recipe are a separate integration.
+The [MiniMax H3 recipe](pdmd_trainer.md) uses the built-in PDMD adapter to train
+a four- or eight-step text-to-video-with-audio student. For other architectures,
+set `actor_rollout_ref.model.external_lib` to the Python module that registers
+your adapter for `pdmd`.
 
 Use the synchronous V1 trainer with `algorithm.trainer_type=distillation`. Set `algorithm.distillation_method`,
 `actor_rollout_ref.model.algorithm` and `actor_rollout_ref.actor.diffusion_loss.loss_mode`
@@ -477,7 +478,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.algo.noise_level`: Magnitude of SDE noise inside the active window (larger → more diversity, often lower quality).
 - `actor_rollout_ref.rollout.algo.sde_type`: SDE variant: `sde` or `cps`.
 - `actor_rollout_ref.rollout.algo.sde_window_size`: Active SDE window length in denoising steps; `null` = all steps.
-- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` envelope for random window-start sampling; `null` = entire trajectory. Keep `end` below `num_inference_steps` so the final denoising step is not a training timestep; with `sde_type=cps` that step adds no noise, so a window reaching it, or a set `sde_window_size` with no range, is rejected.
+- `actor_rollout_ref.rollout.algo.sde_window_range`: `[start, end)` bounds for random window starts. The default `null` covers the entire trajectory. With `sde_type=cps` and a fixed window size, end the window before the final step because that step adds no noise. [MiniMax H3 PDMD](pdmd_trainer.md) replays the full `[0, num_inference_steps)` window, including the clean endpoint, with `sde_window_size=num_inference_steps`, `noise_level=0` and `calculate_log_probs=false`.
 - `actor_rollout_ref.rollout.algo.sample_strategy`: MixGRPO sliding-window scheduler: `random` (fresh window each step) or `progressive` (advance by `sde_window_size` every `iters_per_group` iterations).
 - `actor_rollout_ref.rollout.algo.iters_per_group`: Training iterations spent at each progressive window position (must be `> 0` when `sample_strategy=progressive`).
 - `actor_rollout_ref.rollout.algo.sde_window_seed`: Base seed for random window draws (`sample_strategy=random`).
@@ -507,7 +508,7 @@ actor_rollout_ref:
 - `actor_rollout_ref.rollout.n`: Samples per prompt (FlowGRPO group size; usually `> 1`).
 - `actor_rollout_ref.rollout.seed`: Base seed for deterministic training rollout RNG. Per-step base is `seed + global_step - 1`; `null` disables seeding.
 - `actor_rollout_ref.rollout.seed_group_size`: Samples of a prompt that share one `initial_seed` (default `null`: ungrouped). Must be at least 2 and divide `rollout.n`. Needs V1 `sync`, `trainer.v1.sampler.drop_incomplete_groups=true`, and `uses_seed_groups = True` on the loss and the rollout pipeline.
-- `actor_rollout_ref.rollout.rollout_attn_backend`: vLLM-Omni diffusion attention backend. One of `FLASH_ATTN`, `FLASH_ATTN_HUB`, `FLASH_ATTN_3_HUB`, `TORCH_SDPA`. Must match `model.attn_backend` (default `FLASH_ATTN_3_HUB` ↔ `_flash_3_varlen_hub`).
+- `actor_rollout_ref.rollout.rollout_attn_backend`: vLLM-Omni diffusion attention backend. One of `FLASH_ATTN`, `FLASH_ATTN_HUB`, `FLASH_ATTN_3_HUB`, `TORCH_SDPA`, `CUDNN_ATTN`. Must match `model.attn_backend` (default `FLASH_ATTN_3_HUB` ↔ `_flash_3_varlen_hub`).
 - `actor_rollout_ref.rollout.step_execution`: When `true`, run the registered pipeline in step-execution (continuous / stepwise batching) mode. See {doc}`../start/rollout_batching`.
 - `actor_rollout_ref.rollout.max_num_seqs`: Max concurrent sequences in the engine; also the request-level batching capacity knob.
 - `actor_rollout_ref.rollout.gpu_memory_utilization`: Fraction of GPU memory for the vLLM-Omni cache.

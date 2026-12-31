@@ -45,10 +45,10 @@ from verl_omni.pipelines.request_batch import (
     sample_per_sample_sde_windows,
     split_diffusion_output_by_request,
 )
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
-from verl_omni.pipelines.utils import seeded_or_entropy_generator
 from verl_omni.pipelines.wan22_dance_grpo.common import seed_from_prompt_ids
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.workers.utils.diffusion import seeded_or_entropy_generator
 
 from .scheduler import RolloutState, TrajectoryScheduler
 from .specs import (

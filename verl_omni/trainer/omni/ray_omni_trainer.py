@@ -49,15 +49,15 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_throughput_metrics_diffusion,
     compute_timing_metrics_diffusion,
 )
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import NoOpCheckpointManager
 from verl_omni.trainer.omni.omni_algos import (
     get_omni_loss_fn,
 )
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.trainer.utils.checkpoint import NoOpCheckpointManager
 from verl_omni.utils.dataset.offline_mllm_dpo_dataset import get_batch_modality
-from verl_omni.utils.metrics_utils import GroupedMetricMean
-from verl_omni.utils.net_utils import worker_group_port_ranges
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.misc.config import resolve_lora_config
+from verl_omni.utils.misc.metrics_utils import GroupedMetricMean
 from verl_omni.workers.config import OmniModelConfig
 
 sys_logger = logging.getLogger(__name__)

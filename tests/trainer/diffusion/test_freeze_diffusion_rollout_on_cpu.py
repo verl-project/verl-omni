@@ -20,7 +20,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 from verl_omni.trainer import main_diffusion
-from verl_omni.utils.config import validate_config
+from verl_omni.utils.misc.config import validate_config
 from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
 
 _DUMMY_ROLLOUT_MATCH = "non-dummy format"

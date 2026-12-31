@@ -36,10 +36,10 @@ from verl_omni.pipelines.diffusion_rollout_output import (
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.request_batch import requested_outputs_for_batch, split_diffusion_output_by_request
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
 from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 from verl_omni.pipelines.wan22_dance_grpo.common import seed_from_prompt_ids
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 from .common import predict_original_sample, sd3_time_shift, select_dance_grpo_transitions
 

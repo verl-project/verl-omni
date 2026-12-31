@@ -42,7 +42,7 @@ from verl.utils.distributed.device import get_device_name, get_torch_device, is_
 from verl.utils.distributed.distributed import initialize_global_process_group_ray
 from verl.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2, fsdp2_load_full_state_dict
 
-from verl_omni.utils.asyncio_utils import await_owned
+from verl_omni.utils.misc.asyncio_utils import await_owned
 from verl_omni.utils.reward_score.image_preference_utils import clip_feature_tensor
 from verl_omni.workers.config.reward import NativeRewardModelConfig
 
