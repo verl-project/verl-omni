@@ -31,9 +31,9 @@ from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionT
 from verl_omni.utils.logger import tracking
 
 
-def _dump_image_previews(tmp_path, version, latents, previews, max_samples=None):
+def _dump_image_previews(tmp_path, latents, previews, max_samples=None):
     context = SimpleNamespace(global_steps=5)
-    dump = v0.BaseRayDiffusionTrainer._dump_generations if version == 0 else V1._dump_generations
+    dump = V1._dump_generations
     with ThreadPoolExecutor(max_workers=1) as executor:
         context._dump_executor = executor
         context._dump_futures = []
@@ -55,18 +55,17 @@ def _dump_image_previews(tmp_path, version, latents, previews, max_samples=None)
     return [json.loads(line) for line in (tmp_path / "5.jsonl").read_text().splitlines()]
 
 
-@pytest.mark.parametrize("version", [0, 1])
 @pytest.mark.parametrize("latent_shape", [(2, 16), (2, 16, 2, 2)])
 @pytest.mark.parametrize("max_samples", [None, 1])
 @pytest.mark.parametrize("channels", [1, 3, 4])
-def test_latent_primary_dumps_decoded_image_previews(tmp_path, version, latent_shape, max_samples, channels):
+def test_latent_primary_dumps_decoded_image_previews(tmp_path, latent_shape, max_samples, channels):
     latents = torch.randn(latent_shape, dtype=torch.bfloat16)
     before = latents.clone()
     previews = [
         MediaArtifact(MediaSpec("image", "decoded", "CHW"), torch.full((channels, 4, 5), 37, dtype=torch.uint8)),
         MediaArtifact(MediaSpec("image", "decoded", "HWC"), torch.full((2, 3, channels), 211, dtype=torch.uint8)),
     ]
-    rows = _dump_image_previews(tmp_path, version, latents, previews, max_samples)
+    rows = _dump_image_previews(tmp_path, latents, previews, max_samples)
     assert len(rows) == (2 if max_samples is None else max_samples)
     for row, size, value in zip(rows, [(5, 4), (3, 2)], [37, 211], strict=False):
         with Image.open(row["output"]) as image:
@@ -75,8 +74,7 @@ def test_latent_primary_dumps_decoded_image_previews(tmp_path, version, latent_s
     torch.testing.assert_close(latents, before)
 
 
-@pytest.mark.parametrize("version", [0, 1])
-def test_image_conversion_failure_is_recorded_per_sample(monkeypatch, tmp_path, version):
+def test_image_conversion_failure_is_recorded_per_sample(monkeypatch, tmp_path):
     original_numpy = torch.Tensor.numpy
     calls = 0
 
@@ -91,15 +89,14 @@ def test_image_conversion_failure_is_recorded_per_sample(monkeypatch, tmp_path, 
     previews = [
         MediaArtifact(MediaSpec("image", "decoded", "CHW"), torch.zeros(3, 2, 2, dtype=torch.uint8)) for _ in range(2)
     ]
-    rows = _dump_image_previews(tmp_path, version, None, previews)
+    rows = _dump_image_previews(tmp_path, None, previews)
     assert rows[0]["output"] is None
     assert rows[0]["image_export_error"] == "RuntimeError: simulated image conversion failure"
     assert Path(rows[1]["output"]).is_file()
     assert rows[1]["image_export_error"] is None
 
 
-@pytest.mark.parametrize("version", [0, 1])
-def test_latent_primary_dumps_declared_preview_without_axis_guessing(monkeypatch, tmp_path, version):
+def test_latent_primary_dumps_declared_preview_without_axis_guessing(monkeypatch, tmp_path):
     preview = MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=12), torch.zeros(3, 4, 2, 5, dtype=torch.uint8))
     latents = torch.randn(2, 16, 2, 2, 2, dtype=torch.bfloat16)
     before = latents.clone()
@@ -122,17 +119,14 @@ def test_latent_primary_dumps_declared_preview_without_axis_guessing(monkeypatch
         previews=[preview, preview],
     )
     context = SimpleNamespace(global_steps=5)
-    if version == 0:
-        v0.BaseRayDiffusionTrainer._dump_generations(context, **args)
-    else:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            context._dump_executor = executor
-            context._dump_futures = []
-            context._drain_dump_futures = lambda: None
-            V1._dump_generations(context, **args)
-            for future, step in context._dump_futures:
-                future.result()
-                assert step == 5
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        context._dump_executor = executor
+        context._dump_futures = []
+        context._drain_dump_futures = lambda: None
+        V1._dump_generations(context, **args)
+        for future, step in context._dump_futures:
+            future.result()
+            assert step == 5
     assert len(captured) == 1
     assert captured[0].data.shape == (3, 4, 2, 5)  # T=3, C=4 is not CTHW
     assert captured[0].spec.fps == 12
@@ -191,17 +185,15 @@ def test_tracking_explicit_layout_bypasses_legacy_normalizer(monkeypatch):
     torch.testing.assert_close(frames.permute(0, 3, 1, 2), canonical)
 
 
-@pytest.mark.parametrize("version", [0, 1])
-def test_intentionally_absent_preview_skips_dump_without_using_latents(tmp_path, version):
+def test_intentionally_absent_preview_skips_dump_without_using_latents(tmp_path):
     context = SimpleNamespace(global_steps=1, _dump_executor=Mock())
-    dump = v0.BaseRayDiffusionTrainer._dump_generations if version == 0 else V1._dump_generations
+    dump = V1._dump_generations
     dump(context, ["one"], torch.zeros(1, 16, 2, 2), [None], [1], {}, str(tmp_path), previews=[None])
     context._dump_executor.submit.assert_not_called()
     assert not (tmp_path / "1.jsonl").exists()
 
 
-@pytest.mark.parametrize("version", [0, 1])
-def test_intentionally_absent_previews_skip_validation_logging(monkeypatch, version):
+def test_intentionally_absent_previews_skip_validation_logging(monkeypatch):
     context = SimpleNamespace(
         global_steps=1,
         config=OmegaConf.create({"trainer": {"logger": ["wandb"], "log_val_generations": 2}}),
@@ -215,7 +207,7 @@ def test_intentionally_absent_previews_skip_validation_logging(monkeypatch, vers
     monkeypatch.setattr(tracking, "wrap_val_samples_for_wandb", wrapper)
     monkeypatch.setattr(tracking, "log_wandb_media", media_logger)
     monkeypatch.setattr(v0, "_validate_generation_outputs", validate_outputs)
-    log = v0.BaseRayDiffusionTrainer._maybe_log_val_generations if version == 0 else V1._maybe_log_val_generations
+    log = V1._maybe_log_val_generations
     latents = torch.zeros(2, 16, 2, 2, dtype=torch.bfloat16)
 
     log(context, ["one", "two"], latents, [1, 2], previews=[None, None])
@@ -227,8 +219,7 @@ def test_intentionally_absent_previews_skip_validation_logging(monkeypatch, vers
     validate_outputs.assert_not_called()
 
 
-@pytest.mark.parametrize("version", [0, 1])
-def test_partially_absent_previews_still_fail_validation_logging(monkeypatch, version):
+def test_partially_absent_previews_still_fail_validation_logging(monkeypatch):
     context = SimpleNamespace(
         global_steps=1,
         config=OmegaConf.create({"trainer": {"logger": ["wandb"], "log_val_generations": 2}}),
@@ -237,7 +228,7 @@ def test_partially_absent_previews_still_fail_validation_logging(monkeypatch, ve
     encoder = Mock()
     monkeypatch.setattr(tracking, "export_video", encoder)
     preview = MediaArtifact(MediaSpec("image", "decoded", "CHW"), torch.zeros(3, 2, 2, dtype=torch.uint8))
-    log = v0.BaseRayDiffusionTrainer._maybe_log_val_generations if version == 0 else V1._maybe_log_val_generations
+    log = V1._maybe_log_val_generations
 
     with pytest.raises(ValueError, match="Preview sample=1 is missing"):
         log(context, ["one", "two"], torch.zeros(2, 16, 2, 2), [1, 2], previews=[preview, None])
@@ -246,13 +237,12 @@ def test_partially_absent_previews_still_fail_validation_logging(monkeypatch, ve
     context.validation_generations_logger.log.assert_not_called()
 
 
-@pytest.mark.parametrize("version", [0, 1])
 @pytest.mark.parametrize("invalid_audio", [torch.zeros(1, 2, 8), torch.zeros(1, 8)])
-def test_capped_dump_validates_audio_for_unretained_rows(monkeypatch, tmp_path, version, invalid_audio):
+def test_capped_dump_validates_audio_for_unretained_rows(monkeypatch, tmp_path, invalid_audio):
     context = SimpleNamespace(global_steps=1, _dump_executor=Mock())
     encoder = Mock()
     monkeypatch.setattr(v0, "export_video", encoder)
-    dump = v0.BaseRayDiffusionTrainer._dump_generations if version == 0 else V1._dump_generations
+    dump = V1._dump_generations
     sample_rates = [32000, 32000 if invalid_audio.ndim == 3 else 0]
     with pytest.raises(ValueError, match="audio"):
         dump(
@@ -273,10 +263,9 @@ def test_capped_dump_validates_audio_for_unretained_rows(monkeypatch, tmp_path, 
     assert not (tmp_path / "1").exists()
 
 
-@pytest.mark.parametrize("version", [0, 1])
-def test_invalid_audio_fails_before_dump_io(tmp_path, version):
+def test_invalid_audio_fails_before_dump_io(tmp_path):
     context = SimpleNamespace(global_steps=1, _dump_executor=Mock())
-    dump = v0.BaseRayDiffusionTrainer._dump_generations if version == 0 else V1._dump_generations
+    dump = V1._dump_generations
     with pytest.raises(ValueError, match="expected layout=CT"):
         dump(
             context,
@@ -337,8 +326,7 @@ def test_v1_dump_queue_is_bounded_and_does_not_retain_full_batch_storage(tmp_pat
     assert context._dump_futures == []
 
 
-@pytest.mark.parametrize("version", [0, 1])
-def test_mixed_preview_shapes_do_not_abort_the_dump(monkeypatch, tmp_path, version):
+def test_mixed_preview_shapes_do_not_abort_the_dump(monkeypatch, tmp_path):
     """Media export is best-effort; differing preview shapes must be recorded, not raised."""
     captured = []
 
@@ -362,16 +350,13 @@ def test_mixed_preview_shapes_do_not_abort_the_dump(monkeypatch, tmp_path, versi
         previews=previews,
     )
     context = SimpleNamespace(global_steps=5)
-    if version == 0:
-        v0.BaseRayDiffusionTrainer._dump_generations(context, **args)
-    else:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            context._dump_executor = executor
-            context._dump_futures = []
-            context._drain_dump_futures = lambda: None
-            V1._dump_generations(context, **args)
-            for future, _ in context._dump_futures:
-                future.result()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        context._dump_executor = executor
+        context._dump_futures = []
+        context._drain_dump_futures = lambda: None
+        V1._dump_generations(context, **args)
+        for future, _ in context._dump_futures:
+            future.result()
 
     assert len(captured) == 2
     assert [item.data.shape for item in captured] == [(3, 3, 4, 5), (2, 3, 2, 2)]

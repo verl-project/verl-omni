@@ -26,9 +26,8 @@ from test_artifact_preview_dump_on_cpu import _dump_image_previews
 from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
 
 
-@pytest.mark.parametrize("version", [0, 1])
 @pytest.mark.parametrize("latent_shape", [(2, 16), (2, 16, 2, 2)])
-def test_npu_latent_primary_exports_image_previews(tmp_path, version, latent_shape):
+def test_npu_latent_primary_exports_image_previews(tmp_path, latent_shape):
     """Dump decoded previews without replacing or mutating the primary NPU latents."""
     import torch_npu  # noqa: F401
 
@@ -41,7 +40,7 @@ def test_npu_latent_primary_exports_image_previews(tmp_path, version, latent_sha
             MediaSpec("image", "decoded", "HWC"), torch.full((2, 3, 3), 211, dtype=torch.uint8, device="npu")
         ),
     ]
-    rows = _dump_image_previews(tmp_path, version, latents, previews)
+    rows = _dump_image_previews(tmp_path, latents, previews)
     assert len(rows) == 2
     for row, size, value in zip(rows, [(5, 4), (3, 2)], [37, 211], strict=True):
         with Image.open(row["output"]) as image:

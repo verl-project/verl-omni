@@ -25,11 +25,7 @@ from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.protocol.rollout_media import ARTIFACT_CONTEXT, ARTIFACT_SPECS, PREVIEW_ARTIFACT, PRIMARY_ARTIFACT
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_METADATA_FIELDS
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
-    DirectPreferenceRayTrainer,
-    PolicyGradientRayTrainer,
-    _to_diffusion_worker_tensordict,
-)
+from verl_omni.trainer.diffusion.ray_diffusion_trainer import _to_diffusion_worker_tensordict
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
@@ -150,30 +146,6 @@ def test_worker_projection_rejects_a_meta_info_key_that_collides_with_a_batch_fi
     driver_batch.meta_info["sample_id"] = "sample-0"
     with pytest.raises(AssertionError):
         _to_diffusion_worker_tensordict(driver_batch)
-
-
-@pytest.mark.parametrize(
-    ("trainer_cls", "method_name", "worker_attr", "remote_method"),
-    [
-        (PolicyGradientRayTrainer, "_compute_old_log_prob", "actor_rollout_wg", "infer_actor_batch"),
-        (PolicyGradientRayTrainer, "_compute_ref_log_prob", "ref_policy_wg", "infer_ref_batch"),
-        (PolicyGradientRayTrainer, "_update_actor", "actor_rollout_wg", "update_actor"),
-        (DirectPreferenceRayTrainer, "_compute_ref_noise_pred", "ref_policy_wg", "infer_ref_batch"),
-        (DirectPreferenceRayTrainer, "_update_actor", "actor_rollout_wg", "update_actor"),
-    ],
-)
-def test_v0_diffusion_worker_hops_exclude_responses(trainer_cls, method_name, worker_attr, remote_method):
-    trainer = trainer_cls.__new__(trainer_cls)
-    trainer.config = _make_config()
-    trainer.ref_in_actor = False
-    trainer.actor_rollout_wg, trainer.ref_policy_wg = _make_worker_groups()
-    driver_batch = _make_batch()
-
-    getattr(trainer, method_name)(driver_batch)
-
-    worker = getattr(trainer, worker_attr)
-    sent_batch = getattr(worker, remote_method).call_args.args[0]
-    _assert_worker_projection(sent_batch, driver_batch)
 
 
 def test_teacher_manager_hop_excludes_responses():

@@ -111,9 +111,9 @@ def _load_entrypoint(monkeypatch, filename):
     return module
 
 
-@pytest.mark.parametrize("entrypoint", ["v1", "v0", "omni"])
+@pytest.mark.parametrize("entrypoint", ["v1", "omni"])
 def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
-    filenames = {"v1": "main_diffusion_v1.py", "v0": "main_diffusion.py", "omni": "main_omni.py"}
+    filenames = {"v1": "main_diffusion_v1.py", "omni": "main_omni.py"}
     module = _load_entrypoint(monkeypatch, filenames[entrypoint])
     events = []
 
@@ -153,30 +153,16 @@ def test_entrypoint_prepares_determinism_before_launch(monkeypatch, entrypoint):
 
     monkeypatch.setattr(module.ray, "is_initialized", lambda: events.append("ray_init") or True)
     monkeypatch.setattr(module.ray, "get", lambda value: events.append("ray_get"))
-    if entrypoint == "v1":
-        config = OmegaConf.create(
-            {
-                "actor_rollout_ref": {"actor": {}, "ref": {}},
-                "critic": {},
-                "global_profiler": {"tool": "console", "steps": None},
-                "transfer_queue": {"enable": False},
-                "ray_kwargs": {"ray_init": {}},
-            }
-        )
-        module.run_diffusion_v1(config, task_runner_class=Runner)
-    else:
-        config = OmegaConf.create(
-            {
-                "actor_rollout_ref": {"actor": {}, "ref": {}},
-                "critic": {},
-                "algorithm": {"sample_source": "online", "trainer_type": "policy_gradient"},
-                "reward": {"reward_model": {"enable": False, "rollout": {"full_determinism": False, "seed": 42}}},
-                "trainer": {"resume_mode": "disable"},
-                "ray_kwargs": {"ray_init": {}},
-            }
-        )
-        with pytest.warns(DeprecationWarning):
-            module.run_diffusion(config, task_runner_class=Runner)
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"actor": {}, "ref": {}},
+            "critic": {},
+            "global_profiler": {"tool": "console", "steps": None},
+            "transfer_queue": {"enable": False},
+            "ray_kwargs": {"ray_init": {}},
+        }
+    )
+    module.run_diffusion_v1(config, task_runner_class=Runner)
 
     assert events[:3] == ["determinism", "ray_init", "runner"]
 
@@ -265,19 +251,14 @@ def test_v1_entrypoint_rejects_null_runtime_env(monkeypatch):
         _run_v1_for_ray_init(monkeypatch, config)
 
 
-@pytest.mark.parametrize("entrypoint", ["v1", "v0"])
-def test_diffusion_entrypoints_reject_initialized_ray_when_policy_is_enabled(monkeypatch, entrypoint):
-    filenames = {"v1": "main_diffusion_v1.py", "v0": "main_diffusion.py"}
-    module = _load_entrypoint(monkeypatch, filenames[entrypoint])
+def test_diffusion_entrypoint_rejects_initialized_ray_when_policy_is_enabled(monkeypatch):
+    module = _load_entrypoint(monkeypatch, "main_diffusion_v1.py")
     config = _v1_runtime_env_config({"OMP_NUM_THREADS": "2"})
     monkeypatch.setattr(module.ray, "is_initialized", lambda: True)
     monkeypatch.setattr(module.ray, "init", lambda **kwargs: pytest.fail("ray.init must not run"))
 
     with pytest.raises(ValueError, match="already initialized"):
-        if entrypoint == "v1":
-            module.run_diffusion_v1(config, task_runner_class=object)
-        else:
-            module.run_diffusion(config, task_runner_class=object)
+        module.run_diffusion_v1(config, task_runner_class=object)
 
 
 def test_omni_launch_rejects_initialized_ray_when_policy_is_enabled(monkeypatch):
