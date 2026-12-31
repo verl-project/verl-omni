@@ -222,6 +222,7 @@ def test_worker_family_configs_and_rpc_surfaces_select_their_e2e_smoke():
         ("verl_omni/utils/reward_score/other_reward.py", ["ci-core", "ci-e2e-omni", "ci-e2e-diffusion"]),
         ("verl_omni/trainer/x.py", ["ci-core", "ci-e2e-omni", "ci-e2e-diffusion"]),
         ("verl_omni/trainer/config/x.yaml", ["ci-core", "ci-e2e-omni", "ci-e2e-diffusion"]),
+        ("verl_omni/protocol/rollout_media.py", ["ci-core", "ci-e2e-omni", "ci-e2e-diffusion"]),
         ("verl_omni/version/x.py", []),
         ("verl_omni/pipelines/cosmos3/x.py", ["ci-e2e-diffusion"]),
     ],
