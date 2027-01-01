@@ -211,7 +211,12 @@ def validate_positive_fps(fps: object) -> float:
     raw_fps = fps
     seen: set[int] = set()
     while isinstance(fps, np.ndarray):
-        if isinstance(fps, np.ma.MaskedArray) or fps.dtype == np.bool_ or fps.size != 1 or id(fps) in seen:
+        if (
+            isinstance(fps, np.ma.MaskedArray)
+            or fps.dtype.kind not in ("i", "u", "f", "U", "O")
+            or fps.size != 1
+            or id(fps) in seen
+        ):
             raise ValueError(f"Video reward fps must be finite and positive, got {_format_fps(raw_fps)}.")
         seen.add(id(fps))
         fps = fps.item()
@@ -226,7 +231,7 @@ def validate_positive_fps(fps: object) -> float:
             raise ValueError(f"Video reward fps must be finite and positive, got {_format_fps(raw_fps)}.") from exc
         if not valid_tensor:
             raise ValueError(f"Video reward fps must be finite and positive, got {_format_fps(raw_fps)}.")
-    if isinstance(fps, bool | np.bool_ | complex | np.complexfloating):
+    if isinstance(fps, bool | np.bool_ | np.timedelta64 | np.datetime64) or not isinstance(fps, Real | str):
         raise ValueError(f"Video reward fps must be finite and positive, got {_format_fps(raw_fps)}.")
     try:
         numeric_fps = float(fps)
@@ -235,6 +240,16 @@ def validate_positive_fps(fps: object) -> float:
     if not math.isfinite(numeric_fps) or numeric_fps <= 0:
         raise ValueError(f"Video reward fps must be finite and positive, got {_format_fps(raw_fps)}.")
     return numeric_fps
+
+
+def _require_legacy_video_media_kind(extra_info: dict) -> None:
+    from verl_omni.protocol.rollout_media import ArtifactContractError
+
+    media_kind = extra_info.get("media_kind")
+    if isinstance(media_kind, np.ndarray) and not isinstance(media_kind, np.ma.MaskedArray) and media_kind.ndim == 0:
+        media_kind = media_kind.item()
+    if media_kind is not None and (not isinstance(media_kind, str) or media_kind != "video"):
+        raise ArtifactContractError(f"Video reward requires media_kind='video', got {_format_fps(media_kind)}")
 
 
 def resolve_video_reward_tensor(
@@ -254,14 +269,15 @@ def resolve_video_reward_tensor(
                 modality="video",
                 representation="decoded",
             )
-            artifact_fps = artifact.spec.fps
             try:
-                resolved_fps = validate_positive_fps(artifact_fps)
-            except ValueError as exc:
+                resolved_fps = float(artifact.spec.fps)
+            except OverflowError as exc:
                 raise ArtifactContractError(
-                    f"Video reward fps='auto' requires positive preview FPS, got {_format_fps(artifact_fps)}"
+                    f"Video reward fps='auto' requires float-representable preview FPS, "
+                    f"got {_format_fps(artifact.spec.fps)}"
                 ) from exc
             return visual_reward_frames(solution_image, extra_info), resolved_fps
+        _require_legacy_video_media_kind(extra_info)
         fallback_fps = extra_info.get("fps")
         try:
             resolved_fps = validate_positive_fps(fallback_fps)
@@ -274,6 +290,7 @@ def resolve_video_reward_tensor(
 
     numeric_fps = validate_positive_fps(fps)
     if artifacts is None:
+        _require_legacy_video_media_kind(extra_info)
         return solution_image, numeric_fps
 
     artifact = select_artifact(
