@@ -24,7 +24,9 @@ import logging
 import os
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 import ray
@@ -47,6 +49,12 @@ from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManag
 from verl_omni.trainer.utils.skip.manager import upstream_skip_config
 from verl_omni.utils.dataset.rl_dataset import create_rl_dataset, create_rl_sampler, get_collate_fn
 from verl_omni.utils.distributed.determinism import determinism_generator
+from verl_omni.utils.distributed.tq_publication import (
+    TAG_PUBLICATION_ATTEMPT_ID,
+    TAG_PUBLICATION_EXPECTED_COUNT,
+    validate_committed_group,
+    validate_publication_version,
+)
 from verl_omni.workers.config.reward import named_streaming_enabled
 from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEOUT_S
 
@@ -71,6 +79,98 @@ def resolve_watermark_batches(mode_config, default: float = 2) -> float:
 
 class _DiffusionDataloaderMixin:
     """Dataset, prompt dispatch and manager defaults shared by the sync and async diffusion actors."""
+
+    def _init_replay_state(self, **kwargs) -> None:
+        super()._init_replay_state(**kwargs)
+        self._discardable_keys: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+
+    def _register_prompt_group(
+        self,
+        partition_id: str,
+        uid: str,
+        prompt_tag: Mapping[str, Any],
+        uid_rows: Mapping[str, dict[str, Any]],
+    ) -> None:
+        self.prompt_global_steps[partition_id][uid] = prompt_tag["global_steps"]
+        status = prompt_tag["status"]
+        allow_partial = partition_id == "val" or (self.trainer_mode == "sync" and not self.drop_incomplete_groups)
+        is_valid, keep_keys, discard_keys = validate_committed_group(
+            uid, prompt_tag, uid_rows, allow_partial=allow_partial
+        )
+        if not is_valid and (status == "finished" or (status == "failure" and allow_partial)):
+            logger.warning(
+                "Rejecting incomplete or mismatched group uid=%s in partition=%s "
+                "(status=%r, expected=%r, attempt_id=%r, observed_rows=%d)",
+                uid,
+                partition_id,
+                status,
+                prompt_tag.get(TAG_PUBLICATION_EXPECTED_COUNT),
+                prompt_tag.get(TAG_PUBLICATION_ATTEMPT_ID),
+                len(uid_rows),
+            )
+        if status == "pending":
+            self.pending_keys[partition_id].add(uid)
+        elif status == "running":
+            self.running_keys[partition_id].add(uid)
+        elif status == "finished":
+            (self.finished_keys if is_valid else self.failure_keys)[partition_id].add(uid)
+        elif status == "failure":
+            self.failure_keys[partition_id].add(uid)
+        else:
+            raise ValueError(f"Unknown status: {status}")
+
+        partition = self.partitions[partition_id]
+        partition.update((key, tag) for key, tag in uid_rows.items() if key in keep_keys)
+        if discard_keys:
+            self._discardable_keys[partition_id][uid].update(discard_keys)
+
+    def _sync_metadata_from_transfer_queue(self) -> None:
+        """Validate prompt manifests and trajectory tags from the same queue snapshot."""
+        self.partitions.clear()
+        self.prompt_global_steps.clear()
+        self._discardable_keys.clear()
+        for status_keys in (*self._prompt_status_sets(), *self._session_status_sets()):
+            status_keys.clear()
+        session_buckets = {
+            tq_schema.SESSION_RUNNING: self.running_session_keys,
+            tq_schema.SESSION_FINISHED: self.finished_session_keys,
+            tq_schema.SESSION_FAILURE: self.failure_session_keys,
+        }
+        for partition_id, items in (tq.kv_list() or {}).items():
+            prompts = {}
+            rows: dict[str, dict[str, dict]] = defaultdict(dict)
+            for key, tag in items.items():
+                if tq_schema.is_prompt_tag(tag):
+                    prompts[key] = tag
+                elif tq_schema.is_session_tag(tag):
+                    if tag["status"] not in session_buckets:
+                        raise ValueError(f"Unknown session status: {tag['status']}")
+                    session_buckets[tag["status"]][partition_id].add(key)
+                else:
+                    rows[tq_schema.uid_of(key)][key] = tag
+            for uid, prompt in prompts.items():
+                self._register_prompt_group(partition_id, uid, prompt, rows.pop(uid, {}))
+            for orphaned in rows.values():
+                for key, tag in orphaned.items():
+                    validate_publication_version(tag, key=key)
+
+    def _clear_rejected_rows(self, partition_id: str, uids: set[str]) -> None:
+        rejected = self._discardable_keys[partition_id]
+        keys = [key for uid in uids for key in rejected.get(uid, ())]
+        if keys:
+            tq.kv_clear(partition_id=partition_id, keys=keys)
+            for uid in uids:
+                rejected.pop(uid, None)
+
+    def _clear_groups(self, partition_id: str, uids: set[str]) -> None:
+        self._clear_rejected_rows(partition_id, uids)
+        super()._clear_groups(partition_id, uids)
+
+    def _materialize_batch(
+        self, partition_id: str, selected_prompt_uids: list[str], partition_snapshot: dict[str, dict]
+    ) -> tq.KVBatchMeta:
+        self._clear_rejected_rows(partition_id, set(selected_prompt_uids))
+        return super()._materialize_batch(partition_id, selected_prompt_uids, partition_snapshot)
 
     def _build_train_dataloader(self, tokenizer, processor) -> None:
         config = self.config
@@ -371,6 +471,8 @@ class DiffusionStreamingDataloader(_DiffusionDataloaderMixin, StreamingDataloade
         failed_trajectory_keys = [
             key for key in self.partitions[partition_id] if self._trajectory_uid(key) in failed_uids
         ]
+        rejected = self._discardable_keys[partition_id]
+        failed_trajectory_keys.extend(key for uid in failed_uids for key in rejected.get(uid, ()))
         num_failed = len(failed_uids)
         result = super()._evict_terminal_groups(global_steps, partition_id, eviction_reasons)
         result[3].update(

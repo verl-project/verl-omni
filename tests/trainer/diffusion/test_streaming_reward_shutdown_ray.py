@@ -27,11 +27,13 @@ from omegaconf import OmegaConf
 from tensordict import NonTensorData, TensorDict
 from verl.protocol import DataProto
 
+from tests.trainer.diffusion.test_v1_streaming_dataloader_on_cpu import _streaming_config
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopManagerTQ, DiffusionAgentLoopWorkerTQ
 from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_loop import OmniRewardLoopWorker
 from verl_omni.reward_loop.streaming import create_async_reward_client
-from verl_omni.trainer.main_diffusion_v1 import DiffusionTaskRunnerV1
+from verl_omni.trainer.diffusion.v1.streaming_dataloader import DiffusionStreamingDataloader
+from verl_omni.trainer.main_diffusion_v1 import finish_training_resources
 from verl_omni.utils.reward_score.reward_utils import visual_reward_frames
 from verl_omni.workers.config.reward import StreamingRewardConfig
 
@@ -48,7 +50,10 @@ class GatedAgent(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class):
         )
         self.async_reward_client = create_async_reward_client({}, StreamingRewardConfig())
         self.background_tasks = set()
+        self._closing = False
         self._fatal_reward_error = None
+        self._unresolved_publications = {}
+        self._orphaned_rows = set()
         self.gate, self.prompt_gate = asyncio.Event(), asyncio.Event()
         self.blocked = self.drained = self.failed = False
         self.cancelled = 0
@@ -187,10 +192,11 @@ async def test_failed_rpc_waits_for_peer(operation):
     failed = GatedAgent.remote(peer)
     manager = object.__new__(DiffusionAgentLoopManagerTQ)
     manager.agent_loop_workers = [failed, peer]
-    runner = object.__new__(DiffusionTaskRunnerV1.__ray_metadata__.modified_class)
-    runner.agent_loop_manager = manager
+    dataloader = DiffusionStreamingDataloader.__new__(DiffusionStreamingDataloader)
+    dataloader.config = _streaming_config()
+    dataloader.agent_loop_manager = manager
     close_models = AsyncMock()
-    runner.trainer = SimpleNamespace(
+    trainer = SimpleNamespace(
         reward_loop_manager=SimpleNamespace(
             multi_reward_model_manager=SimpleNamespace(close_native_models=close_models)
         )
@@ -203,7 +209,13 @@ async def test_failed_rpc_waits_for_peer(operation):
             prompts = TensorDict({"uid": NonTensorData("prompt")}, batch_size=[2])
             work = asyncio.to_thread(manager.generate_sequences, prompts)
         else:
-            work = asyncio.to_thread(runner._close_reward_streaming)
+            work = asyncio.to_thread(
+                finish_training_resources,
+                trainer,
+                dataloader.config,
+                lambda: None,
+                shutdown_streaming_dataloader=dataloader.shutdown,
+            )
         task = asyncio.create_task(work)
         tasks.append(task)
         async with asyncio.timeout(30):
@@ -220,7 +232,7 @@ async def test_failed_rpc_waits_for_peer(operation):
                 assert (await peer.state.remote())[2:] == (True, 0, 1)
             else:
                 assert (await peer.state.remote())[2]
-                close_models.assert_not_awaited()
+                close_models.assert_awaited_once_with()
     finally:
         await _release_workers(peer, failed)
         await asyncio.gather(*tasks, return_exceptions=True)

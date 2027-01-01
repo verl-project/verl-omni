@@ -259,3 +259,109 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
             assert torch.all(row.batch["responses"] == value)
     finally:
         tq.kv_clear(keys=list(tq.kv_list(partition_id)[partition_id]), partition_id=partition_id)
+
+
+def test_sealed_publication_commit_sample_and_abort_on_real_tq(initialized_tq):
+    from types import MethodType
+
+    from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+
+    from tests.trainer.diffusion.test_v1_streaming_dataloader_on_cpu import _make_actor, _sample
+    from verl_omni.agent_loop.diffusion_agent_loop import _InternalDiffusionAgentLoopOutput
+    from verl_omni.utils.distributed.tq_publication import (
+        TAG_PUBLICATION_STATE,
+        PromptPublication,
+    )
+
+    empty = tq_utils.diffusion_tq_batch_to_dataproto(KVBatchMeta(partition_id="val", keys=[], tags=[]))
+    assert len(empty) == 0
+
+    def build_worker(mode: str, fn):
+        w = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+        w.background_tasks = set()
+        w._closing = False
+        w._fatal_reward_error = None
+        w._unresolved_publications = {}
+        w._orphaned_rows = set()
+        w.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2, seed=0))
+        w.async_reward_client = None
+        w.config = OmegaConf.create({"trainer": {"v1": {"trainer_mode": mode, "sampler": {}}}})
+        w._run_agent_loop = MethodType(fn, w)
+        return w
+
+    def output(session_id: int, *, reward: float | None, step: int) -> _InternalDiffusionAgentLoopOutput:
+        return _InternalDiffusionAgentLoopOutput(
+            prompt_ids=torch.tensor([[1, 2]], dtype=torch.long),
+            response_diffusion_output=torch.full((1, 2, 2), float(session_id + 10)),
+            reward_score=reward,
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+            extra_fields={"global_steps": step, "min_global_steps": step, "max_global_steps": step},
+        )
+
+    async def partial_with_reward(self, sampling_params, *, session_id, **kwargs):
+        if session_id == 1:
+            raise RuntimeError("transient session failure")
+        return output(session_id, reward=5.0, step=1)
+
+    async def full_without_reward(self, sampling_params, *, session_id, **kwargs):
+        return output(session_id, reward=None, step=2)
+
+    def run_prompt(worker, uid: str, step: int) -> None:
+        asyncio.run(
+            worker._run_prompt(
+                prompt={"uid": uid, "agent_name": "a", "index": 0, "gen_batch_seq": 0},
+                sampling_params={},
+                trajectory={"step": step, "validate": False},
+                prompt_index=0,
+            )
+        )
+
+    def seed_prompt(uid: str) -> None:
+        tq.kv_batch_put(
+            keys=[uid], partition_id="train", tags=[{"is_prompt": True, "status": "pending", "global_steps": 1}]
+        )
+
+    def train_items() -> dict:
+        return tq.kv_list("train").get("train", {})
+
+    strict = _make_actor(trainer_mode="colocate_async", drop_incomplete_groups=False)
+    partial_uid, full_uid, direct_uid = (uuid.uuid4().hex for _ in range(3))
+    try:
+        seed_prompt(partial_uid)
+        run_prompt(build_worker("sync", partial_with_reward), partial_uid, step=1)
+        assert train_items()[partial_uid][TAG_PUBLICATION_STATE] == "partial"
+        strict._sync_metadata_from_transfer_queue()
+        assert partial_uid in strict.failure_keys["train"] and not strict.partitions["train"]
+        sync_default = _make_actor(drop_incomplete_groups=False, refill=lambda n: n)
+        partial_meta, _, _ = _sample(sync_default, 1)
+        partial_data = tq_utils.diffusion_tq_batch_to_dataproto(partial_meta)
+        assert partial_meta.keys == [f"{partial_uid}_0_0"] and partial_data.batch["rm_scores"].tolist() == [[5.0]]
+
+        seed_prompt(full_uid)
+        run_prompt(build_worker("colocate_async", full_without_reward), full_uid, step=2)
+        keys, _, ready = strict.poll_once(3, "train", 1)
+        assert keys == {full_uid} and ready
+        full_meta = strict.materialize_sampleable(3, "train", keys, 1)
+        full_data = tq_utils.diffusion_tq_batch_to_dataproto(full_meta)
+        assert "rm_scores" not in full_data.batch.keys()
+        assert sorted(full_data.batch["responses"][:, 0, 0].tolist()) == [10.0, 11.0]
+        # Sampling consumed the prompt; a late dispatch of the same uid must not register it again.
+        run_prompt(build_worker("colocate_async", full_without_reward), full_uid, step=3)
+        assert full_uid not in train_items()
+
+        seed_prompt(direct_uid)
+        publication = PromptPublication(direct_uid, 2)
+        asyncio.run(publication.begin())
+        publication.seal(0)
+        publication.seal(1)
+        tq.kv_batch_put(keys=[f"{direct_uid}_0_0"], partition_id="train", tags=[publication.row_tag(0)])
+        with pytest.raises(RuntimeError, match="missing or overwritten"):
+            asyncio.run(publication.commit(1, written_keys=publication.session_keys))
+        assert asyncio.run(publication.abort(pending_keys=publication.session_keys, mark_failure=True))
+        items = train_items()
+        assert items[direct_uid]["status"] == "failure" and f"{direct_uid}_0_0" not in items
+    finally:
+        existing = list(train_items())
+        if existing:
+            tq.kv_clear(keys=existing, partition_id="train")

@@ -27,6 +27,7 @@ from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
 from verl.protocol import DataProto
 from verl.utils.tensor import tensordict_utils as tu
 
+from tests.utils.fake_transfer_queue import FakeTQClient
 from verl_omni.agent_loop import diffusion_agent_loop_tq
 from verl_omni.agent_loop.composite_agent_loop_tq import CompositeAgentLoopWorkerTQ
 from verl_omni.agent_loop.diffusion_agent_loop import (
@@ -143,10 +144,21 @@ class _DummyDiffusionAgentLoopWorker:
         self.config = OmegaConf.create({"algorithm": {"trainer_type": "policy_gradient"}})
 
 
+def _bare_tq_worker(*, trainer_mode: str = "colocate_async", **config: object):
+    """TQ worker without Ray or ``tq.init()``, holding the prompt-publication state ``__init__`` sets."""
+    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.background_tasks = set()
+    worker._closing = False
+    worker._fatal_reward_error = None
+    worker._unresolved_publications = {}
+    worker._orphaned_rows = set()
+    worker.config = OmegaConf.create({"trainer": {"v1": {"trainer_mode": trainer_mode, "sampler": {}}}, **config})
+    return worker
+
+
 @pytest.mark.asyncio
 async def test_close_cancels_and_settles_owned_prompt_tasks():
-    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
-    worker = object.__new__(worker_cls)
+    worker = _bare_tq_worker()
     worker.async_reward_client = None
     started = asyncio.Event()
     cleaned = asyncio.Event()
@@ -412,7 +424,8 @@ async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("base_seed", [42, None])
 async def test_grouped_seeds(monkeypatch, base_seed):
-    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker = _bare_tq_worker(trainer_mode="sync")
+    worker.config.trainer.v1.sampler.drop_incomplete_groups = True
     worker.async_reward_client = None
     worker.rollout_config = DiffusionRolloutConfig(name="vllm_omni", n=24, seed_group_size=6)
     requests = []
@@ -428,14 +441,14 @@ async def test_grouped_seeds(monkeypatch, base_seed):
             extra_fields={},
         )
 
-    writer = AsyncMock()
+    fake_tq = FakeTQClient().install(monkeypatch)
     monkeypatch.setattr(DiffusionAgentLoopWorker, "_run_agent_loop", record_request)
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", AsyncMock())
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", writer)
     for prompt_index in range(2):
+        uid = f"p{prompt_index}"
+        fake_tq.seed_prompt(uid, step=1)
         await worker._run_prompt(
             {
-                "uid": f"p{prompt_index}",
+                "uid": uid,
                 "agent_name": "diffusion_single_turn_agent",
                 "index": prompt_index,
                 "gen_batch_seq": 0,
@@ -445,15 +458,18 @@ async def test_grouped_seeds(monkeypatch, base_seed):
             prompt_index,
             rollout_base_seed=base_seed,
         )
-        written = writer.await_args.kwargs
-        monkeypatch.setattr(tq_utils.tq, "kv_batch_get", lambda fields=written["fields"], **kwargs: fields)
-        batch = tq_utils.diffusion_tq_batch_to_dataproto(SimpleNamespace(**written))
+        tags = fake_tq.tags()
+        assert tags[uid]["status"] == "finished"
+        keys = [f"{uid}_{session_id}_0" for session_id in range(worker.rollout_config.n)]
+        meta = KVBatchMeta(partition_id="train", keys=keys, tags=[tags[key] for key in keys])
+        batch = tq_utils.diffusion_tq_batch_to_dataproto(meta)
         assert batch.non_tensor_batch["initial_seed"].tolist() == [row["initial_seed"] for row in requests[-24:]]
     seeds = [row["initial_seed"] for row in requests]
     assert len(set(seeds)) == 8
     assert seeds == np.repeat(seeds[::6], 6).tolist()
     actions = {row["seed"] for row in requests}
     assert len(actions) == 48 and actions.isdisjoint(seeds)
+    fake_tq.seed_prompt("validation", partition_id="val", step=1)
     await worker._run_prompt(
         {"uid": "validation", "agent_name": "diffusion_single_turn_agent"},
         {"seed": 7},
@@ -466,9 +482,7 @@ async def test_grouped_seeds(monkeypatch, base_seed):
 @pytest.mark.asyncio
 async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
     """All of a prompt's session rows must land in a single batched TQ put."""
-    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
-    worker = object.__new__(worker_cls)
-    worker._fatal_reward_error = None
+    worker = _bare_tq_worker()
     worker.async_reward_client = None
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
 
@@ -488,15 +502,16 @@ async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
         del self, sampling_params, kwargs
         return make_output(with_log_probs=True)
 
+    fake_tq = FakeTQClient().install(monkeypatch)
+    fake_tq.seed_prompt("sample", step=3)
+    real_kv_batch_put = diffusion_agent_loop_tq.tq.async_kv_batch_put
+
     async def fake_kv_batch_put(*, keys, fields, tags, partition_id):
         captured.update(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
-
-    async def fake_kv_put(*, key, partition_id, tag):
-        del key, partition_id, tag
+        return await real_kv_batch_put(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
 
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", fake_kv_batch_put)
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
 
     await worker._run_prompt(
         prompt={"uid": "sample", "agent_name": "diffusion_single_turn_agent"},
@@ -513,6 +528,7 @@ async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
     assert captured["fields"].batch_size == (2,)
     assert "rollout_log_probs" in captured["fields"].keys()
     assert "rm_scores" in captured["fields"].keys()
+    assert fake_tq.tags()["sample"]["status"] == "finished"
 
 
 @pytest.mark.asyncio
@@ -570,19 +586,11 @@ async def test_tq_writer_batches_group_sessions_and_partitions_field_sets(monkey
 @pytest.mark.parametrize("versions, threshold, expected_count", [([3, 4], 1, 0), ([3, 4], 2, 1)])
 async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch, versions, threshold, expected_count):
     """Replay eligibility follows the oldest successful session in a complete group."""
-    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
-    worker = object.__new__(worker_cls)
+    worker = _bare_tq_worker()
     worker.async_reward_client = None
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
-    tags = {"sample": {"is_prompt": True, "status": "pending", "global_steps": 1}}
-
-    async def put(*, key, partition_id, tag):
-        assert partition_id == "train"
-        tags.setdefault(key, {}).update(tag)
-
-    async def batch_put(*, keys, tags: list[dict], **kwargs):
-        for key, tag in zip(keys, tags, strict=True):
-            await put(key=key, partition_id=kwargs["partition_id"], tag=tag)
+    fake_tq = FakeTQClient().install(monkeypatch)
+    fake_tq.seed_prompt("sample", step=1)
 
     async def run_agent_loop(sampling_params, *, session_id, **kwargs):
         version = versions[session_id]
@@ -595,14 +603,6 @@ async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch,
             extra_fields={"global_steps": version, "min_global_steps": version, "max_global_steps": version},
         )
 
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", put)
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", batch_put)
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "kv_list", lambda: {"train": tags})
-    # A stale group is evicted by the data actor's poll pass; mirror the queue's clear on the fake.
-    monkeypatch.setattr(
-        diffusion_agent_loop_tq.tq, "kv_clear", lambda *, partition_id, keys: [tags.pop(k, None) for k in keys]
-    )
-    monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda value: value)
     worker._run_agent_loop = run_agent_loop
     await worker._run_prompt(
         prompt={"uid": "sample"},
@@ -619,13 +619,19 @@ async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch,
         sampler_kwargs={},
         poll_interval=2.0,
     )
+    tags = fake_tq.tags()
+    assert tags["sample"]["is_prompt"] is True
+    assert tags["sample"]["status"] == "finished"
+    assert tags["sample"]["global_steps"] == min(versions) + 1
+    assert tags["sample"]["publication_version"] == 1
+    assert tags["sample"]["publication_state"] == "committed"
+    assert tags["sample"]["publication_expected_count"] == 2
+    assert tags["sample"]["publication_sessions"] == [0, 1]
+    assert isinstance(tags["sample"]["publication_attempt_id"], str) and tags["sample"]["publication_attempt_id"]
     sampleable, _, _ = actor.poll_once(5, "train", 0)
     assert len(sampleable) == expected_count
-    if expected_count:
-        assert tags["sample"] == {"is_prompt": True, "status": "finished", "global_steps": min(versions) + 1}
-    else:
-        # The consuming poll evicts a stale group from the queue.
-        assert "sample" not in tags
+    if not expected_count:
+        assert "sample" not in fake_tq.tags()
 
 
 def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):
@@ -664,20 +670,22 @@ def test_tq_batch_restores_non_tensor_trajectory_metadata(monkeypatch):
 @pytest.mark.parametrize("named", [False, True])
 @pytest.mark.parametrize("failure", [RuntimeError, ArtifactContractError])
 async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch, named, failure):
-    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
-    worker = object.__new__(worker_cls)
-    worker._fatal_reward_error = None
+    # Default sync keeps a partial group's survivors, so the surviving session is still written.
+    worker = _bare_tq_worker(trainer_mode="sync")
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
     worker.async_reward_client = SimpleNamespace(requires_drain=named)
     lifecycle = []
+    fake_tq = FakeTQClient().install(monkeypatch)
+    fake_tq.seed_prompt("sample")
+    set_custom_meta = fake_tq.async_set_custom_meta
 
-    async def fake_kv_put(*, key, partition_id, tag):
-        assert key == "sample"
-        assert partition_id == "train"
-        if tag["status"] == "failure" and named and failure is ArtifactContractError:
+    async def record_prompt_tag(metadata):
+        await set_custom_meta(metadata)
+        status = fake_tq.tags()["sample"]["status"]
+        if status == "failure" and named and failure is ArtifactContractError:
             with pytest.raises(ArtifactContractError, match="session failed"):
                 worker.raise_if_reward_failed()
-        lifecycle.append(tag["status"])
+        lifecycle.append(status)
 
     async def fake_run_agent_loop(self, sampling_params, *, session_id, **kwargs):
         del self, sampling_params, kwargs
@@ -686,7 +694,7 @@ async def test_run_prompt_publishes_failure_after_siblings_settle(monkeypatch, n
         await asyncio.sleep(0.01)
         lifecycle.append("sibling_settled")
 
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
+    fake_tq.async_set_custom_meta = record_prompt_tag
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
 
     written = []
@@ -771,10 +779,7 @@ async def test_write_diffusion_trajectories_helper_avoids_actorclass_bind(monkey
 
 def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
     """TQ agent loop worker (rollout.n=2) that records the request seed per (uid, session)."""
-    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
-    worker = object.__new__(worker_cls)
-    worker.background_tasks = set()
-    worker._fatal_reward_error = None
+    worker = _bare_tq_worker()
     worker.async_reward_client = None
     worker.rollout_config = SimpleNamespace(
         n=2,
@@ -785,8 +790,10 @@ def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
         val_kwargs=SimpleNamespace(n=2, seed=val_seed, pipeline={}, algo={}),
     )
 
-    async def fake_kv_put(*, key, partition_id, tag):
-        del key, partition_id, tag
+    fake_tq = FakeTQClient().install(monkeypatch)
+    for uid in "abcd":
+        for partition_id in ("train", "val"):
+            fake_tq.seed_prompt(uid, partition_id=partition_id)
 
     captured_seeds: dict[tuple[str, int], int | None] = {}
 
@@ -795,7 +802,6 @@ def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
         captured_seeds[(uid, session_id)] = sampling_params.get("seed")
 
     monkeypatch.setattr(diffusion_agent_loop_tq, "_config_to_sampling_dict", lambda cfg: {})
-    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_put", fake_kv_put)
     worker._run_agent_loop = MethodType(fake_run_agent_loop, worker)
     return worker, captured_seeds
 
@@ -1012,8 +1018,7 @@ async def test_tq_close_cancels_prompts_and_drains_accepted_reward(monkeypatch):
     entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
     generating = asyncio.Event()
     generated = []
-    worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
-    worker.config = SimpleNamespace(data={})
+    worker = _bare_tq_worker(data={})
     worker.rollout_config = SimpleNamespace(n=1)
     worker.server_manager = worker.processor = worker.dataset_cls = worker.hf_model_type = worker.tokenizer = None
     worker.model_config = SimpleNamespace(extra_tokenizer_map={}, architecture=None, algorithm=None)
@@ -1045,17 +1050,19 @@ async def test_tq_close_cancels_prompts_and_drains_accepted_reward(monkeypatch):
         lambda **kwargs: SimpleNamespace(run=generate),
     )
     monkeypatch.setattr(worker, "_agent_loop_postprocess", postprocess)
-    put, write = AsyncMock(), AsyncMock()
+    write = AsyncMock()
     monkeypatch.setattr(worker, "_write_trajectories_to_tq", write)
-    monkeypatch.setattr("transfer_queue.async_kv_put", put)
     uids = ("fast", "slow", "queued")
+    fake_tq = FakeTQClient().install(monkeypatch)
+    for uid in uids:
+        fake_tq.seed_prompt(uid)
     tasks = [
         asyncio.create_task(
             worker._run_prompt({"uid": uid, "agent_name": "diffusion_single_turn_agent"}, {}, {"validate": False}, i)
         )
         for i, uid in enumerate(uids)
     ]
-    worker.background_tasks = set(tasks)
+    worker.background_tasks.update(tasks)
     try:
         async with asyncio.timeout(5):
             await entered.wait()
@@ -1066,9 +1073,7 @@ async def test_tq_close_cancels_prompts_and_drains_accepted_reward(monkeypatch):
             release.set()
             await close
         assert finished.is_set() and all(task.cancelled() for task in tasks)
-        assert [call.kwargs for call in put.await_args_list] == [
-            {"key": uid, "partition_id": "train", "tag": {"status": "running"}} for uid in uids
-        ]
+        assert {key: tag["status"] for key, tag in fake_tq.tags().items()} == dict.fromkeys(uids, "running")
         write.assert_not_awaited()
     finally:
         release.set()

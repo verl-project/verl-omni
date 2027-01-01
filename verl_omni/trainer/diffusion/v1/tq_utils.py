@@ -192,6 +192,8 @@ def diffusion_tq_batch_to_dataproto(
         ``DataProto`` whose ``batch`` carries the retrieved diffusion tensors and
         whose ``non_tensor_batch`` carries row metadata and ``extra_fields``.
     """
+    if not batch_meta.keys:
+        return DataProto(batch=TensorDict({}, batch_size=0), non_tensor_batch={})
     if preserve_key_order:
         keys = list(batch_meta.keys)
     else:

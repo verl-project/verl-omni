@@ -2127,7 +2127,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                     "Validation produced no trajectories for this batch (step=%d); skipping.",
                     self.global_steps,
                 )
-                tq.kv_clear(keys=batch_meta.keys, partition_id=batch_meta.partition_id)
+                if batch_meta.keys:
+                    tq.kv_clear(keys=batch_meta.keys, partition_id=batch_meta.partition_id)
                 continue
 
             # Stage-skip decorators bypass marked calls: validation must never poison training caches.

@@ -126,6 +126,15 @@ def test_reissue_restarts_only_inflight_prompt_groups(monkeypatch):
     actor.global_steps = 8
     actor.agent_loop_manager = SimpleNamespace(generate_sequences=submitted.append)
 
+    def fail_clear(*, keys, partition_id):
+        raise ConnectionError("trajectory cleanup failed")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(tq, "kv_clear", fail_clear)
+        with pytest.raises(ConnectionError, match="trajectory cleanup failed"):
+            actor._reissue_inflight_prompts()
+    assert not updated and not submitted
+
     assert actor._reissue_inflight_prompts() == 2
     assert set(cleared) == {f"{pending}_0_0", f"{running}_0_0", "consumed_0_0"}
     assert f"{finished}_0_0" not in cleared

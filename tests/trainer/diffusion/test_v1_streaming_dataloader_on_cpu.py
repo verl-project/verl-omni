@@ -27,6 +27,7 @@ from verl.utils.tensor import tensordict_utils as tu
 
 import verl_omni.trainer.data_actor_runtime_env as runtime_env_module
 import verl_omni.trainer.diffusion.v1.streaming_dataloader as sd
+from tests.utils.fake_transfer_queue import FakeTQClient
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
 from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import (
@@ -497,18 +498,21 @@ def test_runner_failure_orders_streaming_shutdown(monkeypatch, failure):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("media_failure", [False, True])
 async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, media_failure):
-    queue = _FakeTransferQueue({})
-    queue.add_group("broken", status="pending", trajectories=0)
-    _patch_transfer_queue(monkeypatch, queue)
-
-    async def put(*, key, partition_id, tag):
-        queue.items[partition_id][key].update(tag)
-
-    monkeypatch.setattr(tq, "async_kv_put", put)
+    fake_tq = FakeTQClient().install(monkeypatch)
+    fake_tq.seed_prompt("broken", step=1)
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.background_tasks = set()
+    worker._closing = False
     worker._fatal_reward_error = None
-    worker.config = SimpleNamespace(algorithm={})
+    worker._unresolved_publications = {}
+    worker._orphaned_rows = set()
     worker.rollout_config = SimpleNamespace(n=2)
+    worker.config = OmegaConf.create(
+        {
+            "algorithm": {},
+            "trainer": {"v1": {"trainer_mode": "sync", "sampler": {"drop_incomplete_groups": True}}},
+        }
+    )
     worker.async_reward_client = SimpleNamespace(
         requires_drain=True, compute_score=AsyncMock(side_effect=RuntimeError("Required sub-reward 'ocr' failed"))
     )
@@ -524,7 +528,7 @@ async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, 
     worker._run_agent_loop = run
     worker._write_trajectories_to_tq = AsyncMock()
     await worker._run_prompt({"uid": "broken"}, {}, {"validate": False}, 0)
-    assert queue.items["train"]["broken"]["status"] == "failure"
+    assert fake_tq.tags()["broken"]["status"] == "failure"
 
     # The data actor refuses to replace the failed group while the fatal error is pending.
     actor = _make_actor(train_batch_size=1)
@@ -539,7 +543,7 @@ async def test_required_engine_failure_prevents_prompt_replacement(monkeypatch, 
     with pytest.raises(error, match=message):
         await actor._execute_sample(1, 1, "train", None)
     worker._write_trajectories_to_tq.assert_not_awaited()
-    assert "broken" in queue.items["train"]
+    assert list(fake_tq.tags()) == ["broken"]
 
 
 def test_upstream_skip_config_strips_the_v0_rollout_keys():
