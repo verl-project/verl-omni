@@ -52,7 +52,7 @@ from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 
-from verl_omni.pipelines.rollout_media import (
+from verl_omni.protocol.rollout_media import (
     previews_from_batch,
     resolve_batch_media_kind,
     resolve_is_video,
@@ -74,7 +74,6 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_timing_metrics_diffusion,
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
-    NoOpCheckpointManager,
     _to_diffusion_worker_tensordict,
     extract_reward,
     old_policy_decay,
@@ -88,17 +87,18 @@ from verl_omni.trainer.diffusion.rollout_correction import (
     rollout_correction_enabled,
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
-from verl_omni.utils.config import resolve_lora_config, validate_seed_groups
-from verl_omni.utils.determinism import determinism_generator
-from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.nsight import ControllerNsightProfiler
-from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
-from verl_omni.utils.tracking import (
-    _export_video,
+from verl_omni.trainer.utils.checkpoint import NoOpCheckpointManager
+from verl_omni.trainer.utils.nsight import ControllerNsightProfiler
+from verl_omni.trainer.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
+from verl_omni.utils.distributed.determinism import determinism_generator
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.logger.tracking import (
     batch_items,
+    export_video,
     log_val_samples,
     validate_audio_batch,
 )
+from verl_omni.utils.misc.config import resolve_lora_config, validate_seed_groups
 from verl_omni.workers.config.reward import reward_is_enabled, reward_role_required, streaming_reward_enabled
 from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
@@ -276,7 +276,7 @@ def dump_generations(
         for i in range(n):
             video_path = os.path.join(visual_folder, f"{i}.mp4")
             try:
-                _export_video(
+                export_video(
                     previews[i] if previews is not None else outputs[i],
                     video_path,
                     fps=fps,
@@ -2181,12 +2181,12 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
 
         ar_logger = self.config.trainer.logger.copy()
         if "wandb" in ar_logger:
-            from verl_omni.utils.tracking import log_ar_generations_to_wandb
+            from verl_omni.utils.logger.tracking import log_ar_generations_to_wandb
 
             ar_logger.remove("wandb")  # table set output as wandb image already
             log_ar_generations_to_wandb(self.validation_generations_logger, samples, self.global_steps)
         if "swanlab" in ar_logger:
-            from verl_omni.utils.tracking import log_ar_generations_to_swanlab
+            from verl_omni.utils.logger.tracking import log_ar_generations_to_swanlab
 
             ar_logger.remove("swanlab")  # "val-generations" table set output as media already
             log_ar_generations_to_swanlab(self.validation_generations_logger, samples, self.global_steps)

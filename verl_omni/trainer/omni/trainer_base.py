@@ -23,10 +23,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import numbers
 import sys
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections import defaultdict
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -59,7 +62,7 @@ from verl.utils.logger.metric import reduce_metrics
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
-from verl.utils.tensor.padding import response_from_nested
+from verl.utils.tensor.padding import response_from_nested, response_to_nested
 from verl.workers.config import CriticConfig, DistillationConfig, TrainingWorkerConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
 from verl.workers.utils.losses import value_loss
@@ -75,23 +78,63 @@ from verl_omni.trainer.distillation.self_distillation import (
     select_teacher_contexts,
     summarize_self_distillation_metrics,
 )
-from verl_omni.trainer.perf_profiler_trigger import (
+from verl_omni.trainer.omni.advantage_gates import apply_advantage_gates
+from verl_omni.trainer.utils.perf_profiler_trigger import (
     PerfProfilerTriggerController,
     ProfileWindowMixin,
     build_perf_profiler_controller,
 )
-from verl_omni.trainer.rollout_consistency import compute_rollout_corr_metrics_from_batch
-from verl_omni.trainer.training_watchdog import TrainingWatchdog, build_training_watchdog, report_training_watchdog
+from verl_omni.trainer.utils.rollout_consistency import compute_rollout_corr_metrics_from_batch
+from verl_omni.trainer.utils.training_watchdog import (
+    TrainingWatchdog,
+    build_training_watchdog,
+    report_training_watchdog,
+)
 from verl_omni.utils.agentic.image_gen_rollout_parse import last_user_prompt
-from verl_omni.utils.config import resolve_lora_config
-from verl_omni.utils.net_utils import worker_group_port_ranges
-from verl_omni.utils.tracking import ValidationAudio, export_validation_audio, log_validation_audio
+from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
+from verl_omni.utils.logger.tracking import ValidationAudio, export_validation_audio, log_validation_audio
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 
 __all__ = ["OmniPPOTrainer"]
 
 logger = logging.getLogger(__name__)
+
+
+def _reward_extra_step_metrics(reward_extra_infos: list[Mapping[str, Any] | None]) -> dict[str, float]:
+    """Per-step aggregation of every numeric reward-extra column.
+
+    Args:
+        reward_extra_infos: One scorer-returned metrics mapping per episode
+            (``extra_fields["reward_extra_info"]``), or ``None`` where a
+            sample carries none.
+
+    Returns:
+        ``reward/<key>``: the column's mean over its finite values (columns
+        are per-axis and sparse — a key exists only on the episodes that
+        measured it — so missing and non-finite entries are skipped), and
+        ``reward/<key>_never_share``: the non-finite share when any value is
+        NaN or inf, so an ``inf`` latency (never spoke / never yielded) or
+        an all-NaN column surfaces instead of silently averaging away.
+    """
+    columns: dict[str, list[float]] = defaultdict(list)
+    for info in reward_extra_infos:
+        if not isinstance(info, Mapping):
+            continue
+        for key, value in info.items():
+            if isinstance(value, bool) or not isinstance(value, numbers.Real):
+                continue
+            columns[str(key)].append(float(value))
+    metrics: dict[str, float] = {}
+    for key, values in sorted(columns.items()):
+        finite = [value for value in values if math.isfinite(value)]
+        non_finite = len(values) - len(finite)
+        if finite:
+            metrics[f"reward/{key}"] = sum(finite) / len(finite)
+        if non_finite:
+            metrics[f"reward/{key}_never_share"] = non_finite / len(values)
+    return metrics
 
 
 def _extract_non_tensor_list(data: Any, field: str, batch_size: int) -> list[Any] | None:
@@ -390,6 +433,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         epoch: int,
     ) -> None:
         super()._compute_metrics(batch, metric_data, metrics, timing_raw, global_steps, epoch)
+        metrics.update(_reward_extra_step_metrics(metric_data.get("reward_extra_infos") or []))
         report_training_watchdog(self._training_watchdog, global_steps, metrics, logger)
         controller = self._perf_profiler_controller
         if controller is not None and controller.on_step_metrics(
@@ -518,6 +562,78 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
             PPOTrainer._write_generations(*args, staging, global_steps)
             published = (Path(staging) / filename).replace(root / filename)
         logger.info("Published validation audio manifest to %s", published)
+
+    def _fetch_metric_data(self, batch: Any) -> dict[str, Any]:
+        """verl's metric fields plus the scorer's reward extras, read before the batch is cleared."""
+        metric_data = super()._fetch_metric_data(batch)
+        metric_data["reward_extra_infos"] = self._reward_extra_infos(batch)
+        return metric_data
+
+    def _reward_extra_infos(self, batch: Any) -> list[Mapping[str, Any] | None]:
+        """One ``reward_extra_info`` mapping per batch row, or ``None`` where the row carries none.
+
+        verl's ``_compute_metrics`` reports only its fixed column set; a scorer's
+        numeric extras ride each sample's ``extra_fields["reward_extra_info"]``
+        in the TransferQueue store. A padded row carries a deep copy of a real
+        sample's extras and reads as ``None``.
+        """
+        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=["extra_fields"])
+        extra_fields = data.pop("extra_fields").tolist()
+        non_padding = [not tag.get("is_padding", False) for tag in batch.tags]
+        return [
+            extra_field.get("reward_extra_info") if keep and isinstance(extra_field, Mapping) else None
+            for extra_field, keep in zip(extra_fields, non_padding, strict=True)
+        ]
+
+    def _compute_advantage(self, batch: Any, metrics: dict[str, Any]) -> Any:
+        """verl's advantage computation, then the agent loop's advantage gates.
+
+        A recipe whose agent loop exports no gate columns gets verl's batch
+        unchanged and gains only the two zero-valued ``advantage/*`` step metrics.
+        """
+        batch = super()._compute_advantage(batch, metrics=metrics)
+        metrics.update(self._apply_advantage_gates(batch))
+        return batch
+
+    def _apply_advantage_gates(self, batch: Any) -> dict[str, float]:
+        """Apply the batch's ``extra_fields`` advantage-gate columns to the scored batch.
+
+        Reads the gated fields back from the store verl just wrote, applies
+        :func:`apply_advantage_gates`, and writes ``advantages`` and ``returns``
+        back nested. Without a gate column on any row nothing is written.
+        """
+        reward_field = "token_level_rewards" if self.config.algorithm.use_kl_in_reward else "rm_scores"
+        fields = ["uid", "response_mask", "advantages", "returns", "extra_fields", reward_field]
+        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+        extra_fields = data.pop("extra_fields").tolist()
+        non_padding = [not tag.get("is_padding", False) for tag in batch.tags]
+        # A padded row carries a deep copy of a real sample's extras; it is
+        # nulled so the sequence stays aligned with the batch's rows while
+        # only real samples gate.
+        aligned = [
+            extra_field if keep and isinstance(extra_field, Mapping) else None
+            for extra_field, keep in zip(extra_fields, non_padding, strict=True)
+        ]
+        if not any(
+            extras is not None and ("advantage_mask" in extras or "advantage_exclude" in extras) for extras in aligned
+        ):
+            return {"advantage/gated_token_share": 0.0, "advantage/excluded_sample_share": 0.0}
+        uid = data.pop("uid")
+        response_mask = data["response_mask"]
+        data = DataProto(batch=data.to_padded_tensor(), non_tensor_batch={"uid": np.array(uid.tolist(), dtype=object)})
+        # verl writes ``token_level_rewards`` back only under KL; the gates read that name.
+        data.batch["token_level_rewards"] = data.batch.pop(reward_field)
+        gate_metrics = apply_advantage_gates(
+            data,
+            aligned,
+            adv_estimator=self.config.algorithm.adv_estimator,
+            norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
+        )
+        output = {field: response_to_nested(data.batch[field], response_mask) for field in ("advantages", "returns")}
+        tq.kv_batch_put(
+            keys=batch.keys, partition_id=batch.partition_id, fields=TensorDict(output, batch_size=len(batch))
+        )
+        return gate_metrics
 
     def _init_resource_pool_mgr(self) -> None:
         """Initialize resource pools, skipping external ``Role.TeacherModel`` for self-distillation."""
@@ -861,7 +977,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
         if getattr(self, "_teacher_unembeds", None) is not None:
             return
 
-        from verl_omni.utils.lm_head import load_lm_head_weight
+        from verl_omni.trainer.omni.lm_head import load_lm_head_weight
 
         teacher_models = self.distillation_config.teacher_models
         unembeds = {}

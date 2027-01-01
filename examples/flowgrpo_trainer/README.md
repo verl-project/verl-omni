@@ -169,7 +169,7 @@ All example scripts in this directory:
 Sibling directories with their own READMEs:
 
 - [`boogu_image/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/boogu_image/README.md) — Boogu-Image text-to-image and editing
-- [`cosmos3/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/cosmos3/README.md) — Cosmos3-Edge (4B) text-to-image and first-frame image-to-video
+- [`cosmos3/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/cosmos3/README.md) — Cosmos3-Edge (4B) and Cosmos3-Nano (16B) text-to-image and first-frame image-to-video
 - [`minimax_h3/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/README.md) — MiniMax-H3 T2VA, FL2VA and Ref2VA audio-video on GPU, NPU and MLU
 - [`minimax_h3_image/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3_image/README.md) — MiniMax-H3-Image text-to-image
 - [`qwen_image_edit/`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image_edit/README.md) — Qwen-Image-Edit-2511 instruction editing

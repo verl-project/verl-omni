@@ -24,6 +24,7 @@ import pytest
 import transfer_queue as tq
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
+from transformers import AutoProcessor, dynamic_module_utils
 from verl.trainer.ppo.v1.streaming_dataloader import (
     StreamingDataloader,
     StreamingDataloaderAsync,
@@ -185,55 +186,70 @@ def test_runtime_env_carries_pythonpath_and_adds_the_modules_root(monkeypatch, t
     assert data_actor_runtime_env() == {"env_vars": {"PYTHONPATH": modules_root}}
 
 
-def _write_remote_processor_package(modules_root: Path) -> None:
-    """Lay out ``transformers_modules/<repo>/processing.py`` the way HF caches trust_remote_code classes."""
-    repo = modules_root / "transformers_modules" / "fixture_repo"
-    repo.mkdir(parents=True)
-    (modules_root / "transformers_modules" / "__init__.py").write_text("")
-    (repo / "__init__.py").write_text("")
-    (repo / "processing.py").write_text(
-        "class RemoteProcessor:\n"
-        "    def __init__(self, name):\n        self.name = name\n"
-        "    def __call__(self, value):\n        return f'{self.name}({value})'\n"
-    )
-
-
 def test_pickled_remote_code_class_imports_in_the_actor_only_with_the_runtime_env(monkeypatch, tmp_path):
-    modules_root = tmp_path / "modules"
-    _write_remote_processor_package(modules_root)
-    # init_hf_modules() puts the root on sys.path of the loading process only.
-    sys.path.append(str(modules_root))
-    known_modules = set(sys.modules)
+    """A fresh actor could not import transformers_modules to unpickle its processor."""
+    repo = tmp_path / "fixture_repo"
+    repo.mkdir()
+    (repo / "processor_config.json").write_text(
+        '{"processor_class":"RemoteProcessor","auto_map":{"AutoProcessor":"processing.RemoteProcessor"}}'
+    )
+    (repo / "processing.py").write_text(
+        """class RemoteProcessor:
+    @classmethod
+    def register_for_auto_class(cls):
+        pass
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        return cls()
+
+    def __call__(self, value):
+        print(f'tok({value})')
+"""
+    )
+    modules_root = str(tmp_path / "modules")
+    monkeypatch.setattr(dynamic_module_utils, "HF_MODULES_CACHE", modules_root)
+    monkeypatch.setattr(runtime_env_module, "HF_MODULES_CACHE", modules_root)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    # A cached parent package would keep looking in a previous processor's module directory.
+    def remote_module_names():
+        return [name for name in tuple(sys.modules) if name.partition(".")[0] == "transformers_modules"]
+
+    previous = {name: sys.modules.pop(name) for name in remote_module_names()}
     try:
-        from transformers_modules.fixture_repo.processing import RemoteProcessor
-
-        payload = tmp_path / "processor.pkl"
-        payload.write_bytes(pickle.dumps(RemoteProcessor("tok")))
-        script = "import pickle, sys; obj = pickle.loads(open(sys.argv[1], 'rb').read()); print(obj('x'))"
-
-        def unpickle(pythonpath):
-            env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-            env.update(pythonpath)
-            return subprocess.run(
-                [sys.executable, "-c", script, str(payload)],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-                cwd=tmp_path,
-            )
-
-        denied = unpickle({})
-        assert denied.returncode != 0
-        assert "No module named 'transformers_modules'" in denied.stderr
-
-        monkeypatch.setattr(runtime_env_module, "HF_MODULES_CACHE", str(modules_root))
-        monkeypatch.delenv("PYTHONPATH", raising=False)
-        runtime_env = data_actor_runtime_env()
-        granted = unpickle(runtime_env["env_vars"])
-        assert granted.returncode == 0, granted.stderr
-        assert granted.stdout.strip() == "tok(x)"
+        processor = AutoProcessor.from_pretrained(repo, trust_remote_code=True, local_files_only=True)
+        payload = pickle.dumps(processor)
     finally:
-        sys.path.remove(str(modules_root))
-        for name in set(sys.modules) - known_modules:
-            sys.modules.pop(name, None)
+        for name in remote_module_names():
+            sys.modules.pop(name)
+        sys.modules.update(previous)
+
+    # spawn copies the parent's sys.path. Start from a clean interpreter so only the actor's
+    # PYTHONPATH can expose the cache that init_hf_modules added to the driver.
+    script = """
+import multiprocessing, pickle, sys
+processor = pickle.loads(sys.stdin.buffer.read())
+actor = multiprocessing.get_context("spawn").Process(target=processor, args=("x",))
+actor.start()
+actor.join()
+sys.exit(actor.exitcode)
+"""
+
+    def unpickle(env_vars):
+        return subprocess.run(
+            [sys.executable, "-c", script],
+            input=payload,
+            env={**os.environ, **env_vars},
+            capture_output=True,
+            timeout=10,
+            cwd=tmp_path,
+        )
+
+    denied = unpickle({})
+    assert denied.returncode != 0
+    assert b"No module named 'transformers_modules'" in denied.stderr
+    granted = unpickle(data_actor_runtime_env()["env_vars"])
+    assert granted.returncode == 0, granted.stderr
+    assert granted.stdout.strip() == b"tok(x)"

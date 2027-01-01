@@ -94,7 +94,7 @@ def test_http_scorer_retry_e2e():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("metadata", ["absent", None, {}, {"media_kind": "latent"}])
 async def test_http_scorer_rejects_undeclared_media_before_http(monkeypatch, metadata):
-    from verl_omni.pipelines.rollout_media import ArtifactContractError
+    from verl_omni.protocol.rollout_media import ArtifactContractError
 
     def no_http(*args, **kwargs):
         pytest.fail("Invalid media reached HTTP session creation")
@@ -111,7 +111,7 @@ async def test_http_scorer_rejects_undeclared_media_before_http(monkeypatch, met
 @pytest.mark.asyncio
 @pytest.mark.parametrize("preview", [None, "latent"])
 async def test_http_scorer_rejects_named_latent_before_http(monkeypatch, preview):
-    from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
+    from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec
 
     latent = torch.zeros(3, 2, 2)
     info = {

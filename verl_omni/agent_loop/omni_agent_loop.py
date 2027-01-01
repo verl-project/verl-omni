@@ -34,6 +34,7 @@ from verl_omni.tools.trajectory import (
     EpisodeState,
     episode_scope,
 )
+from verl_omni.utils.agentic.agentic_val_viz import resolve_agentic_val_viz_provider
 from verl_omni.utils.agentic.artifacts import (
     bind_run_artifacts,
     build_trajectory_relpath,
@@ -50,8 +51,7 @@ from verl_omni.utils.agentic.image_gen_rollout_parse import (
     split_assistant_rollouts,
     split_rollout_turns,
 )
-from verl_omni.utils.agentic_val_viz import resolve_agentic_val_viz_provider
-from verl_omni.utils.metrics_utils import AgenticRewardMetrics
+from verl_omni.utils.misc.metrics_utils import AgenticRewardMetrics
 
 # Register ``image_gen_tool_agent`` when this module is loaded.
 from . import tool_agent_loop as image_gen_tool_agent_loop  # noqa: F401

@@ -87,8 +87,12 @@ def tiny_thinker():
         text_config=dict(
             vocab_size=16,
             hidden_size=32,
-            num_hidden_layers=1,
-            layer_types=["full_attention"],
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
             num_attention_heads=2,
             num_key_value_heads=1,
             head_dim=16,
@@ -171,3 +175,83 @@ def test_rollout_audio_frame_parity(processor):
         assert actor.audio_lengths.item() == frames == expected_frames
         assert actor.input_ids[0].tolist() == [2] + [1] * expected_tokens
         torch.testing.assert_close(actor.audio_frames, replay.audio_feats[0], rtol=0, atol=0)
+
+
+def test_adapter_contract(processor, tiny_thinker, tmp_path):
+    import torch
+    from transformers import AutoConfig
+    from vllm_omni.model_executor.models.fish_realtime.processing import FISH_REALTIME_THINKER_CHAT_TEMPLATE
+
+    adapter, config = tiny_thinker
+    adapter.register_auto_classes()
+    assert isinstance(AutoConfig.for_model("fish_omni"), type(config))
+    processor.save_pretrained(tmp_path)
+    tokenizer = adapter.configure_tokenizer(tmp_path, config)
+    assert tokenizer.chat_template == FISH_REALTIME_THINKER_CHAT_TEMPLATE
+    inputs = {"input_ids": torch.tensor([[2, 3]])}
+    assert adapter.prepare_model_inputs(inputs, inputs, config) is inputs
+    with pytest.raises(ValueError, match="one sequence"):
+        adapter.prepare_model_inputs(inputs, {"input_ids": torch.zeros(2, 3)}, config)
+
+
+def test_rotary_precision_and_text_backends(tiny_thinker):
+    import torch
+
+    adapter, config = tiny_thinker
+    config._attn_implementation = "eager"
+    config._experts_implementation = "eager"
+    model = adapter.auto_model_class.from_config(config)
+    assert model.model.language_model.config._attn_implementation == "eager"
+    assert model.model.language_model.config._experts_implementation == "eager"
+    adapter.configure_model(model, SimpleNamespace(override_config={}))
+    rotary = model.model.language_model.rotary_emb
+    expected = rotary.inv_freq.clone()
+    assert not torch.equal(expected, expected.bfloat16().float())
+    model.to(torch.bfloat16)
+    assert model.lm_head.weight.dtype == torch.bfloat16
+    for frequency in (rotary.inv_freq, rotary.original_inv_freq):
+        torch.testing.assert_close(frequency, expected, rtol=0, atol=0)
+
+
+def test_direct_checkpoint_audio_rope(tiny_thinker, tmp_path):
+    import torch
+
+    adapter, config = tiny_thinker
+    model = adapter.auto_model_class.from_config(config)
+    model.save_pretrained(tmp_path)
+    restored = type(model).from_pretrained(tmp_path, config=config, dtype=torch.bfloat16)
+    expected = model.model.language_model.rotary_emb.inv_freq
+    torch.testing.assert_close(restored.model.language_model.rotary_emb.inv_freq, expected, rtol=0, atol=0)
+    torch.testing.assert_close(restored.audio_encoder.freqs_cis, model.audio_encoder.freqs_cis, rtol=0, atol=0)
+
+
+def test_text_only_audio_gradient(tiny_thinker):
+    import torch
+
+    adapter, config = tiny_thinker
+    model = adapter.auto_model_class.from_config(config).eval()
+    frozen = SimpleNamespace(override_config={})
+    full = SimpleNamespace(override_config={"train_audio_encoder": True})
+    assert adapter.get_fsdp_ignored_module_names(frozen) == ["audio_encoder"]
+    assert adapter.get_fsdp_ignored_module_names(full) == []
+    ids = torch.tensor([[2, 3, 4]])
+    adapter.configure_model(model, frozen)
+    expected = model(input_ids=ids).logits.detach()
+    adapter.configure_model(model, full)
+    logits = model(input_ids=ids).logits
+    torch.testing.assert_close(logits, expected)
+    logits.sum().backward()
+    for param in model.audio_encoder.parameters():
+        assert param.grad is not None
+        assert torch.count_nonzero(param.grad) == 0
+
+
+def test_explicit_text_backends_take_precedence(tiny_thinker):
+    adapter, config = tiny_thinker
+    config._attn_implementation = "sdpa"
+    config._experts_implementation = "grouped_mm"
+    config.text_config._attn_implementation = "eager"
+    config.text_config._experts_implementation = "eager"
+    model = adapter.auto_model_class.from_config(config)
+    assert model.model.language_model.config._attn_implementation == "eager"
+    assert model.model.language_model.config._experts_implementation == "eager"

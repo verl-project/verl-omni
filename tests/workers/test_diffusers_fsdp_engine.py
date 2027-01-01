@@ -26,9 +26,9 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, Ra
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import TrainingWorkerConfig
 
-from verl_omni.pipelines.utils import build_scheduler
 from verl_omni.workers.config import DiffusionModelConfig, FSDPDiffusionActorConfig
 from verl_omni.workers.engine_workers import TrainingWorker
+from verl_omni.workers.utils.diffusion import build_scheduler
 from verl_omni.workers.utils.losses import diffusion_loss
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
@@ -100,7 +100,7 @@ def create_training_config(
         "algo.noise_level=1.2",
         "algo.sde_type=sde",
     ]
-    from verl_omni.utils.diffusion_attention import fa_available
+    from verl_omni.trainer.utils.diffusion_attention import fa_available
 
     # TODO: fix cp and fa3 compatibility
     if attn_backend is not None:

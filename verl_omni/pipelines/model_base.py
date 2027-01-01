@@ -214,6 +214,17 @@ class DiffusionModelBase(ABC):
         return True
 
     @classmethod
+    def fsdp_cast_forward_inputs(cls) -> bool:
+        """Whether FSDP mixed precision casts root forward inputs to ``param_dtype``.
+
+        Adapters that must preserve exact ``float32`` scalar or timestep inputs
+        (such as fractional FlowMatch timesteps) should override this to return
+        ``False`` and cast floating activations explicitly in
+        :meth:`prepare_model_inputs`.
+        """
+        return True
+
+    @classmethod
     def get_fsdp_ignored_module_names(cls, model_config) -> list[str]:
         """Submodule name components to leave unsharded under FSDP2 (default: none).
 
@@ -1173,10 +1184,12 @@ class OmniRolloutPipelineBase:
         """Return the ``open_session`` fields the adapter owns.
 
         Merged into the duplex agent loop's session config: the driver's own
-        keys (``modalities``, ``action_capture``, ``seed``, ``temperature`` and
-        ``extra_body.auto_response``) win, a nested ``extra_body`` merges
-        key-wise. Return the fields a duplex session of this model needs beyond
-        the driver's own.
+        keys (``action_capture``, ``seed``, ``temperature`` and
+        ``extra_body.auto_response``) win, and a nested ``extra_body`` merges
+        key-wise. ``modalities`` stays the adapter's: omit it to let the
+        deployment's default output modalities apply, or name ``["text"]`` for
+        a text-only duplex deployment. Return the fields a duplex session of
+        this model needs beyond the driver's own.
 
         Args:
             model_path: The actor model path, or ``None`` when the loop has

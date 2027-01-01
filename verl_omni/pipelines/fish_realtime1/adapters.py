@@ -86,7 +86,6 @@ class FishLoader:
         for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
             if info.get(key):
                 raise ValueError(f"Fish checkpoint {key}: {info[key]}")
-        model.reset_audio_rope()
         return model
 
     @classmethod
@@ -107,6 +106,10 @@ class FishThinkerAdapter(OmniModelBase):
         """Set audio trainability after both checkpoint and meta initialization."""
         module.audio_encoder.requires_grad_(model_config.override_config.get("train_audio_encoder", False))
         return module
+
+    @classmethod
+    def get_fsdp_ignored_module_names(cls, model_config):
+        return [] if model_config.override_config.get("train_audio_encoder", False) else ["audio_encoder"]
 
     @classmethod
     def register_auto_classes(cls):

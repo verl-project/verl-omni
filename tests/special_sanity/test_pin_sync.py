@@ -79,7 +79,6 @@ DIFFUSERS_FLOOR_LAUNCHERS = (
     "run_dual_grpo_qwen_image_async_reward.sh",
     "run_flowgrpo_qwen_image.sh",
     "run_flowgrpo_qwen_image_edit.sh",
-    "run_flowgrpo_qwen_image_separate.sh",
     "run_flowgrpo_qwen_image_v1_separate_async.sh",
     "run_online_dpo_qwen_image.sh",
 )

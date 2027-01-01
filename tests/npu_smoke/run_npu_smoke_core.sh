@@ -8,7 +8,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib_npu_smoke.sh" "$@"
 print_header
 run_test 0 "vllm-omni rollout + sleep/wake_up" \
     env ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES}" NUM_NPUS="${NUM_NPUS}" \
-    pytest -s tests/workers/rollout/rollout_vllm/test_vllm_omni_generate_npu.py
+    pytest -s tests/workers/rollout/vllm/test_vllm_omni_generate_npu.py
 run_test 3 "diffusers FSDP engine inference + train" \
     env ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES}" NUM_NPUS="${NUM_NPUS}" \
     pytest -s tests/workers/test_diffusers_fsdp_engine_npu.py
@@ -27,7 +27,7 @@ run_test 7 "standalone vLLM reward engine startup + OCR scoring" \
 run_test 11 "JPEG rule reward scoring" \
     python3 -m pytest -s tests/reward_loop/test_reward_engine_npu.py::test_rule_reward_npu
 run_test 12 "rollout request batching + step-execution contracts" \
-    python3 -m pytest -s tests/workers/rollout/rollout_vllm/test_vllm_omni_generate_contracts_npu.py
+    python3 -m pytest -s tests/workers/rollout/vllm/test_vllm_omni_generate_contracts_npu.py
 run_test 13 "diffusers FSDP/FSDP2 engine with sequence parallel 2" \
     python3 -m pytest -s tests/workers/test_diffusers_fsdp_engine_sp_npu.py
 # SP=2/SP=4 forward and backward checks require at least four visible NPUs.

@@ -26,7 +26,7 @@ from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
 from verl_omni.trainer.omni import OmniPPOTrainerColocateAsync, OmniPPOTrainerSeparateAsync, OmniPPOTrainerSync
 from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
-from verl_omni.trainer.rollout_consistency import compute_rollout_corr_metrics_from_batch
+from verl_omni.trainer.utils.rollout_consistency import compute_rollout_corr_metrics_from_batch
 
 
 def _trainer(cls: type[OmniPPOTrainer], *overrides: str, config_name: str = "omni_trainer") -> OmniPPOTrainer:

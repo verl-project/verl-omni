@@ -17,9 +17,20 @@
 from torch import nn
 from transformers import GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
-from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextModel
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextModel, Qwen3_5MoeTextRotaryEmbedding
 from vllm_omni.model_executor.models.fish_omni.configuration_fish_omni import FishOmniConfig
 from vllm_omni.model_executor.models.fish_realtime.audio_encoder import FishCausalAudioEncoder, precompute_freqs_cis
+
+
+class FishTextRotaryEmbedding(Qwen3_5MoeTextRotaryEmbedding):
+    def _apply(self, fn, recurse=True):
+        def preserve_frequency(tensor):
+            converted = fn(tensor)
+            if converted.dtype != tensor.dtype:
+                return tensor.to(device=converted.device)
+            return converted
+
+        return super()._apply(preserve_frequency, recurse=recurse)
 
 
 class FishThinker(PreTrainedModel, GenerationMixin):
@@ -33,23 +44,32 @@ class FishThinker(PreTrainedModel, GenerationMixin):
     _keys_to_ignore_on_load_unexpected = [r"^mtp\."]
     _is_stateful = True
 
+    @classmethod
+    def _can_set_experts_implementation(cls):
+        return Qwen3_5MoeTextModel._can_set_experts_implementation()
+
     def __init__(self, config):
         super().__init__(config)
         if not config.is_thinker_only:
             raise ValueError("Expected a Fish Realtime1-Mini-Thinker checkpoint")
         text = config.text_config
+        if text._attn_implementation is None:
+            text._attn_implementation = config._attn_implementation
+        if text._experts_implementation is None:
+            text._experts_implementation = config._experts_implementation
         self.audio_encoder = FishCausalAudioEncoder(config.audio_encoder_config)
         self.model = nn.Module()
         self.model.language_model = Qwen3_5MoeTextModel(text)
+        self.model.language_model.rotary_emb = FishTextRotaryEmbedding(text)
         self.lm_head = nn.Linear(text.hidden_size, text.vocab_size, bias=False)
         self.post_init()
 
-    def reset_audio_rope(self):
-        """Restore the non-persistent audio RoPE cache after HF materializes meta buffers."""
-        encoder = self.audio_encoder
-        encoder.freqs_cis = precompute_freqs_cis(
-            encoder.max_source_positions, encoder.head_dim, base=getattr(encoder.config, "rope_base", 10000.0)
-        ).to(encoder.conv2d1.weight.device)
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        if isinstance(module, FishCausalAudioEncoder) and module.pe_mode == "rope":
+            module.freqs_cis = precompute_freqs_cis(
+                module.max_source_positions, module.head_dim, base=getattr(module.config, "rope_base", 10000.0)
+            ).to(module.conv2d1.weight.device)
 
     def get_input_embeddings(self):
         return self.model.language_model.embed_tokens
@@ -68,6 +88,11 @@ class FishThinker(PreTrainedModel, GenerationMixin):
             embeddings = embeddings.masked_scatter(mask.unsqueeze(-1), audio.to(embeddings))
         elif mask.any():
             raise ValueError("Missing audio for Fish prompt")
+        elif self.audio_encoder.conv2d1.weight.requires_grad:
+            frames = embeddings.new_zeros((self.audio_encoder.num_mel_bins, 1))
+            audio = self.audio_encoder(frames, input_ids.new_ones(1))
+            zero_audio_gradient = audio[:0].sum().to(embeddings)
+            embeddings = embeddings + zero_audio_gradient
         outputs = self.model.language_model(
             inputs_embeds=embeddings, position_ids=position_ids, attention_mask=attention_mask, use_cache=False
         )

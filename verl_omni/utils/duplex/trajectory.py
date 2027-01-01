@@ -442,7 +442,10 @@ def trajectory_audio_intervals(
             no audio embeddings.
     """
     client_chunks = iter(trajectory.client_audio_chunks)
-    cursor = 0.0
+    # The cursor accumulates an integer embedding count and divides once:
+    # summing per-unit float durations drifts (0.2 + 0.2 + 0.2 -> 0.6000000000000001)
+    # and would push a unit that ends exactly at a window edge into it.
+    cursor_embeddings = 0
     intervals: list[tuple[float, float]] = []
     for decision in trajectory.unit_decisions(silence_token_ids=frozenset()):
         if decision.origin == ORIGIN_ENGINE:
@@ -459,9 +462,10 @@ def trajectory_audio_intervals(
             raise RecordSetError(
                 f"duplex episode {trajectory.session_id}: unit {decision.unit_index} carries no audio embeddings"
             )
-        duration = num_audio_tokens / audio_embeddings_per_second
-        intervals.append((cursor, cursor + duration))
-        cursor += duration
+        start = cursor_embeddings / audio_embeddings_per_second
+        end = (cursor_embeddings + num_audio_tokens) / audio_embeddings_per_second
+        intervals.append((start, end))
+        cursor_embeddings += num_audio_tokens
     return intervals
 
 

@@ -26,7 +26,7 @@ from verl.utils.distributed.device import get_device_name
 from verl.workers.config.distillation import DistillationConfig
 from verl.workers.engine_workers import DetachActorWorker
 
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker
 
 

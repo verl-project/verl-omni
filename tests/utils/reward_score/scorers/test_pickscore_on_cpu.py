@@ -16,7 +16,7 @@
 import pytest
 import torch
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError
+from verl_omni.protocol.rollout_media import ArtifactContractError
 from verl_omni.utils.reward_score.scorers import pickscore as port
 from verl_omni.utils.reward_score.scorers.base import RewardScorer
 from verl_omni.utils.reward_score.scorers.registry import get_scorer_cls, peek_registered_scorers

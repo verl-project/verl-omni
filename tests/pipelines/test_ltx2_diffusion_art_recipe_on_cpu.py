@@ -31,7 +31,7 @@ from verl_omni.agent_loop.diffusion_agent_loop import _config_to_sampling_dict
 from verl_omni.pipelines.ltx2_diffusion_art.config import LTXARTPipelineConfig
 from verl_omni.pipelines.ltx2_flow_grpo.common import LTX_NEUTRAL_GUIDANCE
 from verl_omni.trainer.diffusion.diffusion_algos import DiffusionARTLoss
-from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 def test_recipe_launcher_composes_validates_and_keeps_training_rollouts_cfg_only(tmp_path):

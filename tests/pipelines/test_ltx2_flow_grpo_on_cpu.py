@@ -49,8 +49,8 @@ from verl_omni.pipelines.ltx2_flow_grpo.rollout_prompt import prepare_ltx2_promp
 from verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter import LTX23PipelineWithLogProb
 from verl_omni.pipelines.model_base import DiffusionI2IModelBase, DiffusionModelBase, VllmOmniPipelineBase
 from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
-from verl_omni.pipelines.utils import prepare_model_inputs
 from verl_omni.utils.dataset.rl_dataset import RLHFDataset, create_rl_dataset
+from verl_omni.workers.utils.diffusion import prepare_model_inputs
 
 
 def test_ltx2_reference_lora_targets_are_complete() -> None:

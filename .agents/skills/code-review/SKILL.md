@@ -1,9 +1,9 @@
 ---
-name: self-review
-description: "Review your own verl-omni branch against the project rubric before opening or updating a PR. Use before submitting a contribution, or whenever asked to self-review. Report-only: covers technical purpose, code quality, goal completeness and validation evidence, with a READY / NEEDS CHANGES verdict. Never edits files."
+name: code-review
+description: "Review a verl-omni change before submission, or review someone else's PR. Use for self-review and for AI-assisted review of others. Report-only: necessity-first, with verl-omni wire, media, distributed, and weight-sync checks. Never edits files."
 ---
 
-# Self-review
+# Code review
 
 Review the **whole** change, not only its latest commit. Keep the report
 proportional to the diff; a small fix does not need a technical essay.
@@ -12,10 +12,31 @@ Report-only — do **not** edit, commit, or push as part of reviewing. Once the
 contributor makes fixes, load [commit-and-pr](../commit-and-pr/SKILL.md) for the
 commit/PR conventions and [run-cpu-tests](../run-cpu-tests/SKILL.md) for tests.
 
-## 1. Establish scope
+This skill covers two jobs:
+
+- **Self-review:** the contributor's own branch, before opening or updating a PR.
+- **Review of others:** someone else's pull request.
+
+## 1. Isolate the working tree
+
+Self-review inspects the current branch, including `git diff --cached` and
+`git diff` for uncommitted work.
+
+When reviewing someone else's PR, never switch, create, rebase, or dirty the
+current branch. Pass the PR number: `gh pr diff <N>` and
+`gh pr view <N> --comments`. Default `gh pr diff` / `gh pr view` follow the
+current branch, and `gh pr view` without `--comments` omits comment and review
+bodies. `--comments` still omits inline review-thread comments; fetch those with
+`gh api --paginate repos/<owner>/<repo>/pulls/<N>/comments`. For repo-wide context, use a
+throwaway detached worktree at the fetched head (`pull/<N>/head`). Remove that
+worktree when the review ends.
+
+## 2. Establish scope
 
 Identify the intended base and its remote; a stacked PR may not target `main`.
-Record the exact base and head SHAs, then inspect the whole three-dot diff:
+Record the exact base and head SHAs, then inspect the whole three-dot diff.
+
+Self-review:
 
 ```bash
 git remote -v
@@ -24,13 +45,27 @@ git rev-parse <base-ref> HEAD
 git diff <base-ref>...HEAD
 ```
 
+Review of others, from the detached worktree or with `gh`, never from the
+current branch `HEAD`:
+
+```bash
+gh pr view <N> --json title,body,baseRefName,baseRefOid,headRefOid
+gh pr diff <N>
+gh pr view <N> --comments
+gh api --paginate repos/<owner>/<repo>/pulls/<N>/comments
+```
+
 Do not replace this with a last-commit review. A two-dot comparison against newer
 `main` includes main-only changes; check the merge base before calling those
 regressions. Use individual commits for history, not to omit parts of the final
-diff. For local uncommitted work, also inspect `git diff --cached` and `git diff`.
-Re-check affected evidence if the reviewed head changes.
+diff. Re-check affected evidence if the reviewed head changes.
 
-## 2. Read the applicable rules
+Read the full conversation each round, including issue comments, review bodies,
+and inline review-thread comments. Do not infer status from the head timestamp:
+feedback newer than the head commit may be retracted or answered without a
+new commit. Check summaries against the source.
+
+## 3. Read the applicable rules
 
 `AGENTS.md` is the top-level contract. Read the current guides, not a remembered
 copy. Formatting and project-specific conventions belong to these sources:
@@ -45,33 +80,32 @@ copy. Formatting and project-specific conventions belong to these sources:
 | tests | `.agents/rules/testing.md`, `docs/contributing/testing_guide.md` |
 | recurring traps | `docs/contributing/common_pitfalls.md` |
 | CI / GPU smoke | `docs/contributing/ci_cd.md`, `docs/contributing/gpu_smoke_tests.md` |
+| GitHub discussion | `docs/community/ai-collaboration.md` |
 
-## 3. Review and report in four parts
+## 4. Review in necessity-first order
 
-### A. Purpose and technical background
+Inspect changed lines **and their execution context**. Flag in this order. A
+user-named focus adds an axis; it does not replace the order.
 
-Summarize the problem, the mechanism being changed, and why the change is needed.
-Trace the relevant callers and consumers: e.g. config → allocation → worker,
-rollout → replay → loss, or adapter export → binding → forward. Check whether an
-existing implementation already solves it before recommending another abstraction.
+1. **Necessity.** For every addition ask why it exists. Hooks, protections,
+   abstractions, and defensive checks must justify themselves. Default: delete it.
+2. **Scope.** One goal per change. Work beyond it drops or splits to its own PR.
+3. **Silent fallbacks.** Catch-and-continue, version-compat branches, silent
+   downgrades, and untracked fallbacks: drop them and fix formally.
+4. **Reuse.** Prefer extending existing infra over a parallel mechanism.
+5. **Correctness.** Tensor shape/dtype/device, gradients, wire compatibility,
+   concurrency, resource lifetime, plus the project checks below.
+6. **Tests and evidence.** A test ships only for a non-trivial change with a
+   distinct failure mode. Choose the layer from the testing guide: L1 CPU, L2
+   GPU smoke, L3 numerical comparison, L4 real-weight convergence.
+7. **Readability and docs.** Flag names that hide intent, and docs that drift
+   from the code contract.
+8. **Style last.** Formatter, typing, and naming nits stay low priority.
 
-### B. Code quality and correctness
-
-Inspect changed lines **and their execution context**, using the code-style rules.
-Classify findings by subject; these categories are not severity levels:
-
-| Category | Inspect |
-| --- | --- |
-| Correctness | tensor shape/dtype/device, gradients, wire compatibility, concurrency and resource lifetime |
-| Performance | host/device synchronization, allocation, hot-loop overhead and measured workload equivalence |
-| Maintainability | ownership, reuse, imports, naming and unnecessary abstractions |
-| Style | clarity, useful comments/types and consistency beyond automated formatting |
-| Process | reproducible tests, dependency compatibility and evidence for the claimed scope |
-
-Mark an issue **blocking** or **non-blocking** from its impact, independently of
-category. Missing critical validation can block; a naming preference usually
-cannot. Do not invent findings to avoid saying the code is sound, or impose
-source-line limits, blanket bans on framework hooks, or formatter-only nits.
+Mark an issue **blocking** or **non-blocking** from its impact. Missing critical
+validation can block; a naming preference usually cannot. Do not invent findings
+to avoid saying the code is sound, or impose source-line limits, blanket bans on
+framework hooks, or formatter-only nits.
 
 Project-specific checks:
 
@@ -92,66 +126,80 @@ Project-specific checks:
   event-loop lifecycle, and avoid demanding inlining for legitimate
   compiled patterns, multiline templates, or hot-path allocations (see
   `.agents/rules/code-style.md`).
+- **Performance:** host/device synchronization, allocation, hot-loop overhead,
+  and measured workload equivalence. Timing claims identify the baseline,
+  workload, hardware, warmup, and samples.
+- **Pins and gates:** check `.github/*_pin.txt` before blaming the patch for an
+  import failure. Read each automated gate's actual scope. "Engine initialized"
+  is not a completed GPU e2e.
 
-Each finding needs: **severity + category + evidence tag → `path:line` → triggering
-input/path → impact and why → concrete fix or next verification step**.
+Verify every finding against the tree, call paths, tests, and cited refs. Do not
+trust the PR story. Resolve cited issues, PRs, and commits and check that they
+cover the claim. Do not infer AI authorship from code style.
 
-### C. Goal completeness
+## 5. Self-review report
 
-Compare the final diff with the issue and PR description. List unmet requirements,
-unsupported configurations, prerequisite PRs and changed defaults/compatibility.
-An intentional limitation is not a proven bug, but must not be presented as
-implemented or validated support. Check that examples and docs use the same
-contract as the code.
+Keep a proportional four-part report:
 
-### D. Validation and accountability
+- **Purpose:** the problem, the mechanism, and why the change is needed. Trace
+  callers and consumers. Check whether an existing implementation already solves
+  it.
+- **Quality and correctness:** findings from the order above, each with
+  severity, `path:line`, triggering path, impact, and a concrete fix.
+- **Goal completeness:** unmet requirements, unsupported configurations,
+  prerequisite PRs, and changed defaults. An intentional limitation must not be
+  presented as implemented support.
+- **Validation:** separate what you ran from author-reported evidence. Give the
+  exact command and result, or **not run**. Associate logs with the tested
+  SHA/config. CPU tests, GPU trainer completion, performance, and convergence
+  are different claims.
 
-Separate what you ran from author-reported evidence and untested paths. Choose the
-required layer from the testing guide; CPU tests, GPU trainer completion,
-performance and convergence are different claims, not interchangeable badges.
-
-- Tag findings **[verified]** (read exact source or reproduced), **[likely]**
-  (inferred, with the missing check named), or **[unchecked]** (not inspected).
-  Keep unchecked items as coverage gaps, not confirmed defects.
-- Give the exact command and result, or **not run**. Associate test logs with the
-  tested SHA/config; a previous head's green check is not current-head evidence.
-- Check `.github/*_pin.txt` and the interpreter/worker source binding before
-  attributing an import or runtime failure to the patch. Compare with the base
-  when needed; a dependency mismatch is not automatically a code regression.
-- Read the automated gates' actual scope. CPU selection does not replace the
-  config-doc, generated-config, device-API, DataProto or other sanity checks.
-- "Engine initialized" is not a completed GPU e2e. For timing claims identify
-  the baseline, workload, hardware, warmup and all measured samples; distinguish
-  actor-only from whole-training time and disclose contention.
-- Assess concrete problems such as swallowed errors, unnecessary fallbacks or
-  unsupported claims; **do not infer AI authorship from code style**. Follow
-  `AGENTS.md` for disclosure and human accountability, and never check off human
-  review on someone else's behalf.
+On a private self-review report, tag findings **[verified]**, **[likely]**, or
+**[unchecked]**. Keep unchecked items as coverage gaps, not confirmed defects.
 
 End with **READY / NEEDS CHANGES**, blocking actions, and residual risks. READY
 means no blockers for the stated scope, not proof of untested GPU behavior or
-convergence. If required evidence is missing, explain why it blocks. If there
-are no findings, say what supports that conclusion rather than just "LGTM".
+convergence. This verdict is a contributor self-check, not a GitHub review
+state. If there are no findings, say what supports that conclusion.
 
-## 4. Handoff, not automatic publication
+## 6. Posted review of someone else's PR
+
+Keep the posted review compact. Each finding is `path:line`, an imperative ask,
+and at most one supporting fact. Verify silently; do not decorate posted
+findings with `[verified]` tags.
+
+Register follows the poster's role. A non-committer posts suggestions: findings,
+evidence, and fix directions, with no merge-gating verdict. CI admission and
+merge verdicts belong to committers.
+
+A re-review accounts for every previously posted finding: fixed, still open, or
+retracted with evidence, in terms the author can resolve.
+
+Do not infer AI authorship from style. Never check off human review on someone
+else's behalf.
+
+## 7. Final cite and wording pass
+
+Before handing over or posting a review, re-read every finding at its cite.
+Check that each `path:line` matches the tree, that no word overstates the code,
+that links resolve, and that the posted shape holds. This pass checks words
+only: no new findings and no re-scoring. Fix or retract mismatches before
+handover.
+
+## 8. Handoff, not automatic publication
 
 Iterate after the contributor fixes findings. Keep review notes out of the code
 diff. Suggest updating the PR description when scope or evidence changes.
 
-Publishing follows the accountability rules in `AGENTS.md`: draft review
-comments and replies for the user, and post only what they asked for and
-approved word for word.
+Publishing follows `AGENTS.md` and `docs/community/ai-collaboration.md`: draft
+review comments and replies for the user, and post only what they asked for and
+approved word for word. An AI-assisted review posted from a human account must
+clearly disclose that it was AI-assisted. Name the tool or model only when
+verified. A concise recommended example is `AI-assisted review — <tool>`.
 
 When asked to suggest reviewers, use `docs/community/governance.md` for ownership
 and `.github/CODEOWNERS` for path routing (last matching rule wins). Suggest at
 most two relevant owners; do not automatically tag them.
-
-## Template provenance
-
-The four-part review structure is adapted from
-[Code Review Style Guide](https://github.com/zhaochenyang20/sglang-diffusion-routing/issues/32).
-Project rules take precedence: categories are separate from severity, abstraction
-is contextual, and evidence replaces speculative AI-code detection.
 
 <!--
 MAINTAINER GUIDE — Keep rule details in .agents/rules/ and procedures in docs/.

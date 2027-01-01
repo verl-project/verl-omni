@@ -35,6 +35,7 @@ start/install_mlu.md
 start/models.md
 start/flowgrpo_quickstart.md
 start/diffusion_v1.md
+start/omni_v1.md
 start/multi_node_training.md
 start/model_merger.md
 start/metrics.md
@@ -87,6 +88,7 @@ algo/omni_opd.md
 algo/deterministic_post_training.md
 algo/true_on_policy.md
 algo/rl_kernel_zero_mismatch.md
+algo/duplex_grpo.md
 algo/performance.md
 ```
 
@@ -118,6 +120,7 @@ examples/diffusionopd_trainer.md
 examples/danceopd_trainer.md
 examples/agenticllmgrpo_trainer.md
 examples/tdm_trainer.md
+examples/pdmd_trainer.md
 examples/flowgrpo_trainer_sd35_drm.md
 examples/qwen_image/flowgrpo_trainer_qwen_image.md
 examples/qwen_image_edit/flowgrpo_trainer_qwen_image_edit.md
@@ -141,6 +144,7 @@ examples/dapo_trainer.md
 examples/stage_skip.md
 examples/qwen3_tts/grpo_trainer_qwen3_tts.md
 examples/minicpm_o/opd_trainer_minicpm_o.md
+examples/minicpm_o/grpo_trainer_minicpm_o.md
 ```
 
 ```{toctree}
@@ -181,8 +185,10 @@ contributing/editing-agent-instructions.md
 contributing/ci_cd.md
 contributing/pr_lint_checks.md
 contributing/testing_guide.md
+contributing/testing_a_new_model.md
 contributing/integrating_prompt_embedding_cache.md
 contributing/integrating_an_omni_model.md
+contributing/integrating_a_duplex_model.md
 contributing/integrating_a_diffusion_model.md
 contributing/integrating_an_i2i_diffusion_model.md
 contributing/integrating_a_non_diffusers_model.md
@@ -200,6 +206,7 @@ contributing/common_pitfalls.md
 :caption: Community
 
 community/governance.md
+community/ai-collaboration.md
 ```
 
 ## Contribution
@@ -242,11 +249,11 @@ the matching checks:
 | `ci-e2e-omni` | Omni trainer e2e GPU smoke (2 GPUs), gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
 | `ci-e2e-diffusion` | Diffusion trainer e2e GPU smoke (4 GPUs), gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
 | `ready-for-ci` | The whole CI for the PR: `pr-ci.yml` runs `pr_lint` and matching `cpu_unit_tests` once before the diff-selected GPU smoke groups (up to 8 GPUs) and the full NPU suite, alongside standalone CPU checks (`sanity`, `pre-commit`, `doc`, etc.); a green `ready-for-ci` run means every check the PR's changed paths trigger passed |
+| `ci-doc` | Standalone checks (`pre-commit`, `secrets_scan`, plus path-matched `doc`, `example_docs_links`, `sanity`, and `type_coverage_check`) for docs-only PRs without triggering `pr-ci.yml`; satisfies `ci/label-gate` |
 | `ci-npu` | Full NPU smoke suite (8 NPUs): core and e2e, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
 | `ci-npu-core` | Core NPU smoke tests: rollout, engines, agent loop and reward loop, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
 | `ci-npu-e2e` | NPU end-to-end trainer smokes: FlowGRPO, DanceGRPO, online DPO, DiffusionNFT, GSPO and Qwen3-TTS, gated by `pr_lint` and matching `cpu_unit_tests` in `pr-ci.yml` |
-| `L3-nightly-ci` | Runs the L3 nightly cases on the pull request, only when it changes `verl_omni/**`, `tests/nightly/**`, `pyproject.toml`, the workflow file or the L3 pins (the `paths` filter in `l3_nightly.yml`), alongside standalone checks (does not trigger `pr-ci.yml` lint or CPU unit tests; apply `ready-for-ci` for those); removed on the next push like every label containing `ci` |
-| `L4-npu-ci` | Runs L4 convergence on the current PR head (8 NPU runner, all registered cases), subject to the workflow paths filter. Release-readiness signal only; removed on the next push and cancelled when revoked. |
+| `L3-nightly-ci` | Runs the L3 nightly cases on the pull request, only when it changes `verl_omni/**`, `tests/nightly/**`, `pyproject.toml`, the workflow file or the L3 pins (the `paths` filter in `l3_nightly.yml`), alongside standalone checks (does not trigger `pr-ci.yml` lint or CPU unit tests and leaves `ci/label-gate` pending; apply `ready-for-ci` for those); removed on the next push like every label containing `ci` |
+| `L4-npu-ci` | Runs L4 convergence on the current PR head (8 NPU runner, all registered cases), subject to the workflow paths filter. Release-readiness signal only (leaves `ci/label-gate` pending); removed on the next push and cancelled when revoked. |
 
-Labels containing `ci` are removed automatically when new commits are pushed; re-apply the
-label after each update.
+Until a maintainer applies a PR-CI label or `ci-doc`, `drop-ci-labels.yml` keeps the `ci/label-gate` commit status `pending` so unlabeled pull requests do not appear all-green. Labels containing `ci` are removed automatically when new commits are pushed, returning `ci/label-gate` to `pending`; re-apply the label after each update.

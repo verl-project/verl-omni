@@ -63,7 +63,7 @@ def make_trainer(
             profiler_start=lambda: events.append(("controller", "start", trainer.global_steps)),
             profiler_stop=lambda: events.append(("controller", "stop", trainer.global_steps)),
         )
-        monkeypatch.setattr("verl_omni.utils.nsight.get_platform", lambda: platform)
+        monkeypatch.setattr("verl_omni.trainer.utils.nsight.get_platform", lambda: platform)
     trainer._init_profile_state()
     trainer.use_teacher_policy = False
     trainer.ref_policy_wg = None

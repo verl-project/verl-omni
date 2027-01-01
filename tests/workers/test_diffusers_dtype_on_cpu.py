@@ -166,7 +166,13 @@ def test_bare_string_island_declaration_is_normalized():
     assert model.regular.weight.dtype == torch.bfloat16
 
 
-def test_qwen21_timestep_frequencies_survive_uniform_cast_on_loaded_and_meta_ranks(tmp_path):
+@pytest.mark.parametrize(
+    ("lora_rank", "model_dtype", "param_dtype"),
+    [(64, torch.bfloat16, None), (0, torch.float32, torch.bfloat16)],
+)
+def test_qwen21_timestep_frequencies_survive_uniform_cast_on_loaded_and_meta_ranks(
+    tmp_path, lora_rank, model_dtype, param_dtype
+):
     from accelerate import init_empty_weights
 
     from tests.model_merger.model_fixtures import tiny_transformer
@@ -177,8 +183,8 @@ def test_qwen21_timestep_frequencies_survive_uniform_cast_on_loaded_and_meta_ran
     assert expected.dtype == torch.float32
     assert not torch.equal(expected, expected.bfloat16().float())
     tiny.save_pretrained(tmp_path)
-    model_class = QwenImage21DiffusionNFT.diffusers_model_class(None)
-    loaded = model_class.from_pretrained(tmp_path, torch_dtype=torch.bfloat16)
+    model_class = QwenImage21DiffusionNFT.diffusers_model_class(SimpleNamespace(lora_rank=lora_rank))
+    loaded = model_class.from_pretrained(tmp_path, torch_dtype=model_dtype)
     with init_empty_weights(include_buffers=False):
         meta = model_class.from_config(tiny.config)
     assert next(meta.parameters()).is_meta
@@ -186,10 +192,11 @@ def test_qwen21_timestep_frequencies_survive_uniform_cast_on_loaded_and_meta_ran
     for model in (loaded, meta):
         _cast_loaded_diffusers_module(
             model,
-            torch.bfloat16,
+            model_dtype,
             preserve_fp32_modules=QwenImage21DiffusionNFT.preserve_fp32_modules(),
         )
-        assert {parameter.dtype for parameter in model.parameters()} == {torch.bfloat16}
+        assert {parameter.dtype for parameter in model.parameters()} == {model_dtype}
+        assert _fsdp_param_dtype(model, torch.bfloat16) == param_dtype
         torch.testing.assert_close(model.time_text_embed.time_proj.freqs, expected, atol=0, rtol=0)
         assert "time_text_embed.time_proj.freqs" not in model.state_dict()
 

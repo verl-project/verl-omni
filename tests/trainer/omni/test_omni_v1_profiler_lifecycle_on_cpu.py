@@ -29,7 +29,7 @@ from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
 @pytest.fixture(autouse=True)
 def ray_get(monkeypatch: pytest.MonkeyPatch) -> Mock:
     get = Mock(return_value=None)
-    monkeypatch.setattr("verl_omni.trainer.perf_profiler_trigger.ray.get", get)
+    monkeypatch.setattr("verl_omni.trainer.utils.perf_profiler_trigger.ray.get", get)
     return get
 
 
