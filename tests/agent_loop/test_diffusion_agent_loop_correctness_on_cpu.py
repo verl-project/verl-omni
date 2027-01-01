@@ -733,19 +733,32 @@ def test_actor_class_write_attr_is_already_bound():
 
 
 @pytest.mark.asyncio
-async def test_write_diffusion_trajectories_helper_avoids_actorclass_bind(monkeypatch):
-    """Module helper is what composite must call — no ActorClass-bound self."""
-    captured = {}
-    internal = SimpleNamespace(
-        prompt_ids=torch.tensor([[1, 2]]),
-        response_diffusion_output=torch.zeros(1, 3, 2, 2),
-        response_logprobs=None,
-        reward_score=None,
-        num_turns=1,
-        extra_fields={},
-    )
+@pytest.mark.parametrize(
+    ("enabled", "step", "validate", "expect_identity"),
+    [(True, 1, False, True), (False, 1, False, False), (True, 2, False, False), (True, 1, True, False)],
+)
+async def test_write_diffusion_trajectories_helper_avoids_actorclass_bind(
+    monkeypatch, enabled, step, validate, expect_identity
+):
+    """Exercise the module helper used by composite and read its row metadata back."""
+    from verl_omni.tools.step1_training_capture import STEP1_CAPTURE_DIR_ENV, STEP1_ROW_KEY
 
-    monkeypatch.setattr(diffusion_agent_loop_tq, "list_of_dict_to_tensordict", lambda rows: rows)
+    if enabled:
+        monkeypatch.setenv(STEP1_CAPTURE_DIR_ENV, "/unused-step1-capture")
+    else:
+        monkeypatch.delenv(STEP1_CAPTURE_DIR_ENV, raising=False)
+    captured = {}
+    outputs = []
+    for session in (1, 0):
+        internal = SimpleNamespace(
+            prompt_ids=torch.tensor([[1, 2]]),
+            response_diffusion_output=torch.zeros(1, 3, 2, 2),
+            response_logprobs=None,
+            reward_score=10.0 + session,
+            num_turns=1,
+            extra_fields={"global_steps": step - 1},
+        )
+        outputs.append((session, internal))
 
     async def fake_kv_batch_put(*, keys, fields, tags, partition_id):
         captured.update(keys=keys, fields=fields, tags=tags, partition_id=partition_id)
@@ -753,20 +766,32 @@ async def test_write_diffusion_trajectories_helper_avoids_actorclass_bind(monkey
     monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", fake_kv_batch_put)
 
     await write_diffusion_trajectories_to_tq(
-        [(0, internal)],
+        outputs,
         uid="sample",
-        trajectory={"validate": False, "step": 7},
-        validate=False,
-        global_steps=7,
+        trajectory={"validate": validate, "step": step},
+        validate=validate,
+        global_steps=step,
         index=3,
         gen_batch_seq=1,
     )
 
-    assert captured["keys"] == ["sample_0_0"]
-    assert captured["partition_id"] == "train"
+    assert captured["keys"] == ["sample_1_0", "sample_0_0"]
+    assert captured["partition_id"] == ("val" if validate else "train")
     assert captured["tags"][0]["prompt_index"] == 3
     assert captured["tags"][0]["gen_batch_seq"] == 1
-    assert captured["tags"][0]["global_steps"] == 7
+    assert captured["tags"][0]["global_steps"] == step - 1
+    meta = KVBatchMeta(keys=captured["keys"], tags=captured["tags"], partition_id=captured["partition_id"])
+
+    def get_rows(*, keys, **kwargs):
+        return captured["fields"][[captured["keys"].index(key) for key in keys]]
+
+    monkeypatch.setattr(tq_utils.tq, "kv_batch_get", get_rows)
+    data = tq_utils.diffusion_tq_batch_to_dataproto(meta)
+    torch.testing.assert_close(data.batch["rm_scores"].flatten(), torch.tensor([10.0, 11.0]))
+    if expect_identity:
+        assert data.non_tensor_batch[STEP1_ROW_KEY].tolist() == ["sample_0_0", "sample_1_0"]
+    else:
+        assert STEP1_ROW_KEY not in data.non_tensor_batch
 
 
 def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
