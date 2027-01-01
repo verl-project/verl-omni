@@ -115,6 +115,9 @@ algorithm:
   # DiffusionNFT advantage mapping mode before reward-probability scaling
   adv_mode: continuous
 
+  # OmniNFT per-sample active routing weight normalization: none (default), l1, or l2
+  routing_weight_norm: none
+
   # DiffusionART-Pairwise: replace scalar rewards by random disjoint-pair win/lose labels in the guidance covariance
   art_pairwise_reward: false
 

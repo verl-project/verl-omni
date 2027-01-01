@@ -14,6 +14,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from omegaconf import OmegaConf
+from omegaconf.errors import InterpolationToMissingValueError, MissingMandatoryValue
+
+VALID_ROUTING_WEIGHT_NORMS = frozenset({"none", "l1", "l2"})
 
 
 def _select(config: Any, path: str, default: Any = None) -> Any:
@@ -27,15 +30,68 @@ def _select(config: Any, path: str, default: Any = None) -> Any:
     if OmegaConf.is_config(config):
         value = OmegaConf.select(config, path, default=default)
         return default if value is None else value
+    missing = object()
     value = config
     for part in path.split("."):
         if value is None:
             return default
         if hasattr(value, "get"):
-            value = value.get(part, default)
+            try:
+                value = value.get(part, missing)
+            except AttributeError:
+                return default
         else:
-            value = getattr(value, part, default)
+            value = getattr(value, part, missing)
+        if value is missing:
+            return default
     return default if value is None else value
+
+
+def check_routing_weight_norm(value: Any) -> str:
+    """Validate a single ``routing_weight_norm`` value."""
+    if not isinstance(value, str) or value not in VALID_ROUTING_WEIGHT_NORMS:
+        raise ValueError(
+            f"Invalid routing_weight_norm: {value!r}. Must be one of {sorted(VALID_ROUTING_WEIGHT_NORMS)}."
+        )
+    return value
+
+
+def validate_routing_weight_norm(config: Any, *, loss_supports_norm: bool | None = None) -> str:
+    """Validate ``algorithm.routing_weight_norm`` and reject non-default values outside OmniNFT."""
+    algorithm_cfg = _select(config, "algorithm")
+    if algorithm_cfg is None:
+        norm: Any = "none"
+    elif OmegaConf.is_config(algorithm_cfg):
+        try:
+            norm = OmegaConf.select(algorithm_cfg, "routing_weight_norm", default="none", throw_on_missing=True)
+        except (MissingMandatoryValue, InterpolationToMissingValueError) as exc:
+            raise ValueError(
+                f"Invalid routing_weight_norm: '???'. Must be one of {sorted(VALID_ROUTING_WEIGHT_NORMS)}."
+            ) from exc
+    elif isinstance(algorithm_cfg, Mapping):
+        try:
+            norm = algorithm_cfg["routing_weight_norm"]
+        except (KeyError, AttributeError):
+            norm = "none"
+    else:
+        norm = getattr(algorithm_cfg, "routing_weight_norm", "none")
+
+    norm = check_routing_weight_norm(norm)
+    if norm == "none":
+        return norm
+
+    trainer_type = _select(algorithm_cfg, "trainer_type")
+    supported = (
+        loss_supports_norm
+        if loss_supports_norm is not None
+        else _select(config, "actor_rollout_ref.actor.diffusion_loss.loss_mode") == "omni_nft"
+    )
+    if not supported or trainer_type != "direct_preference":
+        raise ValueError(
+            f"algorithm.routing_weight_norm={norm!r} is only supported by the omni_nft loss "
+            "with algorithm.trainer_type='direct_preference'."
+        )
+    return norm
 
 
 def is_diffusion_step_execution_enabled(rollout_config: Any) -> bool:
@@ -735,6 +791,7 @@ def validate_config(config: Any) -> None:
     _validate_dynamic_resource_scheduling(config)
 
     _apply_deprecated_trainer_train_ar(config)
+    validate_routing_weight_norm(config)
     _instantiate_algorithm_config(config)
     _validate_composite_policy_gradient_config(config)
     _validate_separate_config(config)

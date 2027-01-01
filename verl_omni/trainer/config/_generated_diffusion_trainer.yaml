@@ -721,6 +721,7 @@ algorithm:
   train_timestep_range: null
   train_timestep_count: null
   adv_mode: continuous
+  routing_weight_norm: none
   art_pairwise_reward: false
   art_exclude_final_step: true
   art_split_groups_across_updates: true

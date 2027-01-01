@@ -67,7 +67,7 @@ from verl_omni.protocol.rollout_media import (
     validate_previews,
     validate_visual_media_batch_rank,
 )
-from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY, get_diffusion_loss_fn
+from verl_omni.trainer.diffusion.diffusion_algos import ESTIMATOR_FIELDS_REGISTRY, OmniNFTLoss, get_diffusion_loss_fn
 from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_data_metrics_diffusion,
     compute_old_policy_metrics,
@@ -117,7 +117,12 @@ from verl_omni.trainer.utils.training_watchdog import build_training_watchdog, r
 from verl_omni.utils.distributed.determinism import determinism_generator
 from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
 from verl_omni.utils.logger.tracking import batch_items, validate_audio_batch
-from verl_omni.utils.misc.config import resolve_lora_config, validate_composite_v1_config, validate_seed_groups
+from verl_omni.utils.misc.config import (
+    resolve_lora_config,
+    validate_composite_v1_config,
+    validate_routing_weight_norm,
+    validate_seed_groups,
+)
 from verl_omni.utils.reward_score.reward_utils import build_reward_extra_batch
 from verl_omni.workers.config import DiffusionTDMConfig
 from verl_omni.workers.config.diffusion.model import (
@@ -205,6 +210,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     def __init__(self, config: DictConfig) -> None:
         import_external_libs(config.actor_rollout_ref.model.get("external_lib"))
         validate_seed_groups(config, supported=self.supports_seed_groups)
+        validate_routing_weight_norm(config)
         self.config = config
         self._is_distillation = config.algorithm.get("trainer_type", "policy_gradient") == "distillation"
         if self._is_distillation:
@@ -216,6 +222,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         loss_mode = config.actor_rollout_ref.actor.diffusion_loss.loss_mode
         self._is_direct_preference = config.algorithm.get("trainer_type", "policy_gradient") == "direct_preference"
+        self._reward_std_ema: dict[str, float] = {}
         if self._is_direct_preference:
             if config.algorithm.get("sample_source", "online") == "offline":
                 raise NotImplementedError(
@@ -914,6 +921,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         """Delegate algorithm-specific rollout-to-actor batch preparation."""
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
         prepare = self._loss_fn.prepare_actor_batch
+        if isinstance(self._loss_fn, OmniNFTLoss):
+            return prepare(batch, reward_tensor, self.config, std_ema_state=self._reward_std_ema)
         if self._actor_batch_seed is None or not _accepts_actor_batch_generator(prepare):
             return prepare(batch, reward_tensor, self.config)
 

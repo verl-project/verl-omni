@@ -15,6 +15,7 @@
 
 import hashlib
 import logging
+import math
 import random
 import zlib
 from abc import ABC, abstractmethod
@@ -41,6 +42,7 @@ from verl_omni.trainer.diffusion.distillation.tdm import (
     tdm_fake_score_loss,
     tdm_surrogate_loss,
 )
+from verl_omni.utils.misc.config import validate_routing_weight_norm
 from verl_omni.workers.config import DiffusionActorConfig
 
 logger = logging.getLogger(__name__)
@@ -93,6 +95,7 @@ class DiffusionLossFn(ABC):
     requires_whole_groups: bool = False
     # Whether the loss needs rollouts that share an initial seed; other losses refuse ``rollout.seed_group_size``.
     uses_seed_groups: bool = False
+    supports_routing_weight_norm: bool = False
 
     def validate_inputs(
         self,
@@ -158,18 +161,20 @@ class DiffusionLossFn(ABC):
         """
         return batch
 
-    @staticmethod
-    def validate_trainer_config(config: Any) -> None:
+    @classmethod
+    def validate_trainer_config(cls, config: Any) -> None:
         """Fail at trainer start on settings this loss cannot honour.
 
         Called by the direct-preference trainers at start. DGPO, AWM and CRD consume
         ``algorithm.train_timestep_range`` and ``algorithm.train_timestep_count``, so the other direct-preference
-        losses reject them instead of silently ignoring them.
+        losses reject them instead of silently ignoring them. Only OmniNFT consumes
+        ``algorithm.routing_weight_norm``.
         """
         algorithm_cfg = config.algorithm
         for key in ("train_timestep_range", "train_timestep_count"):
             if getattr(algorithm_cfg, key, None) is not None:
                 raise ValueError(f"algorithm.{key} is only used by the dgpo, awm and crd losses.")
+        validate_routing_weight_norm(config, loss_supports_norm=cls.supports_routing_weight_norm)
 
 
 DIFFUSION_LOSS_REGISTRY: dict[str, DiffusionLossFn] = {}
@@ -1119,11 +1124,19 @@ class DiffusionNFTLoss(DiffusionLossFn):
 class OmniNFTLoss(DiffusionNFTLoss):
     """Two-branch DiffusionNFT objective for joint audio-video generation."""
 
+    supports_routing_weight_norm = True
+
     @classmethod
     def validate_trainer_config(cls, config: Any) -> None:
         """Reject single-latent timestep staging before starting OmniNFT workers."""
         super().validate_trainer_config(config)
-        if config.actor_rollout_ref.actor.get("enable_timestep_staging", False):
+        actor_cfg = config.actor_rollout_ref.actor
+        enable_staging = (
+            actor_cfg.get("enable_timestep_staging", False)
+            if hasattr(actor_cfg, "get")
+            else getattr(actor_cfg, "enable_timestep_staging", False)
+        )
+        if enable_staging:
             raise ValueError(
                 "OmniNFT does not support timestep staging for joint video/audio inputs; "
                 "set actor_rollout_ref.actor.enable_timestep_staging=False."
@@ -1291,6 +1304,138 @@ class OmniNFTLoss(DiffusionNFTLoss):
         return DiffusionLossResult(loss=loss, metrics=metrics)
 
     @staticmethod
+    def _validate_reward_valid_mask(
+        valid_mask: torch.Tensor,
+        scores: torch.Tensor,
+        groups: Mapping[Any, list[int]],
+    ) -> torch.Tensor:
+        if valid_mask.shape != scores.shape or valid_mask.dtype != torch.bool:
+            raise ValueError(
+                f"OmniNFT reward_valid_mask must be bool with shape {tuple(scores.shape)}, "
+                f"got dtype={valid_mask.dtype} shape={tuple(valid_mask.shape)}."
+            )
+        mask = valid_mask.to(device=scores.device)
+        for group_id, indices in groups.items():
+            if len(indices) <= 1:
+                continue
+            group_mask = mask[indices]
+            if not bool((group_mask == group_mask[0:1]).all()):
+                raise ValueError(
+                    f"OmniNFT reward_valid_mask must be invariant across rollouts sharing prompt uid {group_id!r}."
+                )
+        return mask
+
+    @staticmethod
+    def _resolve_component_std(
+        batch_std: torch.Tensor,
+        prev_ema: float | None,
+        *,
+        use_ema_for_batch: bool,
+        ema_decay: float,
+    ) -> tuple[torch.Tensor, float | None]:
+        batch_std_val = float(batch_std.item())
+        if prev_ema is None or not math.isfinite(prev_ema) or prev_ema <= 0.0:
+            seed = batch_std_val if math.isfinite(batch_std_val) and batch_std_val > 0.0 else None
+            return batch_std, seed
+        if not math.isfinite(batch_std_val):
+            resolved = (
+                torch.tensor(prev_ema, device=batch_std.device, dtype=batch_std.dtype)
+                if use_ema_for_batch
+                else batch_std
+            )
+            return resolved, None
+        updated_ema = ema_decay * prev_ema + (1.0 - ema_decay) * batch_std_val
+        if not math.isfinite(updated_ema):
+            return batch_std, None
+        resolved = (
+            torch.tensor(updated_ema, device=batch_std.device, dtype=batch_std.dtype)
+            if use_ema_for_batch
+            else batch_std
+        )
+        return resolved, updated_ema
+
+    @staticmethod
+    def _compute_masked_global_stds(
+        scores: torch.Tensor,
+        valid_mask: torch.Tensor,
+        groups: Mapping[Any, list[int]],
+        *,
+        reward_names: Sequence[str] | None,
+        std_ema_state: dict[str, float] | None,
+        ema_decay: float,
+        min_applicable_prompts_for_batch_std: int,
+    ) -> torch.Tensor:
+        num_components = scores.shape[1]
+        if reward_names is not None and len(reward_names) != num_components:
+            raise ValueError(
+                f"OmniNFT reward_names count {len(reward_names)} does not match "
+                f"reward component count {num_components}."
+            )
+        stds = torch.ones(num_components, device=scores.device, dtype=scores.dtype)
+        pending_ema_updates: dict[str, float] = {}
+        for col in range(num_components):
+            col_valid = valid_mask[:, col]
+            applicable_prompts = sum(bool(valid_mask[indices[0], col]) for indices in groups.values())
+            if applicable_prompts == 0:
+                continue
+            batch_std = scores[col_valid, col].std(correction=0)
+            if std_ema_state is None:
+                stds[col] = batch_std
+                continue
+            key = reward_names[col] if reward_names is not None else str(col)
+            prev_ema = pending_ema_updates.get(key, std_ema_state.get(key))
+            use_ema_for_batch = applicable_prompts < min_applicable_prompts_for_batch_std and applicable_prompts < len(
+                groups
+            )
+            stds[col], next_ema = OmniNFTLoss._resolve_component_std(
+                batch_std,
+                prev_ema,
+                use_ema_for_batch=use_ema_for_batch,
+                ema_decay=ema_decay,
+            )
+            if next_ema is not None:
+                pending_ema_updates[key] = next_ema
+        if std_ema_state is not None:
+            std_ema_state.update(pending_ema_updates)
+        return stds
+
+    @staticmethod
+    def _route_component_advantages(
+        reward_advantages: torch.Tensor,
+        routing_matrix: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None,
+        routing_weight_norm: str,
+    ) -> torch.Tensor:
+        if routing_weight_norm == "none":
+            if valid_mask is None:
+                return reward_advantages @ routing_matrix
+            safe_adv = torch.where(
+                valid_mask.to(device=reward_advantages.device),
+                reward_advantages,
+                torch.zeros_like(reward_advantages),
+            )
+            return safe_adv @ routing_matrix
+        if routing_weight_norm not in {"l1", "l2"}:
+            raise ValueError(
+                f"Invalid routing_weight_norm: {routing_weight_norm!r}. Must be one of ['l1', 'l2', 'none']."
+            )
+        if valid_mask is None:
+            safe_adv = reward_advantages
+            active = torch.ones_like(reward_advantages, dtype=routing_matrix.dtype)
+        else:
+            mask = valid_mask.to(device=reward_advantages.device)
+            safe_adv = torch.where(mask, reward_advantages, torch.zeros_like(reward_advantages))
+            active = mask.to(device=routing_matrix.device, dtype=routing_matrix.dtype)
+        effective_weights = active.unsqueeze(-1) * routing_matrix.unsqueeze(0)
+        weighted_sum = (safe_adv.unsqueeze(-1) * effective_weights).sum(dim=1)
+        if routing_weight_norm == "l1":
+            denom = effective_weights.sum(dim=1)
+        else:
+            denom = effective_weights.square().sum(dim=1).sqrt()
+        return weighted_sum / denom.clamp_min(1e-8)
+
+    @staticmethod
     def _compute_component_advantages(
         scores: torch.Tensor,
         uid: Sequence[Any],
@@ -1298,12 +1443,12 @@ class OmniNFTLoss(DiffusionNFTLoss):
         norm_by_std: bool,
         global_std: bool,
         epsilon: float = 1e-4,
+        valid_mask: torch.Tensor | None = None,
+        reward_names: Sequence[str] | None = None,
+        std_ema_state: dict[str, float] | None = None,
+        ema_decay: float = 0.9,
+        min_applicable_prompts_for_batch_std: int = 4,
     ) -> torch.Tensor:
-        """Center each reward component by prompt group and optionally normalize it.
-
-        Use population standard deviation, either per group or across the full
-        batch. Normalize components before routing them to video/audio.
-        """
         if scores.ndim != 2:
             raise ValueError(f"OmniNFT reward scores must have shape [B, K], got {tuple(scores.shape)}.")
         if scores.shape[1] == 0:
@@ -1312,14 +1457,36 @@ class OmniNFTLoss(DiffusionNFTLoss):
             raise ValueError(f"OmniNFT uid count {len(uid)} does not match reward batch size {scores.shape[0]}.")
         if epsilon <= 0:
             raise ValueError(f"OmniNFT advantage epsilon must be positive, got {epsilon}.")
+        if reward_names is not None and len(reward_names) != scores.shape[1]:
+            raise ValueError(
+                f"OmniNFT reward_names count {len(reward_names)} does not match "
+                f"reward component count {scores.shape[1]}."
+            )
 
         scores = scores.detach().float()
         groups: dict[Any, list[int]] = defaultdict(list)
         for index, group_id in enumerate(uid):
             groups[group_id].append(index)
 
+        checked_mask = (
+            OmniNFTLoss._validate_reward_valid_mask(valid_mask, scores, groups) if valid_mask is not None else None
+        )
+        batch_std: torch.Tensor | None = None
+        if global_std and norm_by_std:
+            if checked_mask is None and std_ema_state is None:
+                batch_std = scores.std(dim=0, correction=0)
+            else:
+                batch_std = OmniNFTLoss._compute_masked_global_stds(
+                    scores,
+                    checked_mask if checked_mask is not None else torch.ones_like(scores, dtype=torch.bool),
+                    groups,
+                    reward_names=reward_names,
+                    std_ema_state=std_ema_state,
+                    ema_decay=ema_decay,
+                    min_applicable_prompts_for_batch_std=min_applicable_prompts_for_batch_std,
+                )
+
         advantages = torch.empty_like(scores)
-        batch_std = scores.std(dim=0, correction=0) if global_std and norm_by_std else None
         for indices in groups.values():
             index_tensor = torch.tensor(indices, device=scores.device)
             group_scores = scores.index_select(0, index_tensor)
@@ -1327,6 +1494,8 @@ class OmniNFTLoss(DiffusionNFTLoss):
             if norm_by_std:
                 std = batch_std if batch_std is not None else group_scores.std(dim=0, correction=0)
                 centered = centered / (std.unsqueeze(0) + epsilon)
+            if checked_mask is not None:
+                centered = torch.where(checked_mask[indices[0]].unsqueeze(0), centered, torch.zeros_like(centered))
             advantages.index_copy_(0, index_tensor, centered)
         return advantages
 
@@ -1371,7 +1540,14 @@ class OmniNFTLoss(DiffusionNFTLoss):
         return torch.tensor(rows, device=device, dtype=dtype)
 
     @classmethod
-    def prepare_actor_batch(cls, batch: DataProto, reward_tensor: torch.Tensor, config: Any) -> DataProto:
+    def prepare_actor_batch(
+        cls,
+        batch: DataProto,
+        reward_tensor: torch.Tensor,
+        config: Any,
+        *,
+        std_ema_state: dict[str, float] | None = None,
+    ) -> DataProto:
         """Normalize reward components, route them to modalities, and select timesteps.
 
         Store per-step video/audio reward probabilities for the actor, plus
@@ -1393,9 +1569,10 @@ class OmniNFTLoss(DiffusionNFTLoss):
                 f"OmniNFT extracted reward shape {tuple(reward_tensor.shape)} does not match "
                 f"rm_scores {tuple(scores.shape)}."
             )
-        valid_mask = batch.batch.get("reward_valid_mask")
-        if valid_mask is not None and (valid_mask.shape != scores.shape or not valid_mask.all()):
-            raise ValueError("OmniNFT requires a fully valid reward_valid_mask matching rm_scores.")
+        if scores.ndim != 2:
+            raise ValueError(f"OmniNFT reward scores must have shape [B, K], got {tuple(scores.shape)}.")
+        if scores.shape[1] == 0:
+            raise ValueError("OmniNFT reward scores must contain at least one component.")
 
         algorithm_cfg = config.algorithm
         actor_cfg = config.actor_rollout_ref.actor
@@ -1405,33 +1582,44 @@ class OmniNFTLoss(DiffusionNFTLoss):
             raise ValueError("OmniNFT actor batch requires reward_names in meta_info.")
         reward_names = list(reward_names)
 
+        routing_weight_norm = validate_routing_weight_norm(config, loss_supports_norm=cls.supports_routing_weight_norm)
+        routing_matrix = cls._build_reward_routing_matrix(
+            reward_names=reward_names,
+            reward_functions=reward_cfg.reward_functions,
+            device=scores.device,
+            dtype=scores.dtype,
+        )
+        if routing_matrix.shape != (scores.shape[1], 2):
+            raise ValueError(
+                f"OmniNFT routing matrix must have shape {(scores.shape[1], 2)}, got {tuple(routing_matrix.shape)}."
+            )
+        train_timesteps = DiffusionNFTLoss._select_train_timesteps(
+            batch.batch["train_timesteps"],
+            timestep_fraction=algorithm_cfg.timestep_fraction,
+            seed=actor_cfg.data_loader_seed,
+        )
+
+        valid_mask = batch.batch.get("reward_valid_mask")
+        staged_ema_state = dict(std_ema_state) if std_ema_state is not None else None
         reward_advantages = cls._compute_component_advantages(
             scores=scores,
             uid=batch.non_tensor_batch["uid"],
             norm_by_std=algorithm_cfg.norm_adv_by_std_in_grpo,
             global_std=algorithm_cfg.global_std,
-        )
-        routing_matrix = cls._build_reward_routing_matrix(
+            valid_mask=valid_mask,
             reward_names=reward_names,
-            reward_functions=reward_cfg.reward_functions,
-            device=reward_advantages.device,
-            dtype=reward_advantages.dtype,
+            std_ema_state=staged_ema_state,
         )
-        if routing_matrix.shape != (reward_advantages.shape[1], 2):
-            raise ValueError(
-                f"OmniNFT routing matrix must have shape {(reward_advantages.shape[1], 2)}, "
-                f"got {tuple(routing_matrix.shape)}."
-            )
-        modality_advantages = reward_advantages @ routing_matrix
+        modality_advantages = cls._route_component_advantages(
+            reward_advantages,
+            routing_matrix,
+            valid_mask=valid_mask,
+            routing_weight_norm=routing_weight_norm,
+        )
         modality_reward_probs = cls._advantage_to_reward_prob(
             modality_advantages,
             adv_clip_max=actor_cfg.diffusion_loss.adv_clip_max,
             adv_mode=algorithm_cfg.adv_mode,
-        )
-        train_timesteps = DiffusionNFTLoss._select_train_timesteps(
-            batch.batch["train_timesteps"],
-            timestep_fraction=algorithm_cfg.timestep_fraction,
-            seed=actor_cfg.data_loader_seed,
         )
         num_steps = train_timesteps.shape[1]
         timestep_modality_reward_probs = modality_reward_probs[:, None, :].expand(-1, num_steps, -1)
@@ -1442,6 +1630,8 @@ class OmniNFTLoss(DiffusionNFTLoss):
         batch.batch["advantages"] = summary_advantages
         batch.batch["returns"] = summary_advantages
         batch.batch["sample_level_rewards"] = scores
+        if std_ema_state is not None and staged_ema_state is not None:
+            std_ema_state.update(staged_ema_state)
         return batch
 
 
@@ -1608,6 +1798,7 @@ class DGPOLoss(DiffusionLossFn):
         reference forward, complete groups from the v1 sampler, the unstaged NFT engine path, and training
         timesteps that fit the rollout schedule.
         """
+        validate_routing_weight_norm(config, loss_supports_norm=False)
         actor_cfg = config.actor_rollout_ref.actor
         rollout_cfg = config.actor_rollout_ref.rollout
         n = int(rollout_cfg.n)
@@ -1874,6 +2065,7 @@ class AWMLoss(DiffusionLossFn):
         when this loss is selected. The staged NFT engine path expects a per-step ``reward_prob`` tensor that
         AWM does not produce.
         """
+        validate_routing_weight_norm(config, loss_supports_norm=False)
         rollout_cfg = config.actor_rollout_ref.rollout
         problems = _old_adapter_config_problems(config, "awm", "AWM", "use diffusion_loss.ref_kl_coef")
         num_steps = OmegaConf.select(rollout_cfg, "pipeline.num_inference_steps", default=None)
@@ -2011,6 +2203,7 @@ class CRDLoss(DiffusionLossFn):
     @staticmethod
     def validate_trainer_config(config: Any) -> None:
         """Require whole groups, independent adapters and the V1 synchronous LoRA path."""
+        validate_routing_weight_norm(config, loss_supports_norm=False)
         actor = config.actor_rollout_ref.actor
         model = config.actor_rollout_ref.model
         rollout = config.actor_rollout_ref.rollout

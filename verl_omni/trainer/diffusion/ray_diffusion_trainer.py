@@ -62,6 +62,7 @@ from verl_omni.protocol.rollout_media import (
 from verl_omni.trainer.config import DiffusionAlgoConfig
 from verl_omni.trainer.diffusion.diffusion_algos import (
     ESTIMATOR_FIELDS_REGISTRY,
+    OmniNFTLoss,
     compute_flow_grpo_outcome_advantage,
     get_diffusion_adv_estimator_fn,
     get_diffusion_loss_fn,
@@ -100,7 +101,7 @@ from verl_omni.utils.logger.tracking import (
     log_val_samples,
     validate_audio_batch,
 )
-from verl_omni.utils.misc.config import resolve_lora_config, validate_seed_groups
+from verl_omni.utils.misc.config import resolve_lora_config, validate_routing_weight_norm, validate_seed_groups
 from verl_omni.workers.config.reward import reward_is_enabled, reward_role_required, streaming_reward_enabled
 from verl_omni.workers.rollout.replica import DiffusionLLMServerManager as LLMServerManager
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
@@ -367,6 +368,8 @@ class BaseRayDiffusionTrainer(ABC):
     initialization, validation, checkpointing, and logging behavior.
     """
 
+    supports_routing_weight_norm: bool = False
+
     def __init__(
         self,
         config,
@@ -400,6 +403,10 @@ class BaseRayDiffusionTrainer(ABC):
         """
 
         validate_seed_groups(config, supported=False)
+        validate_routing_weight_norm(
+            config,
+            loss_supports_norm=None if self.supports_routing_weight_norm else False,
+        )
 
         # Store the tokenizer for text processing
         self.tokenizer = tokenizer
@@ -1613,6 +1620,8 @@ class PolicyGradientRayTrainer(BaseRayDiffusionTrainer):
 class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
     """Direct-preference diffusion trainer for DPO, DiffusionNFT, AWM, etc."""
 
+    supports_routing_weight_norm: bool = True
+
     def __init__(
         self,
         config,
@@ -1629,6 +1638,7 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
             self._validate_old_adapter_config()
         self._loss_fn = get_diffusion_loss_fn(loss_mode)
         self._loss_fn.validate_trainer_config(config)
+        self._reward_std_ema: dict[str, float] = {}
 
     def _validate_old_adapter_config(self):
         rollout_cfg = self.config.actor_rollout_ref.rollout
@@ -1742,6 +1752,10 @@ class DirectPreferenceRayTrainer(BaseRayDiffusionTrainer):
     def _prepare_actor_batch(self, batch: DataProto, reward_tensor: torch.Tensor) -> DataProto:
         """Delegate algorithm-specific rollout-to-actor batch preparation."""
         reward_tensor = reward_tensor.squeeze(-1).float() if reward_tensor.ndim > 1 else reward_tensor.float()
+        if isinstance(self._loss_fn, OmniNFTLoss):
+            return self._loss_fn.prepare_actor_batch(
+                batch, reward_tensor, self.config, std_ema_state=self._reward_std_ema
+            )
         return self._loss_fn.prepare_actor_batch(batch, reward_tensor, self.config)
 
     def _update_old_policy(self) -> tuple[bool, float, Literal["none", "copy", "ema"]]:
