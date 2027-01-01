@@ -14,7 +14,6 @@
 
 """VideoAlign reward adapted from zghhui/OmniNFT."""
 
-import math
 import threading
 from typing import Any
 
@@ -22,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from .hpsv3_reward import Qwen2VLRewardModelBT, smart_resize
-from .reward_utils import load_torch_state_dict, video_reward_tensor
+from .reward_utils import load_torch_state_dict, resolve_video_reward_tensor
 
 _SPECIAL_TOKENS = ("<|VQ_reward|>", "<|MQ_reward|>", "<|TA_reward|>")
 _IMAGE_FACTOR = 28
@@ -225,7 +224,7 @@ async def compute_score(
     reward_model,
     batch=None,
     prompt_key: str | None = None,
-    fps: float,
+    fps: float | str,
     score_weights=None,
     score_means=None,
     score_stds=None,
@@ -234,7 +233,8 @@ async def compute_score(
     """Score video preference with configurable VQ/MQ/TA calibration and weights.
 
     Text defaults to ground_truth; prompt_key selects batch.reward_inputs.text.
-    Configure fps explicitly with the generated video frame rate.
+    Configure fps explicitly with the generated video frame rate or ``"auto"`` to
+    resolve the frame rate from the decoded preview artifact.
     """
     del data_source, kwargs
     prompt = ground_truth or ""
@@ -252,10 +252,7 @@ async def compute_score(
                 raise ValueError(f"VideoAlign requires reward_inputs.text[{prompt_key!r}] in the batch.") from exc
     elif prompt_key is not None:
         raise ValueError("VideoAlign prompt_key requires a single-sample batch.")
-    fps = float(fps)
-    if not math.isfinite(fps) or fps <= 0:
-        raise ValueError("VideoAlign fps must be finite and positive.")
-    solution_image = video_reward_tensor(solution_image, extra_info, fps)
+    solution_image, fps = resolve_video_reward_tensor(solution_image, extra_info, fps)
     if (
         not isinstance(solution_image, torch.Tensor)
         or solution_image.ndim != 4

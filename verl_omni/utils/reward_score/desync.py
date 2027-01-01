@@ -26,7 +26,13 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .reward_utils import audio_info_from_batch, get_audio, load_torch_state_dict, resample_audio, video_reward_tensor
+from .reward_utils import (
+    audio_info_from_batch,
+    get_audio,
+    load_torch_state_dict,
+    resample_audio,
+    resolve_video_reward_tensor,
+)
 
 _TARGET_AUDIO_RATE = 16_000
 _VIDEO_FRAMES = 200
@@ -204,12 +210,13 @@ async def compute_score(
     reward_model,
     batch=None,
     audio_layout: str | None = None,
-    fps: float,
+    fps: float | str,
     **kwargs,
 ) -> dict[str, float]:
     """Score AV synchrony as 1 / (1 + mean absolute predicted offset).
 
-    Configure the generated video fps explicitly; read audio/rates from extra_info
+    Configure the generated video fps explicitly or ``"auto"`` to resolve from
+    the decoded preview artifact; read audio/rates from extra_info
     or a single-sample batch. The checkpoint's 21 offset classes and fixed segment
     preprocessing define this model's score.
     """
@@ -219,10 +226,7 @@ async def compute_score(
         item = batch[0]
         if solution_image is None:
             solution_image = item.batch["responses"]
-    fps = float(fps)
-    if not math.isfinite(fps) or fps <= 0:
-        raise ValueError("DeSync fps must be finite and positive.")
-    solution_image = video_reward_tensor(solution_image, extra_info, fps)
+    solution_image, fps = resolve_video_reward_tensor(solution_image, extra_info, fps)
     if (
         not isinstance(solution_image, torch.Tensor)
         or solution_image.ndim != 4

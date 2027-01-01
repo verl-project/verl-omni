@@ -14,18 +14,21 @@
 """CPU tests for modality-neutral multi-reward aggregation."""
 
 import inspect
+import math
 import os
 import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from verl import DataProto
 
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_manager.media import _reward_extra_info
 from verl_omni.reward_loop.reward_manager.multi import MultiRewardManager, MultiVisualRewardManager, _filter_kwargs
 from verl_omni.reward_loop.reward_manager.visual import VisualRewardManager
@@ -1128,11 +1131,155 @@ async def test_missing_fps_config_is_fatal_even_for_optional_av_reward(scorer):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scorer", ["desync", "videoalign"])
 @pytest.mark.parametrize(
-    "fps", [None, 0, -1, float("nan"), float("inf"), -float("inf"), "invalid", True, False, [], {}]
+    "fps", [None, 0, -1, float("nan"), float("inf"), -float("inf"), "invalid", True, False, [], {}, ["auto"]]
 )
 async def test_invalid_fps_config_is_fatal_even_for_optional_av_reward(scorer, fps):
     manager, model, data = _native_av_manager(scorer, fps=fps)
     with pytest.raises(ValueError, match="Invalid arguments.*av.*fps.*finite and positive"):
+        await manager.run_single(data)
+    model.infer.assert_not_awaited()
+
+
+def _make_video_artifact_dataproto(frames: torch.Tensor, *, preview_fps: float, latent_primary: bool = False):
+    video_artifact = MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=preview_fps), frames)
+    audio_artifact = MediaArtifact(MediaSpec("audio", "decoded", "CT", sample_rate=16000), torch.ones(1, 1600))
+    if latent_primary:
+        latent = torch.zeros(4, 2, 2, 2, dtype=torch.float32)
+        artifacts = {
+            "video_latent": MediaArtifact(MediaSpec("video", "latent", "CTHW"), latent),
+            "video": video_artifact,
+            "audio": audio_artifact,
+        }
+        primary = "video_latent"
+        response = latent
+    else:
+        artifacts = {"video": video_artifact, "audio": audio_artifact}
+        primary = "video"
+        response = frames
+    fields = artifact_fields(artifacts, primary, "video")
+    return DataProto.from_dict(
+        tensors={
+            "responses": response.unsqueeze(0),
+            **{key: value.unsqueeze(0) for key, value in fields.items() if isinstance(value, torch.Tensor)},
+        },
+        non_tensors={
+            "data_source": ["test"],
+            "reward_model": [{"ground_truth": "a video"}],
+            "extra_info": [{}],
+            **{key: [value] for key, value in fields.items() if not isinstance(value, torch.Tensor)},
+        },
+    )
+
+
+def _make_legacy_media_dataproto(
+    response: torch.Tensor,
+    extra_info: dict[str, object],
+    *,
+    media_kind: str = "video",
+    with_audio: bool = False,
+):
+    non_tensors: dict[str, np.ndarray] = {
+        "data_source": np.array(["av_ds"], dtype=object),
+        "reward_model": np.array([{"ground_truth": "prompt"}], dtype=object),
+        "media_kind": np.array([media_kind], dtype=object),
+        "extra_info": np.array([extra_info], dtype=object),
+    }
+    if with_audio:
+        audio_arr = np.empty(1, dtype=object)
+        audio_arr[0] = torch.ones(1, 1600)
+        non_tensors["audio"] = audio_arr
+        non_tensors["audio_sample_rate"] = np.array([16000], dtype=object)
+    return DataProto.from_dict(tensors={"responses": response.unsqueeze(0)}, non_tensors=non_tensors)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scorer", ["desync", "videoalign"])
+@pytest.mark.parametrize(
+    ("preview_fps", "expected_desync_frames", "expected_videoalign_frames"),
+    [(12.5, 48, 24), (16.0, 37, 24), (24.0, 25, 24), (25.0, 24, 24), (48.0, 12, 12)],
+)
+@pytest.mark.parametrize("latent_primary", [False, True])
+async def test_fps_auto_resolves_preview_artifact_fps_through_manager(
+    scorer: str,
+    preview_fps: float,
+    expected_desync_frames: int,
+    expected_videoalign_frames: int,
+    latent_primary: bool,
+):
+    manager, model, _ = _native_av_manager(scorer, fps="auto")
+    frames = torch.full((24, 3, 2, 2), 255, dtype=torch.uint8)
+    data = _make_video_artifact_dataproto(frames, preview_fps=preview_fps, latent_primary=latent_primary)
+
+    result = await manager.run_single(data)
+
+    assert model.infer.await_count == 1
+    assert math.isfinite(result["reward_score"])
+    assert "reward/av/errors" not in result["reward_extra_info"]
+    if scorer == "desync":
+        prepared_video = model.infer.await_args.args[0]
+        non_pad_frames = int((prepared_video[0, :, 0, 0, 0] > -1.0).sum().item())
+        assert non_pad_frames == expected_desync_frames
+    else:
+        sampled_videos, prompts = model.infer.await_args.args
+        assert prompts == ["a video"]
+        assert sampled_videos[0].dtype == torch.uint8
+        assert sampled_videos[0].shape == (expected_videoalign_frames, 3, 2, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scorer", ["desync", "videoalign"])
+@pytest.mark.parametrize("fallback_fps", [16.0, np.array(24.0, dtype=object)])
+async def test_fps_auto_legacy_video_fallback_through_manager(scorer: str, fallback_fps: object):
+    manager, model, _ = _native_av_manager(scorer, fps="auto")
+    frames = torch.full((8, 3, 2, 2), 255, dtype=torch.uint8)
+    data = _make_legacy_media_dataproto(frames, {"fps": fallback_fps}, media_kind="video", with_audio=True)
+
+    result = await manager.run_single(data)
+
+    assert math.isfinite(result["reward_score"])
+    assert "reward/av/errors" not in result["reward_extra_info"]
+    model.infer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scorer", ["desync", "videoalign"])
+@pytest.mark.parametrize("media_kind", ["image", "audio"])
+@pytest.mark.parametrize("fps", ["auto", 24.0])
+@pytest.mark.parametrize("extra_base", [{}, {"media_artifacts": None}])
+async def test_legacy_non_video_media_kind_raises_contract_error_even_when_optional(
+    scorer: str,
+    media_kind: str,
+    fps: float | str,
+    extra_base: dict[str, object],
+):
+    manager, model, _ = _native_av_manager(scorer, fps=fps)
+    image = torch.zeros(3, 4, 4, dtype=torch.uint8)
+    data = _make_legacy_media_dataproto(image, {**extra_base, "fps": 24.0}, media_kind=media_kind)
+
+    with pytest.raises(ArtifactContractError, match="media_kind='video'"):
+        await manager.run_single(data)
+    model.infer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scorer", ["desync", "videoalign"])
+async def test_conflicting_numeric_fps_raises_artifact_contract_error_even_when_optional(scorer: str):
+    manager, model, _ = _native_av_manager(scorer, fps=16.0)
+    data = _make_video_artifact_dataproto(torch.full((4, 3, 2, 2), 255, dtype=torch.uint8), preview_fps=24.0)
+
+    with pytest.raises(ArtifactContractError, match="conflicts with preview FPS"):
+        await manager.run_single(data)
+    model.infer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_fps", [True, b"auto", b"24.0", np.array("auto"), np.array(True, dtype=object)])
+async def test_fps_auto_invalid_legacy_extra_info_fps_raises_contract_error_even_when_optional(bad_fps: object):
+    manager, model, _ = _native_av_manager("videoalign", fps="auto")
+    frames = torch.full((4, 3, 2, 2), 255, dtype=torch.uint8)
+    data = _make_legacy_media_dataproto(frames, {"fps": bad_fps}, media_kind="video")
+
+    with pytest.raises(ArtifactContractError, match="fps='auto'"):
         await manager.run_single(data)
     model.infer.assert_not_awaited()
 
