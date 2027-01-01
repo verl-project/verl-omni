@@ -141,6 +141,7 @@ BUCKET_RULES: tuple[tuple[str, str | tuple[str, ...]], ...] = (
     ("verl_omni/tools/agent_helper/**", "ci-core"),
     ("verl_omni/tools/trajectory/**", "ci-core"),
     ("verl_omni/tools/image_gen.py", "ci-core"),
+    ("verl_omni/tools/fsdp2_shard_loading.py", ("ci-core", "ci-e2e-diffusion")),
     ("verl_omni/tools/tq_rollout_probe.py", "ci-e2e-diffusion"),
     ("verl_omni/tools/consistency_capture.py", "ci-e2e-diffusion"),
     ("verl_omni/utils/agentic/**", ("ci-core", "ci-e2e-omni")),

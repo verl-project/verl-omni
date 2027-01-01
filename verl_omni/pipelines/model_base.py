@@ -25,6 +25,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl_omni.workers.config import DiffusionModelConfig
 
 if TYPE_CHECKING:
+    from verl_omni.tools.fsdp2_shard_loading import FSDP2LoadPlan
     from verl_omni.utils.duplex.replay_payload import DuplexReplay
     from verl_omni.utils.duplex.trajectory import DuplexTrajectory
     from verl_omni.workers.config import OmniModelConfig
@@ -191,6 +192,16 @@ class DiffusionModelBase(ABC):
 
         Return ``None`` to use the default ``AutoModel`` path.
         Override this for models that diffusers cannot load.
+        """
+        return None
+
+    @classmethod
+    def fsdp2_load_plan(cls, model_config: DiffusionModelConfig) -> Optional["FSDP2LoadPlan"]:
+        """Opt into checkpoint loading after FSDP2 has sharded the meta model.
+
+        Return a plan that builds the model in its checkpoint dtypes and loads
+        local state after LoRA injection and sharding. The default keeps the
+        regular model loading path.
         """
         return None
 
