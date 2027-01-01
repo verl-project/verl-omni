@@ -608,15 +608,22 @@ def apply_rollout_parallel_setup(pipeline: Any, od_config: Any) -> None:
         return
     dits = {name: getattr(pipeline, name, None) for name in getattr(pipeline, "_dit_modules", ())}
     dits = {name: dit for name, dit in dits.items() if dit is not None}
-    if not dits or any(not get_sp_plan_from_model(dit) for dit in dits.values()):
+    plans = {name: get_sp_plan_from_model(dit) for name, dit in dits.items()}
+    validate_native = getattr(pipeline, "validate_native_rollout_sequence_parallelism", None)
+    if validate_native is not None:
+        if not dits or any(plans.values()):
+            raise ValueError("Native rollout sequence parallelism requires DiT modules without generic SP plans.")
+        validate_native(parallel_config)
+        return
+    if not dits or not all(plans.values()):
         raise ValueError(f"{type(pipeline).__name__} does not support rollout sequence parallelism.")
     sp_config = SequenceParallelConfig(
         ulysses_degree=parallel_config.ulysses_degree,
         ring_degree=parallel_config.ring_degree,
         allgather_degree=parallel_config.allgather_degree,
     )
-    for dit in dits.values():
-        apply_sequence_parallel(dit, sp_config, get_sp_plan_from_model(dit))
+    for name, dit in dits.items():
+        apply_sequence_parallel(dit, sp_config, plans[name])
 
     # Inference creates fresh contexts after load_model's context has exited.
     for name in ("forward", "denoise_step", "post_decode"):
@@ -639,6 +646,10 @@ class VllmOmniPipelineBase:
         @VllmOmniPipelineBase.register("QwenImagePipeline", algorithm="flow_grpo")
         class QwenImagePipelineWithLogProb(QwenImagePipeline):
             ...
+
+    Pipelines that shard sequences internally can implement
+    ``validate_native_rollout_sequence_parallelism(parallel_config)`` to
+    validate their process groups before serving requests.
     """
 
     _registry: dict[tuple[str, str], type] = {}
