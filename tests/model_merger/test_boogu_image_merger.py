@@ -24,7 +24,7 @@ from model_fixtures import run_forward
 from test_architectures_on_cpu import _case
 
 from verl_omni.model_merger import merge_model, validate_artifact
-from verl_omni.model_merger.fsdp_model_merger import _pipeline_class
+from verl_omni.model_merger.diffusers_contract import pipeline_class
 from verl_omni.model_merger.utils import inventory, read_json, tree_files, weight_files, write_json
 
 
@@ -68,7 +68,7 @@ def test_all_pipelines_reload_and_forward(tmp_path):
     config, model = _case(tmp_path, "BooguImagePipeline", pipeline=True)
     before = inventory(Path(config.base_model), tree_files(Path(config.base_model)))
     result = merge_model(config)
-    loaded = _pipeline_class("BooguImagePipeline").from_pretrained(result.output_dir, local_files_only=True)
+    loaded = pipeline_class("BooguImagePipeline").from_pretrained(result.output_dir, local_files_only=True)
     torch.testing.assert_close(loaded.transformer.state_dict(), model.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(
         run_forward(loaded.transformer, "BooguImagePipeline"),
@@ -103,7 +103,7 @@ def test_boogu_local_module_aliases_require_trust_and_remain_portable(tmp_path):
     result = merge_model(trusted)
     assert validate_artifact(result.output_dir)["architecture"] == "BooguImagePipeline"
     assert (result.output_dir / "transformer/transformer_boogu.py").is_file()
-    loaded = _pipeline_class("BooguImagePipeline").from_pretrained(
+    loaded = pipeline_class("BooguImagePipeline").from_pretrained(
         result.output_dir,
         local_files_only=True,
         trust_remote_code=True,

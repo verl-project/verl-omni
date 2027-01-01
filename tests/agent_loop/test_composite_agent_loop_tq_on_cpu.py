@@ -81,6 +81,8 @@ def _make_worker(monkeypatch, *, config=None):
     worker.background_tasks = set()
     worker._fatal_reward_error = None
     worker.async_reward_client = None
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     monkeypatch.setattr(composite_agent_loop_tq, "_config_to_sampling_dict", lambda _cfg: {})
     return worker
 
@@ -221,6 +223,8 @@ async def test_run_prompt_writes_ar_side_rows_and_trace_major_diffusion_sessions
     assert ar_writes == [{"uid": "p0", "validate": False, "trace_ids": [0, 1], "prompt": prompt}]
     assert diffusion_writes[0]["session_ids"] == [0, 1, 2, 3]
     assert diffusion_writes[0]["kwargs"]["data_source"] == "dummy"
+    assert diffusion_writes[0]["kwargs"]["condition_row_fields"] == []
+    assert diffusion_writes[0]["kwargs"]["max_prompt_embed_length"] == 8
     assert "uid" not in diffusion_writes[0]["kwargs"]
 
 

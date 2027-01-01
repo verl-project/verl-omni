@@ -58,9 +58,13 @@ async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch,
     internals = [_internal() for _ in range(batch_size)]
     if transport == "ordinary":
         worker = object.__new__(DiffusionAgentLoopWorker)
+        worker.model_config = SimpleNamespace(condition_row_fields=[])
+        worker.max_prompt_embed_length = 8
         data = worker._postprocess(internals)
     else:
         worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+        worker.model_config = SimpleNamespace(condition_row_fields=[])
+        worker.max_prompt_embed_length = 8
         stored = {}
 
         async def put(*, keys, fields, tags, partition_id):
@@ -97,6 +101,8 @@ async def test_named_media_survives_to_preview_and_reward_consumers(monkeypatch,
 async def test_tq_rows_carry_the_dataset_reward_inputs_to_prompt_key_scorers(monkeypatch):
     """Reward functions with ``prompt_key`` read ``reward_inputs.text`` of the dataset row, also on the V1 trainer."""
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     stored = {}
 
     async def put(*, keys, fields, tags, partition_id):

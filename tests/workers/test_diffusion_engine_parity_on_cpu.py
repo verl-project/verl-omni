@@ -13,6 +13,8 @@
 # limitations under the License.
 """Prompt and conditioning inputs for both diffusion backends."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from tensordict import NonTensorStack, TensorDict
@@ -33,7 +35,9 @@ def engine(request, monkeypatch):
 
     engine = object.__new__(engine_cls)
     engine.module = torch.nn.Linear(2, 2)
-    engine.model_config = object()
+    engine.model_config = SimpleNamespace(
+        condition_row_fields=["condition_video_rows", "condition_audio_rows", "condition_image_rows"]
+    )
     engine.use_ulysses_sp = False
     monkeypatch.setattr(impl, "prepare_model_inputs", lambda **kwargs: kwargs)
     return engine

@@ -866,7 +866,12 @@ def test_veomni_restores_dense_h3_prompts_before_packed_forward() -> None:
 
     module = MagicMock()
     engine = make_veomni_engine(module)
-    engine.model_config = SimpleNamespace(architecture="MiniMaxH3Pipeline", algorithm="flow_grpo", external_lib=None)
+    engine.model_config = SimpleNamespace(
+        architecture="MiniMaxH3Pipeline",
+        algorithm="flow_grpo",
+        external_lib=None,
+        condition_row_fields=["condition_video_rows", "condition_audio_rows", "condition_image_rows"],
+    )
     engine.use_ulysses_sp = False
     inputs, _ = engine.prepare_model_inputs(batch, step=0)
     torch.testing.assert_close(inputs["encoder_hidden_states"], text)

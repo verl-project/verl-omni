@@ -363,6 +363,8 @@ def test_reference_row_padding_rejects_invalid_inputs(value, count, target_lengt
 async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(monkeypatch):
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     captured = {}
     img_shapes = [(1, 32, 32), (1, 64, 64)]
     internal = SimpleNamespace(
@@ -414,6 +416,8 @@ async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(mo
 async def test_grouped_seeds(monkeypatch, base_seed):
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
     worker.async_reward_client = None
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     worker.rollout_config = DiffusionRolloutConfig(name="vllm_omni", n=24, seed_group_size=6)
     requests = []
 
@@ -470,6 +474,8 @@ async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
     worker = object.__new__(worker_cls)
     worker._fatal_reward_error = None
     worker.async_reward_client = None
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
 
     def make_output(*, with_log_probs: bool):
@@ -519,6 +525,8 @@ async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
 async def test_tq_writer_batches_group_sessions_and_partitions_field_sets(monkeypatch):
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     puts = []
 
     def make_internal(with_reward: bool, step: int):
@@ -573,6 +581,8 @@ async def test_retried_group_freshness_uses_oldest_completed_sample(monkeypatch,
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
     worker = object.__new__(worker_cls)
     worker.async_reward_client = None
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     worker.rollout_config = SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=2))
     tags = {"sample": {"is_prompt": True, "status": "pending", "global_steps": 1}}
 
@@ -758,6 +768,8 @@ async def test_write_diffusion_trajectories_helper_avoids_actorclass_bind(monkey
         trajectory={"validate": False, "step": 7},
         validate=False,
         global_steps=7,
+        condition_row_fields=(),
+        max_prompt_embed_length=8,
         index=3,
         gen_batch_seq=1,
     )
@@ -776,6 +788,8 @@ def _seed_capturing_tq_worker(monkeypatch, *, val_seed: int = 0):
     worker.background_tasks = set()
     worker._fatal_reward_error = None
     worker.async_reward_client = None
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     worker.rollout_config = SimpleNamespace(
         n=2,
         pipeline={},

@@ -32,12 +32,14 @@ Diffusion Agent Loop
 Variable-Length Reference Rows
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Diffusion pipelines may return per-sample ``condition_video_rows`` and
-``condition_audio_rows`` with different lengths. The Agent Loop validates each
-``condition_*_row_count``, pads both fields to ``max_prompt_embed_length``, and
-emits ``condition_*_rows_mask`` tensors. This fixed transport shape lets the
-standard :class:`verl.experimental.agent_loop.AgentLoopManager` concatenate
-outputs from multiple rollout workers without model-specific manager logic.
+Diffusion pipelines may return per-sample condition-row fields such as
+``condition_video_rows``, ``condition_audio_rows`` and ``condition_image_rows``
+with different lengths. A pipeline declares the fields it emits in
+``actor_rollout_ref.model.condition_row_fields``. For each declared ``<name>_rows``
+field, the Agent Loop validates ``<name>_row_count``, pads the rows to
+``max_prompt_embed_length``, and emits ``<name>_rows_mask``. This fixed transport
+shape lets the standard :class:`verl.experimental.agent_loop.AgentLoopManager`
+concatenate outputs from multiple rollout workers without model-specific manager logic.
 
 Before Actor training,
 :func:`verl_omni.workers.utils.padding.embeds_padding_2_no_padding` removes the

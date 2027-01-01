@@ -68,7 +68,10 @@ async def _write(worker):
 def worker(monkeypatch):
     monkeypatch.setattr(tq_rollout_probe, "_PUT_SEQUENCE", count())
     cls = diffusion_agent_loop_tq.DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
-    return object.__new__(cls)
+    worker = object.__new__(cls)
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
+    return worker
 
 
 @pytest.mark.asyncio

@@ -135,7 +135,10 @@ def test_prompt_with_failed_cleanup_never_reaches_the_batch(monkeypatch):
         images = [_diffusion_output(0), _diffusion_output(1)]
         # Rows with different fields are written in separate puts.
         images[1].reward_score = None
-        await object.__new__(_worker_cls())._write_prompt(
+        worker = object.__new__(_worker_cls())
+        worker.model_config = SimpleNamespace(condition_row_fields=[])
+        worker.max_prompt_embed_length = 8
+        await worker._write_prompt(
             [(0, _ar_output(score=1.0, trace_idx=0), images)],
             uid=uid,
             validate=False,

@@ -53,7 +53,7 @@ def _stub_engine(num_train_timesteps: int | None) -> NFTDiffusersFSDPEngine:
     engine.use_ulysses_sp = False
     engine.module = SimpleNamespace()
     engine.model_config = SimpleNamespace(
-        architecture="BooguImagePipeline", algorithm="diffusion_nft", external_lib=None
+        architecture="BooguImagePipeline", algorithm="diffusion_nft", external_lib=None, condition_row_fields=[]
     )
     return engine
 

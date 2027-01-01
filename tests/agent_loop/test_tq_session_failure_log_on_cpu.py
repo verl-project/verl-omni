@@ -59,6 +59,8 @@ def _diffusion_worker(run_agent_loop: Callable):
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
     worker.rollout_config = SimpleNamespace(n=1, val_kwargs=SimpleNamespace(n=1))
     worker.async_reward_client = None
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     worker._run_agent_loop = run_agent_loop
     return worker
 

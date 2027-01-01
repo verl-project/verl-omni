@@ -55,6 +55,7 @@ MODEL_CONFIG = SimpleNamespace(
     external_lib=None,
     lora_rank=0,
     pipeline=SimpleNamespace(num_frames=1, height=64, width=64, frame_rate=24.0, guidance_scale=None),
+    condition_row_fields=[],
 )
 
 

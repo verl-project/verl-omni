@@ -69,6 +69,7 @@ def _make_engine(monkeypatch, algorithm, lora_rank):
         external_lib=None,
         lora_rank=lora_rank,
         policy_state_adapters=("default", "old"),
+        condition_row_fields=[],
     )
     engine_config = SimpleNamespace(
         strategy="fsdp2", full_determinism=False, param_offload=False, optimizer_offload=False, forward_only=False

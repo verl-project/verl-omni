@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any, Optional
 
@@ -75,6 +76,29 @@ def _pad_reference_rows(
         mask[:, :actual_rows] = True
         masks.append(mask)
     return padded_values, masks
+
+
+def _pad_condition_row_fields(
+    extra_fields: list[dict[str, Any]],
+    condition_row_fields: Sequence[str],
+    target_length: int,
+) -> None:
+    """Pad configured condition-row fields to ``target_length`` and attach validity masks."""
+    for key in condition_row_fields:
+        values = [extra.get(key) for extra in extra_fields]
+        present = [value for value in values if isinstance(value, torch.Tensor)]
+        if not present:
+            continue
+        if len(present) != len(extra_fields):
+            raise ValueError(f"Diffusion batch mixes samples with and without {key}.")
+        count_key = key.replace("_rows", "_row_count")
+        counts = [extra.get(count_key) for extra in extra_fields]
+        if not all(isinstance(count, torch.Tensor) for count in counts):
+            raise ValueError(f"{key} requires a tensor {count_key} for every sample.")
+        padded, masks = _pad_reference_rows(key, present, counts, target_length)
+        for extra, value, mask in zip(extra_fields, padded, masks, strict=True):
+            extra[key] = value
+            extra[f"{key}_mask"] = mask
 
 
 def _pad_prompt_extra_field(key: str, value: torch.Tensor, target_length: int) -> torch.Tensor:
@@ -402,21 +426,11 @@ class DiffusionAgentLoopWorker:
         input_non_tensor_batch: dict | None = None,
     ) -> DataProto:
         """Process the padded outputs from _run_agent_loop and combine them into a batch."""
-        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
-            values = [item.extra_fields.get(key) for item in inputs]
-            present = [value for value in values if isinstance(value, torch.Tensor)]
-            if not present:
-                continue
-            if len(present) != len(inputs):
-                raise ValueError(f"Diffusion batch mixes samples with and without {key}.")
-            count_key = key.replace("_rows", "_row_count")
-            counts = [item.extra_fields.get(count_key) for item in inputs]
-            if not all(isinstance(count, torch.Tensor) for count in counts):
-                raise ValueError(f"{key} requires a tensor {count_key} for every sample.")
-            padded, masks = _pad_reference_rows(key, present, counts, self.max_prompt_embed_length)
-            for item, value, mask in zip(inputs, padded, masks, strict=True):
-                item.extra_fields[key] = value
-                item.extra_fields[f"{key}_mask"] = mask
+        _pad_condition_row_fields(
+            [item.extra_fields for item in inputs],
+            self.model_config.condition_row_fields,
+            self.max_prompt_embed_length,
+        )
 
         # Convert lists back to tensors and stack them to create a batch.
         prompt_ids = torch.cat([input.prompt_ids for input in inputs], dim=0)
