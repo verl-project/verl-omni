@@ -801,9 +801,14 @@ def test_ci_workflow_safety_and_coverage_guards() -> None:
         "tests/gpu_smoke/lib_gpu_smoke.sh",
         "tests/nightly/collect_metrics.py",
         "tests/npu_smoke/**",
+        "tests/smoke_rendezvous.py",
+        "tests/special_e2e/build_qwen3_tts_tiny_random.py",
         "tests/special_e2e/check_diffusion_numerical_health.py",
+        ".github/actions/run-with-retry/**",
     ):
         assert required_path in cpu_tests["on"]["push"]["paths"]
+    assert "tests/smoke_rendezvous.py" in _workflow("gpu_smoke.yml")["on"]["push"]["paths"]
+    assert "tests/smoke_rendezvous.py" in _workflow("npu_smoke.yml")["on"]["push"]["paths"]
 
 
 def test_drop_ci_labels_cancellation_and_workflow_inventory_stay_in_sync() -> None:
@@ -1315,3 +1320,206 @@ def test_gpu_install_steps_retry_transient_uv_failures(tmp_path: Path) -> None:
         )
         assert invalid_res.returncode == 2
         assert bad_key in invalid_res.stderr
+
+
+def test_remaining_workflows_and_npu_sync_retry_transient_network_failures(tmp_path: Path) -> None:
+    retry_cmd = ".github/actions/run-with-retry/run_with_retry.sh"
+    retry_helper = WORKFLOWS.parent / "actions" / "run-with-retry" / "run_with_retry.sh"
+
+    for wf_name, trigger_key in (
+        ("doc.yml", "pull_request"),
+        ("cpu_unit_tests.yml", "push"),
+        ("type-coverage-check.yml", "push"),
+        ("type-coverage-check.yml", "pull_request"),
+        ("npu_smoke.yml", "push"),
+    ):
+        assert ".github/actions/run-with-retry/**" in _workflow(wf_name)["on"][trigger_key]["paths"], (
+            wf_name,
+            trigger_key,
+        )
+
+    assert int(_workflow("pr-lint.yml")["jobs"]["lint"]["env"]["UV_HTTP_RETRIES"]) >= 5
+    pr_ci_plan = next(step for step in _workflow("pr-ci.yml")["jobs"]["plan"]["steps"] if step.get("id") == "plan")
+    assert int(pr_ci_plan["env"]["UV_HTTP_RETRIES"]) >= 5
+    gpu_resolve = next(
+        step
+        for step in _workflow("gpu_smoke.yml")["jobs"]["setup_runner"]["steps"]
+        if step.get("id") == "resolve-groups"
+    )
+    assert int(gpu_resolve["env"]["UV_HTTP_RETRIES"]) >= 5
+
+    for wf_name, job_name, step_name in (
+        ("doc.yml", "doc", "Install dependencies"),
+        ("cpu_unit_tests.yml", "cpu_unit_tests", "Install dependencies"),
+        ("cpu_unit_tests.yml", "cpu_unit_tests", "Verify the documented install resolves"),
+        ("sanity.yml", "sanity", "Install the current repository"),
+        ("type-coverage-check.yml", "type_coverage_check", "Install dependencies"),
+    ):
+        step = next(s for s in _workflow(wf_name)["jobs"][job_name]["steps"] if s.get("name") == step_name)
+        assert int(step["env"]["UV_HTTP_RETRIES"]) >= 5, (wf_name, step_name)
+        assert retry_cmd in step["run"], (wf_name, step_name)
+
+    sanity_steps = {s.get("name"): s["run"] for s in _workflow("sanity.yml")["jobs"]["sanity"]["steps"] if "run" in s}
+    assert retry_cmd in sanity_steps["Lint workflow files with actionlint"]
+    assert retry_cmd in sanity_steps["Verify vLLM-Ascend pin"]
+
+    precommit_install = next(
+        s["run"]
+        for s in _workflow("pre-commit.yml")["jobs"]["pre-commit"]["steps"]
+        if s.get("name") == "Install the current repository"
+    )
+    assert precommit_install.count(retry_cmd) == 5
+
+    npu_steps = {
+        s.get("name"): s["run"] for s in _workflow("npu_smoke.yml")["jobs"]["npu_smoke"]["steps"] if "run" in s
+    }
+    assert retry_cmd in npu_steps["Install the pinned verl over the image's stack"]
+    assert retry_cmd in npu_steps["Prepare NPU image-edit dependency"]
+    assert retry_cmd in npu_steps["Ensure Qwen3-TTS prerequisites"]
+    assert (
+        "apt-get update && apt-get install -y --no-install-recommends sox"
+        in npu_steps["Ensure Qwen3-TTS prerequisites"]
+    )
+
+    l4_npu_install = next(
+        s["run"]
+        for s in _workflow("l4_convergence.yml")["jobs"]["l4_convergence_npu"]["steps"]
+        if s.get("name") == "Install pinned verl and TransferQueue"
+    )
+    assert l4_npu_install.count(retry_cmd) == 2
+
+    work_dir = tmp_path / "repo"
+    (work_dir / ".github" / "actions" / "run-with-retry").mkdir(parents=True)
+    helper_copy = work_dir / ".github" / "actions" / "run-with-retry" / "run_with_retry.sh"
+    helper_copy.write_text(retry_helper.read_text(encoding="utf-8"), encoding="utf-8")
+    helper_copy.chmod(0o755)
+    (work_dir / ".github" / "install_vllm_cpu.py").write_text("pass\n", encoding="utf-8")
+    (work_dir / ".github" / "qwen_tts_pin.txt").write_text("abc123\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_python = bin_dir / "python"
+    fake_python.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_python.chmod(0o755)
+    fake_pip = bin_dir / "pip"
+    fake_pip.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_pip.chmod(0o755)
+
+    step_tmpdir = tmp_path / "tmp"
+    step_tmpdir.mkdir()
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k not in {"RETRY_MAX_ATTEMPTS", "RETRY_DELAY_SECONDS"}},
+        "TMPDIR": str(step_tmpdir),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "RETRY_DELAY_SECONDS": "0",
+    }
+
+    for wf_name, job_name in (
+        ("cpu_unit_tests.yml", "cpu_unit_tests"),
+        ("type-coverage-check.yml", "type_coverage_check"),
+    ):
+        install_step = next(
+            s for s in _workflow(wf_name)["jobs"][job_name]["steps"] if s.get("name") == "Install dependencies"
+        )
+        uv_state = tmp_path / f"{job_name}_uv.count"
+        _write_fake_uv(bin_dir, uv_state, fail_count=1)
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", install_step["run"]],
+            cwd=work_dir,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "::warning::" in res.stderr
+        assert int(uv_state.read_text(encoding="utf-8")) == 2
+        assert list(step_tmpdir.iterdir()) == []
+
+    sync_script = (WORKFLOWS.parents[1] / "tests" / "npu_smoke" / "sync_npu_stack.sh").read_text(encoding="utf-8")
+    match = re.search(r"git_clone_fresh\(\)\s*\{.*?\n\}", sync_script, re.DOTALL)
+    assert match is not None
+    clone_fn = match.group(0)
+
+    git_state = tmp_path / "git.count"
+    fake_git = bin_dir / "git"
+    fake_git.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'state="{git_state}"\n'
+        "count=0\n"
+        'if [[ -f "${state}" ]]; then count="$(cat "${state}")"; fi\n'
+        "count=$((count + 1))\n"
+        'printf "%s" "${count}" > "${state}"\n'
+        'dest="${@: -1}"\n'
+        'if [[ -e "${dest}" ]]; then echo "destination path already exists" >&2; exit 128; fi\n'
+        'mkdir -p "${dest}"\n'
+        'if (( count == 1 )); then touch "${dest}/partial"; exit 1; fi\n'
+        'mkdir -p "${dest}/.git"\n',
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+
+    src_root = tmp_path / "src"
+    src_root.mkdir()
+    clone_harness = (
+        f'set -euo pipefail\nSRC_ROOT="{src_root}"\nRETRY_HELPER="{helper_copy}"\n{clone_fn}\n'
+        f'git_clone_fresh "{src_root}/vllm" --depth 1 https://example.invalid/vllm.git "{src_root}/vllm"\n'
+    )
+    clone_res = subprocess.run(["bash", "-c", clone_harness], env=base_env, capture_output=True, text=True)
+    assert clone_res.returncode == 0, clone_res.stderr
+    assert int(git_state.read_text(encoding="utf-8")) == 2
+    assert (src_root / "vllm" / ".git").is_dir()
+    assert not (src_root / "vllm" / "partial").exists()
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for bad_dest in (str(outside), f"{src_root}/../outside", f"{src_root}/", f"{src_root}/."):
+        unsafe_harness = (
+            f'set -euo pipefail\nSRC_ROOT="{src_root}"\nRETRY_HELPER="{helper_copy}"\n{clone_fn}\n'
+            f'git_clone_fresh "{bad_dest}" https://example.invalid/vllm.git "{bad_dest}"\n'
+        )
+        unsafe_res = subprocess.run(["bash", "-c", unsafe_harness], env=base_env, capture_output=True, text=True)
+        assert unsafe_res.returncode == 2
+        assert "Refusing to clean unsafe clone destination" in unsafe_res.stderr
+        assert outside.is_dir()
+
+    worktree_dir = src_root / "verl"
+    worktree_dir.mkdir()
+    (worktree_dir / ".git").write_text("gitdir: /tmp/worktree\n", encoding="utf-8")
+    existing_file = src_root / "existing_file"
+    existing_file.write_text("keep\n", encoding="utf-8")
+    newline_dir = src_root / "newline_dir"
+    newline_dir.mkdir()
+    (newline_dir / "\n").write_text("keep\n", encoding="utf-8")
+    for existing_dest in (worktree_dir, existing_file, newline_dir):
+        existing_harness = (
+            f'set -euo pipefail\nSRC_ROOT="{src_root}"\nRETRY_HELPER="{helper_copy}"\n{clone_fn}\n'
+            f'git_clone_fresh "{existing_dest}" https://example.invalid/verl.git "{existing_dest}"\n'
+        )
+        existing_res = subprocess.run(["bash", "-c", existing_harness], env=base_env, capture_output=True, text=True)
+        assert existing_res.returncode == 2
+        assert "Refusing to replace existing clone destination" in existing_res.stderr
+    assert (worktree_dir / ".git").read_text(encoding="utf-8") == "gitdir: /tmp/worktree\n"
+    assert existing_file.read_text(encoding="utf-8") == "keep\n"
+    assert (newline_dir / "\n").read_text(encoding="utf-8") == "keep\n"
+
+    fail_find_bin = tmp_path / "fail_find_bin"
+    fail_find_bin.mkdir()
+    fake_find = fail_find_bin / "find"
+    fake_find.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    fake_find.chmod(0o755)
+    unreadable_dir = src_root / "unreadable_dir"
+    unreadable_dir.mkdir()
+    fail_find_harness = (
+        f'set -euo pipefail\nSRC_ROOT="{src_root}"\nRETRY_HELPER="{helper_copy}"\n{clone_fn}\n'
+        f'git_clone_fresh "{unreadable_dir}" https://example.invalid/verl.git "{unreadable_dir}"\n'
+    )
+    fail_find_res = subprocess.run(
+        ["bash", "-c", fail_find_harness],
+        env={**base_env, "PATH": f"{fail_find_bin}:{base_env['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    assert fail_find_res.returncode == 2
+    assert "Refusing to replace existing clone destination" in fail_find_res.stderr
+    assert unreadable_dir.is_dir()

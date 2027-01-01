@@ -41,6 +41,7 @@ from verl.utils.tensor.model import create_random_mask
 from verl.utils.tensor.padding import left_right_2_no_padding
 from verl.workers.config import TrainingWorkerConfig
 
+from tests.smoke_rendezvous import resolve_ray_master_port_range
 from verl_omni.workers.config import DiffusionModelConfig, FSDPDiffusionActorConfig
 from verl_omni.workers.engine_workers import TrainingWorker
 from verl_omni.workers.utils.diffusion import build_scheduler
@@ -307,7 +308,11 @@ def test_composite_fsdp_engine_infer_and_train(strategy: str) -> None:
         # init training worker and engines
         ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(TrainingWorker), config=training_config)
         resource_pool = RayResourcePool(process_on_nodes=[device_count])
-        wg = RayWorkerGroup(resource_pool=resource_pool, ray_cls_with_init=ray_cls_with_init)
+        wg = RayWorkerGroup(
+            resource_pool=resource_pool,
+            ray_cls_with_init=ray_cls_with_init,
+            master_port_range=resolve_ray_master_port_range(),
+        )
         wg.reset()
 
         # Two-stage forward: AR then DiT

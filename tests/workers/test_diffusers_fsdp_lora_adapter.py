@@ -30,6 +30,7 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, Ra
 from verl.utils.distributed.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
 from verl.utils.tensor import tensordict_utils as tu
 
+from tests.smoke_rendezvous import resolve_ray_master_port_range
 from verl_omni.workers.engine_workers import TrainingWorker
 from verl_omni.workers.utils.losses import diffusion_loss
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
@@ -193,7 +194,10 @@ def _run_lora_adapter_switch_test(strategy: str) -> None:
         ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(LoRAFSDPTestWorker), config=training_config)
         resource_pool = RayResourcePool(process_on_nodes=[device_count])
         wg = RayWorkerGroup(
-            resource_pool=resource_pool, ray_cls_with_init=ray_cls_with_init, device_name=get_device_name()
+            resource_pool=resource_pool,
+            ray_cls_with_init=ray_cls_with_init,
+            device_name=get_device_name(),
+            master_port_range=resolve_ray_master_port_range(),
         )
         wg.reset()
 
@@ -282,7 +286,10 @@ def _run_copy_ema_adapter_test(strategy: str) -> None:
         ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(LoRAFSDPTestWorker), config=training_config)
         resource_pool = RayResourcePool(process_on_nodes=[device_count])
         wg = RayWorkerGroup(
-            resource_pool=resource_pool, ray_cls_with_init=ray_cls_with_init, device_name=get_device_name()
+            resource_pool=resource_pool,
+            ray_cls_with_init=ray_cls_with_init,
+            device_name=get_device_name(),
+            master_port_range=resolve_ray_master_port_range(),
         )
         wg.reset()
 

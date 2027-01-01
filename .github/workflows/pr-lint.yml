@@ -28,6 +28,8 @@ jobs:
     if: github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      UV_HTTP_RETRIES: "5"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:

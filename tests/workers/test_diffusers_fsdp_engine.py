@@ -26,6 +26,7 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, Ra
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import TrainingWorkerConfig
 
+from tests.smoke_rendezvous import resolve_ray_master_port_range
 from verl_omni.workers.config import DiffusionModelConfig, FSDPDiffusionActorConfig
 from verl_omni.workers.engine_workers import TrainingWorker
 from verl_omni.workers.utils.diffusion import build_scheduler
@@ -197,7 +198,9 @@ def run_diffusers_engine_batches(training_config, actor_config, device_count, *,
     """Exercise the shared GPU/NPU engine inference and optimizer paths."""
     ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(TrainingWorker), config=training_config)
     resource_pool = RayResourcePool(process_on_nodes=[device_count])
-    worker_kwargs = {} if device_name is None else {"device_name": device_name}
+    worker_kwargs = {"master_port_range": resolve_ray_master_port_range()}
+    if device_name is not None:
+        worker_kwargs["device_name"] = device_name
     wg = RayWorkerGroup(resource_pool=resource_pool, ray_cls_with_init=ray_cls_with_init, **worker_kwargs)
     wg.reset()
 

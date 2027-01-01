@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ascend port of GPU omni entry 3: two full-parameter GRPO updates.
-# Requires pinned qwen-tts, audio helpers, SoX and the cached tiny source.
+# Requires pinned qwen-tts, audio helpers, and SoX.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

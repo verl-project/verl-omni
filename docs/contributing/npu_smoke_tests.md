@@ -137,16 +137,17 @@ in `tests/npu_smoke/requirements_tts_smoke.txt`. Only E2E and shard 1 prepare
 these dependencies. Remove the workflow installation fallback once the CI
 image includes and verifies SoX, the same SDK revision, and the audio pins.
 
-After installing the prerequisites, cache the tiny source configs and
-tokenizer files before an offline run:
+After installing the prerequisites, verify SoX, imports, installed audio
+versions, and project bounds offline:
 
 ```bash
 bash tests/npu_smoke/prepare_tts_smoke.sh
 ```
 
-Use `--check-only` to check SoX, imports, installed audio versions, and project
-bounds without downloading the source. The workflow checks the SDK source
-against the pinned archive separately.
+`--check-only` is accepted as an alias. The workflow checks the SDK source
+against the pinned archive separately, and
+`tests/special_e2e/build_qwen3_tts_tiny_random.py` builds the tiny 16-codebook
+checkpoint offline at launcher time.
 The launcher runs two full-parameter updates with the existing duration reward.
 
 ## Add a New NPU Smoke Test
@@ -200,9 +201,11 @@ only when every selected job passes.
 If the new test lives outside current path filters, add its path. Current
 filters include verl_omni/**, tests/npu_smoke/**, tests/agent_loop/**,
 tests/reward_loop/**, tests/workers/**, tests/trainer/**, tests/pipelines/**,
-tests/special_e2e/**, pyproject.toml,
-.github/workflows/npu_smoke.yml,
-.github/vllm_omni_pin.txt, and .github/vllm_ascend_pin.txt.
+tests/special_e2e/**, tests/utils/**, tests/smoke_rendezvous.py,
+pyproject.toml, .github/workflows/npu_smoke.yml,
+.github/actions/run-with-retry/**, .github/vllm_omni_pin.txt,
+.github/vllm_ascend_pin.txt, .github/verl_pin.txt, and
+.github/qwen_tts_pin.txt.
 
 ### 5. Handle models and datasets
 
