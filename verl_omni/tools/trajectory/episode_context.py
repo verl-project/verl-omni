@@ -77,3 +77,28 @@ def reset_active_user_prompt(token: Token[_EpisodeBinding | None]) -> None:
     _current_episode.reset(token)
     if state is not None and state is not current_episode():
         state.close()
+
+
+class _FieldView:
+    """Keep legacy get/set/reset callers on the same owner rather than a second ContextVar."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def get(self):
+        return get_active_user_prompt() if self.name == "user_prompt" else get_active_trajectory_relpath()
+
+    def set(self, value):
+        if self.name == "artifact_relpath":
+            return set_active_trajectory_relpath(value)
+        return set_active_user_prompt(value)
+
+    def reset(self, token):
+        if self.name == "artifact_relpath":
+            reset_active_trajectory_relpath(token)
+        else:
+            reset_active_user_prompt(token)
+
+
+active_trajectory_relpath = _FieldView("artifact_relpath")
+active_user_prompt = _FieldView("user_prompt")

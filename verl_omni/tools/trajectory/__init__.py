@@ -30,6 +30,7 @@ from verl_omni.utils.agentic.config import (
 
 from .episode import EpisodeState, GenerationRecord, JudgmentRecord, current_episode, episode_scope
 from .episode_artifacts import (
+    clear_latest_tool_image_for_active_rollout,
     clear_tool_artifacts_for_active_rollout,
     count_live_generate_artifacts_for_active_rollout,
     get_latest_generate_prompt_for_active_rollout,
@@ -38,6 +39,8 @@ from .episode_artifacts import (
     set_latest_tool_image_path,
 )
 from .episode_context import (
+    active_trajectory_relpath,
+    active_user_prompt,
     get_active_rollout_id,
     get_active_trajectory_relpath,
     get_active_user_prompt,
@@ -53,6 +56,9 @@ from .episode_judge import (
 )
 
 __all__ = [
+    "active_trajectory_relpath",
+    "active_user_prompt",
+    "clear_latest_tool_image_for_active_rollout",
     "EpisodeState",
     "GenerationRecord",
     "JudgmentRecord",
