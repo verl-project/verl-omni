@@ -24,7 +24,13 @@ from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict
 from tensordict import TensorDict
 from verl.base_config import BaseConfig
-from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, DictConfigWrap, _agent_loop_registry
+from verl.experimental.agent_loop.agent_loop import (
+    AgentLoopManager,
+    AgentLoopMetrics,
+    DictConfigWrap,
+    _agent_loop_registry,
+    auto_await,
+)
 from verl.experimental.agent_loop.utils import resolve_config_path
 from verl.protocol import DataProto
 from verl.utils.dataset.rl_dataset import get_dataset_class
@@ -34,6 +40,11 @@ from verl.workers.rollout.llm_server import LLMServerClient
 
 from verl_omni.agent_loop.utils import maybe_validation_seeds, per_rollout_seeds_or_entropy
 from verl_omni.reward_loop.streaming import create_async_reward_client
+from verl_omni.utils.reward_score.reward_utils import (
+    build_reward_extra_batch,
+    reward_extra_default_value,
+    to_reward_extra_column,
+)
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
 from verl_omni.workers.config.reward import get_streaming_reward_config, reward_scoring_configured
 
@@ -452,11 +463,9 @@ class DiffusionAgentLoopWorker:
         if input_non_tensor_batch:
             non_tensor_batch.update(input_non_tensor_batch)
 
-        # add reward_extra_info to non_tensor_batch
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
-        reward_extra_keys = sorted(set.intersection(*(set(info) for info in reward_extra_infos)))
-        for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+        reward_extra_keys, reward_extra_columns = build_reward_extra_batch(reward_extra_infos, sorted_keys=True)
+        non_tensor_batch.update(reward_extra_columns)
 
         metrics = [input.metrics.model_dump() for input in inputs]
         # Collect extra fields from all inputs and convert them to np.ndarray
@@ -481,3 +490,62 @@ class DiffusionAgentLoopWorker:
             non_tensor_batch=non_tensor_batch,
             meta_info=meta_info,
         )
+
+
+def align_reward_extra_chunks(outputs: list[DataProto]) -> list[DataProto]:
+    """Align unioned ``reward_extra_keys`` and columns across worker chunks before ``DataProto.concat``."""
+    if len(outputs) <= 1 or not any("reward_extra_keys" in output.meta_info for output in outputs):
+        return outputs
+
+    unioned_keys = sorted({key for output in outputs for key in output.meta_info.get("reward_extra_keys", ())})
+    aligned: list[DataProto] = []
+    for output in outputs:
+        non_tensor_batch = dict(output.non_tensor_batch)
+        num_rows = len(output)
+        for key in unioned_keys:
+            if key not in non_tensor_batch:
+                default_val = reward_extra_default_value(key)
+                non_tensor_batch[key] = to_reward_extra_column([default_val] * num_rows)
+            elif isinstance(non_tensor_batch[key], np.ndarray) and non_tensor_batch[key].ndim != 1:
+                non_tensor_batch[key] = to_reward_extra_column(non_tensor_batch[key].tolist())
+        meta_info = {**output.meta_info, "reward_extra_keys": list(unioned_keys)}
+        aligned.append(DataProto(batch=output.batch, non_tensor_batch=non_tensor_batch, meta_info=meta_info))
+    return aligned
+
+
+class DiffusionAgentLoopManager(AgentLoopManager):
+    """AgentLoopManager for diffusion rollouts that aligns conditional reward columns across workers."""
+
+    def __init__(
+        self,
+        config: DictConfig,
+        llm_client: LLMServerClient,
+        teacher_client: dict[str, LLMServerClient] | None = None,
+        reward_loop_worker_handles: list[ray.actor.ActorHandle]
+        | dict[str, tuple[ray.actor.ActorHandle, ...]]
+        | None = None,
+    ) -> None:
+        self.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
+        super().__init__(config, llm_client, teacher_client, reward_loop_worker_handles)
+
+    @auto_await
+    async def generate_sequences(self, prompts: DataProto) -> DataProto:
+        """Split input batch across workers and align conditional reward extras before concatenation."""
+        if "priority" not in prompts.non_tensor_batch:
+            prompts.non_tensor_batch["priority"] = np.arange(len(prompts), dtype=np.int64)
+
+        chunks = prompts.chunk(len(self.agent_loop_workers))
+        outputs = await asyncio.gather(
+            *[
+                worker.generate_sequences.remote(chunk)
+                for worker, chunk in zip(self.agent_loop_workers, chunks, strict=True)
+            ]
+        )
+        aligned_outputs = align_reward_extra_chunks(outputs)
+        output = DataProto.concat(aligned_outputs)
+
+        metrics = [chunk.meta_info.pop("metrics") for chunk in aligned_outputs]
+        timing = self._performance_metrics(metrics, output)
+
+        output.meta_info = {"timing": timing, **aligned_outputs[0].meta_info}
+        return output

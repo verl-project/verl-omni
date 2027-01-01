@@ -46,7 +46,7 @@ def diffusion_persisted_tq_fields(
     if algorithm == "policy_gradient":
         return ["advantages", "returns", "sample_level_scores", "sample_level_rewards", "reward_extra_info"]
     if algorithm == "direct_preference":
-        return ["sample_level_scores", "sample_level_rewards", "reward_extra_info"]
+        return ["sample_level_scores", "sample_level_rewards", "reward_valid_mask", "reward_extra_info"]
     raise ValueError(f"Unsupported diffusion trainer algorithm: {algorithm}")
 
 
@@ -108,7 +108,14 @@ def diffusion_metric_tq_fields(
             "reward_extra_info",
         ]
     if algorithm == "direct_preference":
-        return ["sample_level_rewards", "sample_level_scores", "uid", "extra_fields", "reward_extra_info"]
+        return [
+            "sample_level_rewards",
+            "sample_level_scores",
+            "reward_valid_mask",
+            "uid",
+            "extra_fields",
+            "reward_extra_info",
+        ]
     raise ValueError(f"Unsupported diffusion trainer algorithm: {algorithm}")
 
 

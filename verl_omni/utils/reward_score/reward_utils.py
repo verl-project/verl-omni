@@ -16,10 +16,11 @@
 
 import base64
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from io import BytesIO
 from numbers import Real
+from typing import Any
 
 import numpy as np
 import torch
@@ -197,6 +198,81 @@ def image_tensor_to_pil(image: torch.Tensor, alpha_background: tuple[int, int, i
         background.paste(result, mask=result.getchannel("A"))
         return background
     return result.convert("RGB")
+
+
+def is_reward_applicable_key(key: str) -> bool:
+    return key.startswith("reward/") and key.endswith("/applicable") and len(key) > len("reward/") + len("/applicable")
+
+
+def is_reward_errors_key(key: str) -> bool:
+    return key.startswith("reward/") and key.endswith("/errors") and len(key) > len("reward/") + len("/errors")
+
+
+def reward_extra_default_value(key: str) -> Any:
+    if is_reward_applicable_key(key):
+        return True
+    if is_reward_errors_key(key):
+        return 0.0
+    return None
+
+
+def to_reward_extra_column(values: Sequence[Any]) -> np.ndarray:
+    if isinstance(values, np.ndarray) and values.ndim == 1:
+        return values.copy()
+    items = list(values)
+    try:
+        array = np.array(items)
+    except ValueError:
+        array = None
+    if array is not None and array.ndim == 1:
+        return array
+    object_array = np.empty(len(items), dtype=object)
+    for index, item in enumerate(items):
+        object_array[index] = item
+    return object_array
+
+
+def build_reward_extra_batch(
+    reward_extra_infos: Sequence[Mapping[str, Any]],
+    *,
+    sorted_keys: bool = False,
+) -> tuple[list[str], dict[str, np.ndarray]]:
+    keys = list(dict.fromkeys(key for info in reward_extra_infos for key in info))
+    if sorted_keys:
+        keys.sort()
+    columns: dict[str, np.ndarray] = {}
+    for key in keys:
+        default_val = reward_extra_default_value(key)
+        values = [
+            default_val if default_val is not None and info.get(key) is None else info.get(key)
+            for info in reward_extra_infos
+        ]
+        columns[key] = to_reward_extra_column(values)
+    return keys, columns
+
+
+def is_scalar_reward_number(value: Any) -> bool:
+    return not isinstance(value, bool | np.bool_) and isinstance(value, int | float | np.number)
+
+
+def reduce_ar_trace_values(
+    values: Sequence[Any],
+    *,
+    key: str | None = None,
+) -> Any:
+    default_val = reward_extra_default_value(key) if key is not None else None
+    items = [default_val if value is None else value for value in values] if default_val is not None else list(values)
+    observed = [value for value in items if value is not None]
+    if not observed:
+        return None
+    if all(is_scalar_reward_number(value) for value in observed):
+        return float(sum(float(value) for value in observed) / len(observed))
+    if all(isinstance(value, bool | np.bool_) for value in observed):
+        bools = [bool(value) for value in observed]
+        if all(value == bools[0] for value in bools):
+            return bools[0]
+        return float(sum(bools) / len(bools))
+    return observed[0]
 
 
 def _format_fps(fps: object) -> str:

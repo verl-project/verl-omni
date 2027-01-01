@@ -19,6 +19,7 @@ import logging
 import math
 from abc import ABC, abstractmethod
 from collections import ChainMap
+from typing import Any
 
 import numpy as np
 import torch
@@ -48,6 +49,79 @@ def _multi_reward_placeholder(**kwargs):
     This is never called directly; MultiRewardManager overrides run_single.
     """
     raise RuntimeError("_multi_reward_placeholder should never be called directly")
+
+
+def _validate_required_fps(key: str, fps: Any) -> None:
+    if isinstance(fps, str) and fps == "auto":
+        return
+    try:
+        validate_positive_fps(fps)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid arguments for sub-reward {key!r}: fps must be finite and positive (or 'auto'): {exc}"
+        ) from exc
+
+
+def _parse_sub_reward_result(result: Any) -> tuple[bool, float, dict[str, Any]]:
+    if isinstance(result, dict):
+        if "applicable" in result:
+            applicable = result["applicable"]
+            if type(applicable) is not bool:
+                raise ValueError(f"Reward 'applicable' flag must be bool, got {applicable!r}.")
+        else:
+            applicable = True
+        extras = {rk: rv for rk, rv in result.items() if rk != "score"}
+        if not applicable:
+            return False, 0.0, extras
+        score = float(result["score"])
+    else:
+        applicable = True
+        extras = {}
+        score = float(result)
+    if not math.isfinite(score):
+        raise ValueError(f"Reward score must be finite, got {score!r}.")
+    return applicable, score, extras
+
+
+def _apply_sub_reward_result(term: dict[str, Any], result: Any, reward_extra_info: dict[str, Any]) -> float:
+    key = term["key"]
+    if isinstance(result, BaseException):
+        if not isinstance(result, Exception):
+            raise result
+        if term["required"]:
+            raise RuntimeError(f"Required sub-reward '{key}' failed: {result}") from result
+        logger.error(
+            "Sub-reward '%s' raised an exception: %s. Contributing 0 to weighted sum.",
+            key,
+            result,
+            exc_info=(type(result), result, result.__traceback__),
+        )
+        reward_extra_info[f"reward/{key}/errors"] = 1
+        reward_extra_info[f"reward/{key}"] = 0.0
+        return 0.0
+
+    try:
+        applicable, score, extras = _parse_sub_reward_result(result)
+        if extras:
+            reward_extra_info.update({f"reward/{key}/{rk}": rv for rk, rv in extras.items()})
+    except ArtifactContractError:
+        raise
+    except Exception as exc:
+        if term["required"]:
+            raise RuntimeError(f"Required sub-reward '{key}' failed: {exc}") from exc
+        logger.exception(
+            "Sub-reward '%s' raised an exception: %s. Contributing 0 to weighted sum.",
+            key,
+            exc,
+        )
+        reward_extra_info[f"reward/{key}/errors"] = 1
+        reward_extra_info[f"reward/{key}"] = 0.0
+        return 0.0
+
+    if not applicable:
+        return 0.0
+    reward_extra_info[f"reward/{key}"] = score
+    return term["weight"] * score
 
 
 def _filter_kwargs(all_kwargs: dict, sig: inspect.Signature) -> dict:
@@ -232,96 +306,92 @@ class MultiRewardManager(RewardManagerBase, ABC):
             return await asyncio.to_thread(_extract_solution_audio, extra_info, use_named_audio=use_named_audio)
         return None
 
+    def _prepare_sub_reward_term(
+        self,
+        sub: dict[str, Any],
+        all_kwargs: dict[str, Any],
+        data: DataProto,
+        solution_audio: tuple[np.ndarray, int] | None,
+    ) -> dict[str, Any]:
+        key = sub["key"]
+        sig = sub["sig"]
+        extra_args = sub["extra_args"]
+        model_name = sub["model"]
+
+        sub_kwargs = {**all_kwargs, **extra_args}
+        # Multimodal scorers may explicitly request the complete single sample.
+        # Do not change kwargs received by existing **kwargs-only scorers.
+        if sig is not None and "batch" in sig.parameters:
+            sub_kwargs["batch"] = data
+        if solution_audio is not None and sub["audio_param"] is not None:
+            sub_kwargs.setdefault("solution_audio", solution_audio)
+        filtered_kwargs = _filter_kwargs(sub_kwargs, sig) if sig is not None else {}
+
+        if model_name is not None:
+            executor = self._engine_reward_executors.get(model_name)
+            if executor is not None:
+                if sub["use_rollout_sampling_params"] and "sampling_params" not in extra_args:
+                    model = get_reward_model_entries(self.config)[model_name]
+                    rollout = ChainMap(model.get("rollout") or {}, self.config.reward.reward_model.get("rollout") or {})
+                    sub_kwargs["sampling_params"] = _sampling_params_from_rollout(rollout)
+            else:
+                executor = self._native_reward_executors.get(model_name)
+            if executor is None:
+                raise RuntimeError(f"Reward model {model_name!r} is not available in this worker")
+            reward_kwargs = getattr(executor, "reward_kwargs", None)
+            if reward_kwargs is None:
+                raise RuntimeError(f"Reward model {model_name!r} cannot be used with a reward function")
+            filtered_kwargs = _filter_kwargs({**sub_kwargs, **reward_kwargs()}, sig)
+
+        native_model_arg = sig.parameters.get("reward_model") if sig is not None else None
+        if native_model_arg is not None and native_model_arg.default is inspect.Parameter.empty:
+            try:
+                sig.bind(**filtered_kwargs)
+            except TypeError as exc:
+                raise ValueError(f"Invalid arguments for sub-reward {key!r}: {exc}") from exc
+            fps_arg = sig.parameters.get("fps")
+            if fps_arg is not None and fps_arg.default is inspect.Parameter.empty:
+                _validate_required_fps(key, filtered_kwargs["fps"])
+        return filtered_kwargs
+
+    async def _run_sub_reward_term(self, sub: dict[str, Any], filtered_kwargs: dict[str, Any]) -> Any:
+        fn = sub["fn"]
+        executor = self._engine_reward_executors.get(sub["model"])
+        if executor is not None and "reward_model_tokenizer" in sub["sig"].parameters:
+            # Loaded here so a failure is handled like any other failure of this term.
+            filtered_kwargs = {**filtered_kwargs, "reward_model_tokenizer": executor.tokenizer}
+
+        async def invoke() -> Any:
+            if sub["is_async"]:
+                return await fn(**filtered_kwargs)
+            future = self.loop.run_in_executor(None, lambda f=fn, kw=filtered_kwargs: f(**kw))
+            return await future
+
+        if not sub["independent"] or self._multi_reward_semaphore is None:
+            return await invoke()
+        async with self._multi_reward_semaphore:
+            return await invoke()
+
+    @staticmethod
+    async def _drain_sub_reward_tasks(admitted_tasks: list[asyncio.Task[Any]]) -> None:
+        for task in admitted_tasks:
+            task.cancel()
+        if admitted_tasks:
+            settled = asyncio.gather(*admitted_tasks, return_exceptions=True)
+            while not settled.done():
+                try:
+                    await asyncio.shield(settled)
+                except asyncio.CancelledError:
+                    # Repeated caller cancellation must not release accepted tasks.
+                    for task in admitted_tasks:
+                        task.cancel()
+
     async def _run_multi_reward(self, all_kwargs: dict, data: DataProto) -> dict:
         """Execute configured reward terms and preserve their weighted outputs."""
         solution_audio = await self._select_solution_audio(all_kwargs)
         combined_score = 0.0
         reward_extra_info = {}
-        admitted_tasks = []
-
-        def prepare_term(sub):
-            key = sub["key"]
-            sig = sub["sig"]
-            extra_args = sub["extra_args"]
-            model_name = sub["model"]
-
-            # Merge per-reward extra config fields into kwargs
-            sub_kwargs = {**all_kwargs, **extra_args}
-            # Multimodal scorers may explicitly request the complete single sample.
-            # Do not change kwargs received by existing **kwargs-only scorers.
-            if sig is not None and "batch" in sig.parameters:
-                sub_kwargs["batch"] = data
-            if solution_audio is not None and sub["audio_param"] is not None:
-                sub_kwargs.setdefault("solution_audio", solution_audio)
-            filtered_kwargs = _filter_kwargs(sub_kwargs, sig) if sig is not None else {}
-
-            if model_name is not None:
-                executor = self._engine_reward_executors.get(model_name)
-                if executor is not None:
-                    if sub["use_rollout_sampling_params"] and "sampling_params" not in extra_args:
-                        model = get_reward_model_entries(self.config)[model_name]
-                        rollout = ChainMap(
-                            model.get("rollout") or {}, self.config.reward.reward_model.get("rollout") or {}
-                        )
-                        sub_kwargs["sampling_params"] = _sampling_params_from_rollout(rollout)
-                else:
-                    executor = self._native_reward_executors.get(model_name)
-                if executor is None:
-                    raise RuntimeError(f"Reward model {model_name!r} is not available in this worker")
-                reward_kwargs = getattr(executor, "reward_kwargs", None)
-                if reward_kwargs is None:
-                    raise RuntimeError(f"Reward model {model_name!r} cannot be used with a reward function")
-                filtered_kwargs = _filter_kwargs({**sub_kwargs, **reward_kwargs()}, sig)
-
-            native_model_arg = sig.parameters.get("reward_model") if sig is not None else None
-            if native_model_arg is not None and native_model_arg.default is inspect.Parameter.empty:
-                try:
-                    sig.bind(**filtered_kwargs)
-                except TypeError as exc:
-                    raise ValueError(f"Invalid arguments for sub-reward {key!r}: {exc}") from exc
-                fps_arg = sig.parameters.get("fps")
-                if fps_arg is not None and fps_arg.default is inspect.Parameter.empty:
-                    fps = filtered_kwargs["fps"]
-                    if not (isinstance(fps, str) and fps == "auto"):
-                        try:
-                            validate_positive_fps(fps)
-                        except ValueError as exc:
-                            raise ValueError(
-                                f"Invalid arguments for sub-reward {key!r}: "
-                                f"fps must be finite and positive (or 'auto'): {exc}"
-                            ) from exc
-            return filtered_kwargs
-
-        async def run_term(sub, filtered_kwargs):
-            fn = sub["fn"]
-            executor = self._engine_reward_executors.get(sub["model"])
-            if executor is not None and "reward_model_tokenizer" in sub["sig"].parameters:
-                # Loaded here so a failure is handled like any other failure of this term.
-                filtered_kwargs = {**filtered_kwargs, "reward_model_tokenizer": executor.tokenizer}
-
-            async def invoke():
-                if sub["is_async"]:
-                    return await fn(**filtered_kwargs)
-                future = self.loop.run_in_executor(None, lambda f=fn, kw=filtered_kwargs: f(**kw))
-                return await future
-
-            if not sub["independent"] or self._multi_reward_semaphore is None:
-                return await invoke()
-            async with self._multi_reward_semaphore:
-                return await invoke()
-
-        async def drain_tasks():
-            for task in admitted_tasks:
-                task.cancel()
-            if admitted_tasks:
-                settled = asyncio.gather(*admitted_tasks, return_exceptions=True)
-                while not settled.done():
-                    try:
-                        await asyncio.shield(settled)
-                    except asyncio.CancelledError:
-                        # Repeated caller cancellation must not release accepted tasks.
-                        for task in admitted_tasks:
-                            task.cancel()
+        admitted_tasks: list[asyncio.Task[Any]] = []
 
         try:
             index = 0
@@ -336,18 +406,21 @@ class MultiRewardManager(RewardManagerBase, ABC):
                     ):
                         window.append(self._sub_rewards[index])
                         index += 1
-                    prepared = [prepare_term(term) for term in window]
-                    admitted_tasks = []
-                    for term, kwargs in zip(window, prepared, strict=True):
-                        admitted_tasks.append(asyncio.create_task(run_term(term, kwargs)))
+                    prepared = [
+                        self._prepare_sub_reward_term(term, all_kwargs, data, solution_audio) for term in window
+                    ]
+                    admitted_tasks = [
+                        asyncio.create_task(self._run_sub_reward_term(term, kwargs))
+                        for term, kwargs in zip(window, prepared, strict=True)
+                    ]
                     results = await asyncio.gather(*admitted_tasks, return_exceptions=True)
                     admitted_tasks = []
                 else:
                     window = [sub]
                     index += 1
-                    filtered_kwargs = prepare_term(sub)
+                    filtered_kwargs = self._prepare_sub_reward_term(sub, all_kwargs, data, solution_audio)
                     try:
-                        results = [await run_term(sub, filtered_kwargs)]
+                        results = [await self._run_sub_reward_term(sub, filtered_kwargs)]
                     except Exception as exc:
                         results = [exc]
 
@@ -355,45 +428,9 @@ class MultiRewardManager(RewardManagerBase, ABC):
                 if fatal is not None:
                     raise fatal
                 for term, result in zip(window, results, strict=True):
-                    key = term["key"]
-                    if isinstance(result, BaseException):
-                        if not isinstance(result, Exception):
-                            raise result
-                        if term["required"]:
-                            raise RuntimeError(f"Required sub-reward '{key}' failed: {result}") from result
-                        logger.error(
-                            "Sub-reward '%s' raised an exception: %s. Contributing 0 to weighted sum.",
-                            key,
-                            result,
-                            exc_info=(type(result), result, result.__traceback__),
-                        )
-                        reward_extra_info[f"reward/{key}/errors"] = 1
-                        score = 0.0
-                    else:
-                        try:
-                            score = float(result["score"] if isinstance(result, dict) else result)
-                            if not math.isfinite(score):
-                                raise ValueError(f"Reward score must be finite, got {score!r}.")
-                            if isinstance(result, dict):
-                                reward_extra_info.update(
-                                    {f"reward/{key}/{rk}": rv for rk, rv in result.items() if rk != "score"}
-                                )
-                        except ArtifactContractError:
-                            raise
-                        except Exception as exc:
-                            if term["required"]:
-                                raise RuntimeError(f"Required sub-reward '{key}' failed: {exc}") from exc
-                            logger.exception(
-                                "Sub-reward '%s' raised an exception: %s. Contributing 0 to weighted sum.",
-                                key,
-                                exc,
-                            )
-                            reward_extra_info[f"reward/{key}/errors"] = 1
-                            score = 0.0
-                    reward_extra_info[f"reward/{key}"] = score
-                    combined_score += term["weight"] * score
+                    combined_score += _apply_sub_reward_result(term, result, reward_extra_info)
         except BaseException:
-            await drain_tasks()
+            await self._drain_sub_reward_tasks(admitted_tasks)
             raise
 
         reward_extra_info["reward/combined"] = combined_score

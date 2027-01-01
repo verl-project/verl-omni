@@ -14,7 +14,12 @@
 
 from .composite_agent_loop import CompositeAgentLoopManager, CompositeAgentLoopWorker
 from .composite_agent_loop_tq import CompositeAgentLoopWorkerTQ
-from .diffusion_agent_loop import DiffusionAgentLoopOutput, DiffusionAgentLoopWorker
+from .diffusion_agent_loop import (
+    DiffusionAgentLoopManager,
+    DiffusionAgentLoopOutput,
+    DiffusionAgentLoopWorker,
+    align_reward_extra_chunks,
+)
 from .diffusion_agent_loop_tq import (
     DiffusionAgentLoopWorkerTQ,
     create_diffusion_agent_loop_manager,
@@ -26,9 +31,11 @@ __all__ = [
     "CompositeAgentLoopManager",
     "CompositeAgentLoopWorker",
     "CompositeAgentLoopWorkerTQ",
+    "DiffusionAgentLoopManager",
     "DiffusionAgentLoopOutput",
     "DiffusionAgentLoopWorker",
     "DiffusionAgentLoopWorkerTQ",
+    "align_reward_extra_chunks",
     "create_diffusion_agent_loop_manager",
     "CompositeSingleTurnAgentLoop",
     "DiffusionSingleTurnAgentLoop",

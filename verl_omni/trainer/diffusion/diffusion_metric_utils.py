@@ -21,6 +21,8 @@ import numpy as np
 import torch
 from verl import DataProto
 
+from verl_omni.utils.reward_score.reward_utils import is_reward_applicable_key, is_reward_errors_key
+
 
 def compute_data_metrics_diffusion(batch: DataProto) -> dict[str, Any]:
     """
@@ -44,14 +46,37 @@ def compute_data_metrics_diffusion(batch: DataProto) -> dict[str, Any]:
             - critic/returns/mean, max, min: Element-wise return statistics over B*T, when available
     """
     sample_level_rewards = batch.batch["sample_level_rewards"]
-    if sample_level_rewards.ndim > 1:
+    reward_valid_mask = batch.batch.get("reward_valid_mask")
+    active_rows = None
+    if (
+        sample_level_rewards.ndim > 1
+        and reward_valid_mask is not None
+        and reward_valid_mask.shape == sample_level_rewards.shape
+    ):
+        mask_bool = reward_valid_mask.to(device=sample_level_rewards.device, dtype=torch.bool)
+        valid_counts = mask_bool.to(dtype=sample_level_rewards.dtype).sum(dim=1)
+        safe_rewards = torch.where(mask_bool, sample_level_rewards, torch.zeros_like(sample_level_rewards))
+        sequence_reward = safe_rewards.sum(dim=1) / valid_counts.clamp_min(1.0)
+        active_rows = valid_counts > 0
+    elif sample_level_rewards.ndim > 1:
         sequence_reward = sample_level_rewards.mean(dim=1)  # [B]
     else:
         sequence_reward = sample_level_rewards  # [B]
 
-    reward_mean = torch.mean(sequence_reward).detach().item()
-    reward_max = torch.max(sequence_reward).detach().item()
-    reward_min = torch.min(sequence_reward).detach().item()
+    if active_rows is not None:
+        if bool(active_rows.any()):
+            observed_rewards = sequence_reward[active_rows]
+            reward_mean = torch.mean(observed_rewards).detach().item()
+            reward_max = torch.max(observed_rewards).detach().item()
+            reward_min = torch.min(observed_rewards).detach().item()
+        else:
+            reward_mean = 0.0
+            reward_max = 0.0
+            reward_min = 0.0
+    else:
+        reward_mean = torch.mean(sequence_reward).detach().item()
+        reward_max = torch.max(sequence_reward).detach().item()
+        reward_min = torch.min(sequence_reward).detach().item()
 
     metrics = {
         # reward
@@ -84,13 +109,16 @@ def compute_data_metrics_diffusion(batch: DataProto) -> dict[str, Any]:
     if "uid" in batch.non_tensor_batch:
         rewards_np = sequence_reward.cpu().float().numpy()
         uid_array = np.array(batch.non_tensor_batch["uid"])
+        if active_rows is not None:
+            active_np = active_rows.cpu().numpy()
+            rewards_np = rewards_np[active_np]
+            uid_array = uid_array[active_np]
         unique_uids = np.unique(uid_array)
-
-        per_prompt_stds = np.array([np.std(rewards_np[uid_array == uid]) for uid in unique_uids])
-
-        metrics["critic/rewards/zero_std_ratio"] = float(np.mean(per_prompt_stds == 0))
-        metrics["critic/rewards/std_mean"] = float(np.mean(per_prompt_stds))
-        metrics["critic/rewards/group_size"] = float(len(rewards_np) / len(unique_uids))
+        if len(unique_uids) > 0:
+            per_prompt_stds = np.array([np.std(rewards_np[uid_array == uid]) for uid in unique_uids])
+            metrics["critic/rewards/zero_std_ratio"] = float(np.mean(per_prompt_stds == 0))
+            metrics["critic/rewards/std_mean"] = float(np.mean(per_prompt_stds))
+            metrics["critic/rewards/group_size"] = float(len(rewards_np) / len(unique_uids))
 
     reward_extra_info = {
         key: batch.non_tensor_batch[key]
@@ -178,23 +206,30 @@ def compute_reward_extra_metrics_diffusion(reward_extra_infos_dict: dict) -> dic
     """Average observed diagnostics and report optional-term failure counts and rates over the whole batch."""
     metrics = {}
     for key, values in reward_extra_infos_dict.items():
-        error_flag = key.startswith("reward/") and key.endswith("/errors")
+        error_flag = is_reward_errors_key(key)
+        applicable_flag = is_reward_applicable_key(key)
         if isinstance(values, np.ndarray) and values.dtype == object:
             values = values.tolist()
         if isinstance(values, list):
             if error_flag:
                 values = [0 if value is None else value for value in values]
+            elif applicable_flag:
+                values = [True if value is None else value for value in values]
             else:
                 values = [value for value in values if value is not None]
             if not values or not all(
-                isinstance(value, int | float) or (isinstance(value, np.generic) and value.dtype.kind in "iuf")
+                isinstance(value, bool | int | float) or (isinstance(value, np.generic) and value.dtype.kind in "biuf")
                 for value in values
             ):
                 continue
-        elif not isinstance(values, np.ndarray) or not values.size or not np.issubdtype(values.dtype, np.number):
+        elif (
+            not isinstance(values, np.ndarray)
+            or not values.size
+            or not (np.issubdtype(values.dtype, np.number) or np.issubdtype(values.dtype, np.bool_))
+        ):
             continue
 
         if error_flag:
-            metrics[f"critic/{key}/count"] = int(np.sum(values))
+            metrics[f"critic/{key}/count"] = int(np.count_nonzero(np.asarray(values, dtype=np.float64) > 0))
         metrics[f"critic/{key}/mean"] = float(np.mean(values))
     return metrics

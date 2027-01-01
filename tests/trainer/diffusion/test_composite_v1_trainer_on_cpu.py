@@ -211,7 +211,7 @@ def test_extend_aligned_reward_extra_infos_pads_sparse_diagnostic_columns():
 
     assert len(extras["reward"]) == 5
     assert extras["reward/ar"] == pytest.approx([1.0, 2.0, 3.0, 4.0, 5.0])
-    assert extras["reward/ar/errors"] == [1, 0, None, None, None]
+    assert extras["reward/ar/errors"] == [1, 0, 0.0, 0.0, 0.0]
     assert extras["reward/clap"] == [None, None, None, None, 0.5]
 
 
@@ -271,7 +271,7 @@ def test_collect_composite_validation_ar_keeps_sparse_extras_aligned(monkeypatch
     assert ar_sample_uids == ["p0", "p0", "p1", "p1"]
     assert len(ar_reward_extra_infos_dict["reward"]) == 4
     assert ar_reward_extra_infos_dict["reward/ar"] == pytest.approx([1.0, 2.0, 3.0, 4.0])
-    assert ar_reward_extra_infos_dict["reward/ar/errors"] == [1, 0, None, None]
+    assert ar_reward_extra_infos_dict["reward/ar/errors"] == [1, 0, 0.0, 0.0]
 
 
 def test_joint_step_updates_ar_then_dit_and_groups_by_prompt(monkeypatch):

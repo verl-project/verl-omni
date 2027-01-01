@@ -76,6 +76,8 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
     compute_timing_metrics_diffusion,
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
+    extend_aligned_reward_extra_infos,
+    extract_ar_reward_tensor,
     extract_reward,
     old_policy_decay,
     reuse_proximal_anchor,
@@ -116,6 +118,7 @@ from verl_omni.utils.distributed.determinism import determinism_generator
 from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
 from verl_omni.utils.logger.tracking import batch_items, validate_audio_batch
 from verl_omni.utils.misc.config import resolve_lora_config, validate_composite_v1_config, validate_seed_groups
+from verl_omni.utils.reward_score.reward_utils import build_reward_extra_batch
 from verl_omni.workers.config import DiffusionTDMConfig
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_CACHE_SCOPE,
@@ -1817,11 +1820,10 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         if packed is None:
             return
         infos = [info if isinstance(info, dict) else {} for info in packed]
-        reward_extra_keys = list(dict.fromkeys(key for info in infos for key in info))
+        reward_extra_keys, columns = build_reward_extra_batch(infos)
         if not reward_extra_keys:
             return
-        for key in reward_extra_keys:
-            ar_batch.non_tensor_batch[key] = np.array([info.get(key) for info in infos])
+        ar_batch.non_tensor_batch.update(columns)
         ar_batch.meta_info["reward_extra_keys"] = reward_extra_keys
 
     def _clear_composite_ar_rows_for_step(self, batch_meta: KVBatchMeta) -> None:
@@ -1836,51 +1838,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         tq.kv_clear(keys=keys, partition_id=composite_ar_partition(batch_meta.partition_id))
 
     def _extract_ar_reward_tensor(self, batch_reward: DataProto, ar_batch: DataProto, avg_size: int) -> None:
-        """Average the ``n`` diffusion scores of each trace into the AR reward."""
-        if "rm_scores" in ar_batch.batch.keys():
-            return
-        detach_from_diffusion = "reward/ar" in batch_reward.non_tensor_batch
-        reward_key = "reward/ar" if detach_from_diffusion else "reward/combined"
-        if reward_key not in batch_reward.non_tensor_batch:
-            raise AssertionError("AR reward needs reward/ar, or reward/combined when no separate AR term is configured")
-
-        reward_scores = batch_reward.non_tensor_batch[reward_key]
-        if detach_from_diffusion:
-            batch_reward.non_tensor_batch.pop(reward_key)
-
-        num_rewards = ar_batch.batch["responses"].shape[0]
-        if reward_scores.ndim != 1 or num_rewards * avg_size != reward_scores.shape[0]:
-            raise AssertionError(
-                f"reward_scores shape: {reward_scores.shape}, num_rewards: {num_rewards}, avg_size: {avg_size}"
-            )
-        reward_mean = reward_scores.reshape(num_rewards, avg_size, 1).mean(axis=1)
-        ar_batch.batch["rm_scores"] = torch.from_numpy(np.asarray(reward_mean)).float()
-        ar_batch.non_tensor_batch[reward_key] = reward_mean
-
-        reward_extra_keys = list(batch_reward.meta_info.get("reward_extra_keys") or [])
-        if detach_from_diffusion and reward_key in reward_extra_keys:
-            reward_extra_keys.remove(reward_key)
-            batch_reward.meta_info["reward_extra_keys"] = reward_extra_keys
-        ar_reward_extra_keys = [reward_key]
-        sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
-        for key in list(reward_extra_keys):
-            if not key.startswith(sub_prefix):
-                continue
-            sub_scores = batch_reward.non_tensor_batch[key]
-            if detach_from_diffusion:
-                batch_reward.non_tensor_batch.pop(key)
-                reward_extra_keys.remove(key)
-                batch_reward.meta_info["reward_extra_keys"] = reward_extra_keys
-            is_number = sub_scores.size > 0 and isinstance(sub_scores.flat[0], np.number)
-            if is_number:
-                if sub_scores.ndim == 1:
-                    sub_scores = sub_scores.reshape(-1, 1)
-                sub_reward = sub_scores.reshape(num_rewards, avg_size, sub_scores.shape[1]).mean(axis=1)
-            else:
-                sub_reward = sub_scores[::avg_size]
-            ar_batch.non_tensor_batch[key] = sub_reward
-            ar_reward_extra_keys.append(key)
-        ar_batch.meta_info["reward_extra_keys"] = ar_reward_extra_keys
+        extract_ar_reward_tensor(batch_reward, ar_batch, avg_size)
 
     def _compute_ar_advantage(self, ar_batch: DataProto) -> DataProto:
         """GRPO over the ``m`` traces of each prompt, then repeat the scalar across tokens.
@@ -2454,26 +2412,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         *,
         num_rows: int,
     ) -> None:
-        """Append one batch of reward diagnostics, keeping every column length-aligned.
-
-        Optional keys such as ``reward/ar/errors`` may appear in only some batches.
-        ``process_validation_metrics`` indexes every column by sample, so missing
-        keys are back-filled with ``None`` for prior rows and for the current batch.
-        """
-        present: set[str] = set()
-        prior_rows = max(0, len(reward_extra_infos_dict.get("reward", [])) - num_rows)
-        for key, values in reward_extra_info.items():
-            column = values.tolist() if isinstance(values, np.ndarray) else values
-            if not isinstance(column, list):
-                column = [column]
-            if key not in reward_extra_infos_dict:
-                reward_extra_infos_dict[key] = [None] * prior_rows
-            reward_extra_infos_dict[key].extend(column)
-            present.add(key)
-        for key in reward_extra_infos_dict:
-            if key == "reward" or key in present:
-                continue
-            reward_extra_infos_dict[key].extend([None] * num_rows)
+        extend_aligned_reward_extra_infos(reward_extra_infos_dict, reward_extra_info, num_rows=num_rows)
 
     def _maybe_log_ar_val_generations(self, inputs, previews, ar_inputs, ar_outputs, ar_scores):
         generations_to_log = self.config.trainer.log_val_generations

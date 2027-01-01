@@ -75,6 +75,8 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
 )
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     _to_diffusion_worker_tensordict,
+    extend_aligned_reward_extra_infos,
+    extract_ar_reward_tensor,
     extract_reward,
     old_policy_decay,
     skip_old_log_prob,
@@ -789,13 +791,7 @@ class BaseRayDiffusionTrainer(ABC):
             sample_scores.extend(scores)
 
             reward_extra_infos_dict["reward"].extend(scores)
-            for key, values in reward_extra_info.items():
-                if key not in reward_extra_infos_dict:
-                    reward_extra_infos_dict[key] = []
-                if isinstance(values, np.ndarray):
-                    reward_extra_infos_dict[key].extend(values.tolist())
-                else:
-                    reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+            self._extend_aligned_reward_extra_infos(reward_extra_infos_dict, reward_extra_info, num_rows=len(scores))
 
             # collect num_turns of each prompt
             if "__num_turns__" in test_batch.non_tensor_batch:
@@ -837,6 +833,15 @@ class BaseRayDiffusionTrainer(ABC):
 
         data_sources = np.concatenate(data_source_lst, axis=0)
         return self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+
+    @staticmethod
+    def _extend_aligned_reward_extra_infos(
+        reward_extra_infos_dict: dict[str, list],
+        reward_extra_info: dict,
+        *,
+        num_rows: int,
+    ) -> None:
+        extend_aligned_reward_extra_infos(reward_extra_infos_dict, reward_extra_info, num_rows=num_rows)
 
     def _val_metrics_update(
         self,
@@ -1010,6 +1015,11 @@ class BaseRayDiffusionTrainer(ABC):
 
         return actor_rollout_resource_pool
 
+    def _builtin_agent_loop_manager(self) -> type[Any]:
+        from verl_omni.agent_loop import DiffusionAgentLoopManager
+
+        return DiffusionAgentLoopManager
+
     def _init_online_rollout_stack(self, actor_rollout_resource_pool):
         """Initialize rollout, reward, and checkpoint engines (online sampling only)."""
         # create reward loop manager
@@ -1035,11 +1045,7 @@ class BaseRayDiffusionTrainer(ABC):
         if manager_class_fqn:
             AgentLoopManager = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
         else:
-            from verl.experimental.agent_loop import AgentLoopManager
-
-            from verl_omni.agent_loop import DiffusionAgentLoopWorker
-
-            AgentLoopManager.agent_loop_workers_class = ray.remote(DiffusionAgentLoopWorker)
+            AgentLoopManager = self._builtin_agent_loop_manager()
 
         # infrastructure overview: https://verl.readthedocs.io/en/latest/advance/reward_loop.html#architecture-design
         # agent_reward_loop: streaming reward computation with actor rollout
@@ -2080,53 +2086,8 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
         old_log_prob = DataProto.from_tensordict(old_log_prob)
         return old_log_prob, old_log_prob_mfu
 
-    def _extract_ar_reward_tensor(self, batch_reward: Any, ar_batch: DataProto, avg_size: int) -> Any:
-        if "rm_scores" not in ar_batch.batch.keys():
-            # A dedicated ``ar`` term (weight 0) is averaged and removed from the diffusion
-            # metrics. Without it, the AR advantage is the mean of the combined reward and
-            # the per-sample diffusion metrics stay in place.
-            detach_from_diffusion = "reward/ar" in batch_reward.non_tensor_batch
-            reward_key = "reward/ar" if detach_from_diffusion else "reward/combined"
-            assert reward_key in batch_reward.non_tensor_batch.keys(), (
-                "AR reward needs reward/ar, or reward/combined when no separate AR term is configured"
-            )
-
-            reward_scores = batch_reward.non_tensor_batch[reward_key]
-            if detach_from_diffusion:
-                batch_reward.non_tensor_batch.pop(reward_key)
-
-            # compute average score for each raw-refined prompt pairs
-            num_rewards = ar_batch.batch["responses"].shape[0]
-            assert (reward_scores.ndim == 1) and (num_rewards * avg_size == reward_scores.shape[0]), (
-                f"reward_scores shape: {reward_scores.shape}, num_rewards: {num_rewards}, avg_size: {avg_size}"
-            )
-            reward_mean = reward_scores.reshape(num_rewards, avg_size, 1).mean(axis=1)
-            ar_batch.batch["rm_scores"] = torch.from_numpy(reward_mean).float()
-            ar_batch.non_tensor_batch[reward_key] = reward_mean
-
-            if detach_from_diffusion:
-                batch_reward.meta_info["reward_extra_keys"].remove(reward_key)
-            all_reward_keys = list(batch_reward.meta_info["reward_extra_keys"])
-            reward_extra_keys = [reward_key]
-            sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
-            for key in all_reward_keys:
-                if key == reward_key:
-                    continue
-                if key.startswith(sub_prefix):
-                    sub_scores = batch_reward.non_tensor_batch[key]
-                    if detach_from_diffusion:
-                        batch_reward.non_tensor_batch.pop(key)
-                        batch_reward.meta_info["reward_extra_keys"].remove(key)
-                    is_number = sub_scores.size > 0 and isinstance(sub_scores.flat[0], np.number)
-                    if is_number:
-                        if sub_scores.ndim == 1:
-                            sub_scores = sub_scores.reshape(-1, 1)
-                        sub_reward = sub_scores.reshape(num_rewards, avg_size, sub_scores.shape[1]).mean(axis=1)
-                    else:
-                        sub_reward = sub_scores[::avg_size]
-                    ar_batch.non_tensor_batch[key] = sub_reward
-                    reward_extra_keys.append(key)
-            ar_batch.meta_info["reward_extra_keys"] = reward_extra_keys
+    def _extract_ar_reward_tensor(self, batch_reward: DataProto, ar_batch: DataProto, avg_size: int) -> None:
+        extract_ar_reward_tensor(batch_reward, ar_batch, avg_size)
 
     @annotate_stage("actor_update")
     def _update_ar_actor(self, batch: DataProto) -> DataProto:
@@ -2331,13 +2292,7 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
             reward_extra_infos_dict["reward"].extend(scores)
-            for key, values in reward_extra_info.items():
-                if key not in reward_extra_infos_dict:
-                    reward_extra_infos_dict[key] = []
-                if isinstance(values, np.ndarray):
-                    reward_extra_infos_dict[key].extend(values.tolist())
-                else:
-                    reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+            self._extend_aligned_reward_extra_infos(reward_extra_infos_dict, reward_extra_info, num_rows=len(scores))
 
             if "__num_turns__" in test_batch.non_tensor_batch:
                 sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
@@ -2356,13 +2311,9 @@ class CompositePolicyGradientRayTrainer(PolicyGradientRayTrainer):
             ar_scores = ar_reward_tensor.sum(-1).cpu().tolist()
             ar_sample_scores.extend(ar_scores)
             ar_reward_extra_infos_dict["reward"].extend(ar_scores)
-            for key, values in ar_reward_extra_info.items():
-                if key not in ar_reward_extra_infos_dict:
-                    ar_reward_extra_infos_dict[key] = []
-                if isinstance(values, np.ndarray):
-                    ar_reward_extra_infos_dict[key].extend(values.tolist())
-                else:
-                    ar_reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+            self._extend_aligned_reward_extra_infos(
+                ar_reward_extra_infos_dict, ar_reward_extra_info, num_rows=len(ar_scores)
+            )
 
             if "__num_turns__" in ar_batch.non_tensor_batch:
                 ar_sample_turns.append(ar_batch.non_tensor_batch["__num_turns__"])
