@@ -1,10 +1,23 @@
 # Optional Engine Backends
 
-Last updated: 12/25/2026
+Last updated: 12/28/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
 reference recipes opt into. The diffusion trainer and Qwen3-Omni Thinker can alternatively use [**VeOmni**](https://github.com/ByteDance-Seed/VeOmni). The engine is selected at the Hydra command line — see [`examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh) for a complete recipe.
+
+## VeOmni diffusion attention pairing
+
+VeOmni and vLLM-Omni select diffusion attention independently. The shipped
+VeOmni actor/reference default is `flash_attention_3_hub`, matching the
+vLLM-Omni rollout default `FLASH_ATTN_3_HUB`, so a stock VeOmni diffusion launch
+uses a compatible pair. To use SDPA rollout, set
+`actor_rollout_ref.rollout.rollout_attn_backend=TORCH_SDPA` plus
+`actor_rollout_ref.actor.veomni_config.attn_implementation=eager` and
+`actor_rollout_ref.ref.veomni_config.attn_implementation=eager`.
+
+The `_hub` VeOmni attention variants require the optional `kernels` package;
+`eager` and local flash-attention variants do not.
 
 ## Installing VeOmni alongside vLLM
 

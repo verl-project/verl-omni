@@ -16,6 +16,7 @@
 import importlib.util
 import sys
 from dataclasses import dataclass
+from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -524,8 +525,23 @@ def test_veomni_adamw_options_reach_optimizer(
     assert (options["betas"], options["eps"], options["fused"]) == expected
 
 
+def test_default_veomni_config_attention_matches_rollout_default(diffusion_actor_module):
+    with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=["diffusion/model_engine=veomni_diffusion"],
+        )
+    assert cfg.actor_rollout_ref.actor.veomni_config.attn_implementation == "flash_attention_3_hub"
+    assert cfg.actor_rollout_ref.ref.veomni_config.attn_implementation == "flash_attention_3_hub"
+    assert cfg.actor_rollout_ref.rollout.rollout_attn_backend == "FLASH_ATTN_3_HUB"
+    assert diffusion_actor_module.VeOmniDiffusionEngineConfig().attn_implementation == "eager"
+
+
 @pytest.mark.parametrize(("role", "other_role"), [("actor", "ref"), ("ref", "actor")])
-def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(diffusion_actor_module, role, other_role):
+def test_diffusion_veomni_yaml_keeps_mlp_overrides_local_to_role(monkeypatch, diffusion_actor_module, role, other_role):
+    kernels_stub = ModuleType("kernels")
+    kernels_stub.__spec__ = ModuleSpec("kernels", loader=None)
+    monkeypatch.setitem(sys.modules, "kernels", kernels_stub)
     with initialize_config_dir(config_dir=str(_ROOT / "verl_omni/trainer/config"), version_base=None):
         cfg = compose(
             config_name="diffusion_trainer",
@@ -555,6 +571,58 @@ def test_build_ops_config_accepts_missing_mlp_fields(monkeypatch, diffusion_engi
     engine = object.__new__(diffusion_engine_cls)
     engine.engine_config = SimpleNamespace(attn_implementation="eager", **legacy_fields)
     assert engine._build_ops_config().gated_mlp_implementation == expected_mlp
+
+
+@pytest.mark.parametrize("requested", ["flash_attention_2", "flash_attention_3"])
+def test_build_ops_config_accepts_local_flash_attention_backends(monkeypatch, diffusion_engine_cls, requested):
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation=requested)
+    assert engine._build_ops_config().attn_implementation == requested
+
+
+def test_build_ops_config_gates_veomni_eager_on_veomni_version(
+    monkeypatch, diffusion_engine_module, diffusion_engine_cls
+):
+    monkeypatch.setitem(sys.modules, "veomni.arguments", SimpleNamespace(OpsImplementationConfig=_OpsConfig))
+    engine = object.__new__(diffusion_engine_cls)
+    engine.engine_config = SimpleNamespace(attn_implementation="veomni_eager")
+
+    monkeypatch.setattr(diffusion_engine_module, "_veomni_supports_veomni_eager", lambda: False)
+    with pytest.raises(ValueError, match="not supported by the VeOmni diffusion engine"):
+        engine._build_ops_config()
+
+    monkeypatch.setattr(diffusion_engine_module, "_veomni_supports_veomni_eager", lambda: True)
+    assert engine._build_ops_config().attn_implementation == "veomni_eager"
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("0.1.14", False),
+        ("0.1.15rc1", False),
+        ("0.1.15.dev0", False),
+        ("0.1.15", True),
+        ("0.1.15.post1", True),
+        ("0.1.16.dev0", True),
+        ("not-a-version", False),
+        (None, False),
+        ("", False),
+    ],
+)
+def test_veomni_eager_requires_veomni_015(monkeypatch, diffusion_engine_module, version, expected):
+    monkeypatch.setattr(diffusion_engine_module.importlib.metadata, "version", lambda _: version)
+    assert diffusion_engine_module._veomni_supports_veomni_eager() is expected
+
+
+def test_veomni_eager_rejects_version_parse_value_error(monkeypatch, diffusion_engine_module):
+    monkeypatch.setattr(diffusion_engine_module.importlib.metadata, "version", lambda _: "0.1.15")
+
+    def reject_version(_):
+        raise ValueError("cannot parse version")
+
+    monkeypatch.setattr(diffusion_engine_module, "Version", reject_version)
+    assert diffusion_engine_module._veomni_supports_veomni_eager() is False
 
 
 def test_backend_check_requests_unnamed_ep_mesh(monkeypatch):

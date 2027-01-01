@@ -1,6 +1,6 @@
 # Installation (ROCm)
 
-Last updated: 11/10/2026
+Last updated: 12/28/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -114,7 +114,10 @@ actor_rollout_ref.rollout.rollout_attn_backend=TORCH_SDPA
 ```
 
 Both are required together; `validate_attention_consistency` rejects a
-mismatched pair. Omni recipes (`main_omni`) are unaffected — they select
+mismatched pair. VeOmni actors ignore `model.attn_backend` and default to the
+FA3 hub backend that has no ROCm build, so VeOmni diffusion recipes also set
+`actor_rollout_ref.actor.veomni_config.attn_implementation=eager` and
+`actor_rollout_ref.ref.veomni_config.attn_implementation=eager`. Omni recipes (`main_omni`) are unaffected — they select
 attention via `attn_implementation`, which defaults to `flash_attention_2` and
 works on ROCm using the base image's `flash_attn` build.
 

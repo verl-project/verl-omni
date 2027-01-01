@@ -142,6 +142,14 @@ actor_rollout_ref.model.attn_backend=native \
 actor_rollout_ref.rollout.rollout_attn_backend=TORCH_SDPA
 ```
 
+VeOmni recipes ignore `model.attn_backend` and select actor attention through
+`veomni_config.attn_implementation`, so add the eager/SDPA actor setting too:
+
+```bash
+actor_rollout_ref.actor.veomni_config.attn_implementation=eager \
+actor_rollout_ref.ref.veomni_config.attn_implementation=eager
+```
+
 SDPA on Intel GPU can use FlashAttention-2 kernels (for bf16 and fp16 inputs).
 FlashAttention-2 from the Kernel Hub (`kernels-community/flash-attn2`) also has an
 Intel GPU build.

@@ -15,6 +15,8 @@
 import json
 import logging
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -40,6 +42,19 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+_ACTOR_STRATEGY: ContextVar[Optional[str]] = ContextVar("diffusion_actor_strategy", default=None)
+
+
+@contextmanager
+def actor_strategy_context(strategy: Optional[str]):
+    """Mark the owning engine strategy for worker-local model config validation."""
+    token = _ACTOR_STRATEGY.set(strategy)
+    try:
+        yield
+    finally:
+        _ACTOR_STRATEGY.reset(token)
+
 
 DIFFUSION_TQ_KEYS = "_diffusion_tq_keys"
 DIFFUSION_TQ_CACHE_SCOPE = "_diffusion_tq_cache_scope"
@@ -253,7 +268,7 @@ class DiffusionModelConfig(BaseConfig):
         if self.attn_backend not in valid_backends:
             raise ValueError(f"Invalid attn_backend: {self.attn_backend}. Must be one of {sorted(valid_backends)}")
 
-        if self.attn_backend in ["flash_varlen_hub", "_flash_3_varlen_hub"]:
+        if self.attn_backend in ["flash_varlen_hub", "_flash_3_varlen_hub"] and _ACTOR_STRATEGY.get() != "veomni":
             try:
                 import kernels  # noqa: F401
             except ImportError as e:

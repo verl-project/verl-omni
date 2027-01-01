@@ -72,6 +72,7 @@ from verl_omni.workers.config import (
     OmniModelConfig,
 )
 from verl_omni.workers.config.diffusion import DiffusionDistillationTeacherModelConfig
+from verl_omni.workers.config.diffusion.model import actor_strategy_context
 from verl_omni.workers.config.omni.distillation import HIDDEN_STATE_LOSS_MODES, is_self_distillation_enabled
 from verl_omni.workers.diffusion_tq import DiffusionTrajectoryMaterializer, TrajectoryCacheAction
 from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
@@ -761,9 +762,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
-        model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig = omega_conf_to_dataclass(
-            self.config.model
-        )
+        with actor_strategy_context(OmegaConf.select(self.config, "actor.strategy", default=None)):
+            model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig = omega_conf_to_dataclass(
+                self.config.model
+            )
         is_diffusion = model_config.get("model_type", "language_model") in (
             "diffusion_model",
             "diffusion_composite_model",

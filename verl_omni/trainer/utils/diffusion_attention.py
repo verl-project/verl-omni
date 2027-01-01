@@ -15,11 +15,11 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
-import logging
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from verl_omni.utils.misc.attention import VEOMNI_ATTENTION_BACKENDS, actor_fa_available
 
 ACTOR_FA2_BACKEND = "flash_varlen_hub"
 ACTOR_FA3_BACKEND = "_flash_3_varlen_hub"
@@ -32,10 +32,6 @@ ROLLOUT_CUDNN_BACKEND = "CUDNN_ATTN"
 FA_ROLLOUT_BACKENDS = ("FLASH_ATTN", "FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB")
 ACTOR_BACKENDS = (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND, ACTOR_NATIVE_BACKEND, ACTOR_CUDNN_BACKEND, "_native_npu")
 ROLLOUT_BACKENDS = FA_ROLLOUT_BACKENDS + (ROLLOUT_SDPA_BACKEND, ROLLOUT_CUDNN_BACKEND)
-
-
-def actor_fa_available() -> bool:
-    return importlib.util.find_spec("kernels") is not None
 
 
 def _cuda_supports_rollout_fa() -> bool:
@@ -66,51 +62,60 @@ def fa_available() -> bool:
 
 
 def validate_attention_consistency(config: Any) -> None:
-    """Validate that rollout and training attention backends match.
+    """Validate that rollout attention matches actor and separate-reference attention."""
+    actor_rollout_ref = config.actor_rollout_ref
+    actor = actor_rollout_ref.actor
+    rollout = actor_rollout_ref.rollout
+    model = actor_rollout_ref.model
+    rollout_backend = getattr(rollout, "rollout_attn_backend", None)
 
-    Rules:
-        - If the training engine is VeOmni, skip validation.
-        - If ``attn_backend`` is ``flash_varlen_hub`` or ``_flash_3_varlen_hub``
-          (FA2/FA3), rollout must be one of ``FA_ROLLOUT_BACKENDS`` (default
-          ``FLASH_ATTN_3_HUB`` for kernels FA3 train/rollout consistency).
-        - If ``attn_backend`` is ``native`` or ``_native_npu``, rollout must be
-          ``TORCH_SDPA``.
-        - If ``attn_backend`` is ``_native_cudnn``, rollout must be ``CUDNN_ATTN``.
+    def role_backend(role: Any, label: str) -> Any:
+        if getattr(role, "strategy", None) == "veomni" or getattr(role, "veomni_config", None) is not None:
+            engine_cfg = getattr(role, "veomni_config", None)
+            implementation = getattr(engine_cfg, "attn_implementation", "eager") if engine_cfg is not None else "eager"
+            if implementation is None:
+                raise ValueError(
+                    f"{label}veomni_config.attn_implementation must not be null; set eager, veomni_eager, "
+                    "or a supported flash attention backend."
+                )
+            if implementation not in VEOMNI_ATTENTION_BACKENDS:
+                raise ValueError(
+                    f"Unknown {label}veomni_config.attn_implementation={implementation!r}. "
+                    f"Available options: {list(VEOMNI_ATTENTION_BACKENDS)}."
+                )
+            return VEOMNI_ATTENTION_BACKENDS[implementation]
+        return getattr(model, "attn_backend", ACTOR_FA3_BACKEND)
 
-    Raises:
-        ValueError: If the rollout attention backend does not match the training
-            attention backend.
-    """
-    actor_cfg = config.actor_rollout_ref.actor
-    strategy = actor_cfg.get("strategy") if hasattr(actor_cfg, "get") else None
-    if strategy == "veomni":
-        logger.warning("strategy=veomni: attention consistency is not validated; ensure backends match manually.")
-        return  # VeOmni engine manages its own attention independently
+    def validate_pair(attn_backend: Any) -> None:
+        if attn_backend not in ACTOR_BACKENDS:
+            raise ValueError(f"Unknown attn_backend={attn_backend!r}. Available options: {list(ACTOR_BACKENDS)}.")
+        if attn_backend in (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND):
+            if rollout_backend in FA_ROLLOUT_BACKENDS:
+                return
+            expected = ", ".join(FA_ROLLOUT_BACKENDS)
+        elif attn_backend in (ACTOR_NATIVE_BACKEND, "_native_npu"):
+            expected = ROLLOUT_SDPA_BACKEND
+        elif attn_backend == ACTOR_CUDNN_BACKEND:
+            expected = ROLLOUT_CUDNN_BACKEND
+        else:
+            expected = None
+        if expected is not None and rollout_backend != expected:
+            raise ValueError(
+                f"Attention backend mismatch: attn_backend={attn_backend!r} requires "
+                f"rollout_attn_backend={expected!r}, but got {rollout_backend!r}. "
+                "Both must use the same attention implementation. "
+                "Set rollout_attn_backend via --diffusion-attention-backend flag "
+                "or in the rollout config."
+            )
 
-    model_cfg = config.actor_rollout_ref.model
-    attn_backend = model_cfg.get("attn_backend", ACTOR_FA3_BACKEND)
-    rollout_backend = config.actor_rollout_ref.rollout.get("rollout_attn_backend")
-
-    if attn_backend not in ACTOR_BACKENDS:
-        raise ValueError(f"Unknown attn_backend={attn_backend!r}. Available options: {list(ACTOR_BACKENDS)}.")
     if rollout_backend not in ROLLOUT_BACKENDS:
         raise ValueError(
             f"Unknown rollout_attn_backend={rollout_backend!r}. Available options: {list(ROLLOUT_BACKENDS)}."
         )
+    validate_pair(role_backend(actor, ""))
 
-    if attn_backend in (ACTOR_FA2_BACKEND, ACTOR_FA3_BACKEND):
-        if rollout_backend in FA_ROLLOUT_BACKENDS:
-            return
-        expected = ", ".join(FA_ROLLOUT_BACKENDS)
-    elif attn_backend in (ACTOR_NATIVE_BACKEND, "_native_npu"):
-        expected = ROLLOUT_SDPA_BACKEND
-    elif attn_backend == ACTOR_CUDNN_BACKEND:
-        expected = ROLLOUT_CUDNN_BACKEND
-    if rollout_backend != expected:
-        raise ValueError(
-            f"Attention backend mismatch: attn_backend={attn_backend!r} requires "
-            f"rollout_attn_backend={expected!r}, but got {rollout_backend!r}. "
-            "Both must use the same attention implementation. "
-            "Set rollout_attn_backend via --diffusion-attention-backend flag "
-            "or in the rollout config."
-        )
+    lora_rank = getattr(model, "lora_rank", 0) or getattr(actor, "lora_rank", 0)
+    if getattr(actor, "use_kl_loss", False) and not lora_rank:
+        ref = getattr(actor_rollout_ref, "ref", None)
+        if ref is not None:
+            validate_pair(role_backend(ref, "ref "))
