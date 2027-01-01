@@ -519,6 +519,7 @@ def test_weighted_mask_scale_invariance_across_extreme_fp32_bf16_and_fp64_ranges
         dtype=torch.float64,
     )
     wref_res = _run_nft(base, cfg_std, loss_mask=base_weights)
+    _assert_nft_match(wref_res, _run_nft(base, cfg_std, loss_mask=base_weights.expand_as(base["x0"])))
     for scale in (1e-50, 1e40):
         _assert_nft_match(_run_nft(base, cfg_std, loss_mask=base_weights * scale), wref_res)
 
@@ -595,3 +596,113 @@ def test_uint_and_float8_masks_are_validated_and_match_bool_mask(mask_dtype: tor
         _run_nft(base, cfg, loss_mask=bool_mask),
         exact=True,
     )
+
+
+def test_partial_active_row_masked_nan_and_inf_preserve_finite_linear_grads_under_anomaly():
+    config = _nft_config(loss_mode="diffusion_nft", ref_kl_coef=0.5, adv_clip_max=2.0)
+    base = _make_branch(seed=151, shape=(2, 4, 4))
+    mask = torch.tensor(
+        [[[False], [False], [True], [True]], [[True], [False], [True], [False]]],
+        dtype=torch.bool,
+    )
+
+    torch.manual_seed(152)
+    linear_clean = torch.nn.Linear(4, 4)
+    linear_poison = torch.nn.Linear(4, 4)
+    linear_poison.load_state_dict(linear_clean.state_dict())
+    x_in = torch.randn(2, 4, 4)
+
+    out_clean = linear_clean(x_in)
+    loss_clean, metrics_clean = diffusion_algos.DiffusionNFTLoss.compute_loss(
+        **{**base, "forward_prediction": out_clean}, config=config, loss_mask=mask
+    )
+    loss_clean.backward()
+
+    with torch.autograd.detect_anomaly():
+        out_poison = linear_poison(x_in)
+        inf_pos = torch.tensor([[[True], [False], [False], [False]], [[False], [True], [False], [False]]])
+        nan_pos = torch.tensor([[[False], [True], [False], [False]], [[False], [False], [False], [True]]])
+        out_poison = torch.where(inf_pos, torch.tensor(float("inf")), out_poison)
+        out_poison = torch.where(nan_pos, torch.tensor(float("nan")), out_poison)
+
+        loss_poison, metrics_poison = diffusion_algos.DiffusionNFTLoss.compute_loss(
+            **{**base, "forward_prediction": out_poison}, config=config, loss_mask=mask
+        )
+        loss_poison.backward()
+
+    _assert_exact(loss_poison, loss_clean)
+    _assert_metrics_close(metrics_poison, metrics_clean, exact=True)
+    for p_poison, p_clean in zip(linear_poison.parameters(), linear_clean.parameters(), strict=True):
+        assert p_poison.grad is not None and torch.isfinite(p_poison.grad).all()
+        _assert_exact(p_poison.grad, p_clean.grad)
+
+
+@pytest.mark.parametrize(
+    ("extreme_x0", "small_weight", "adaptive_weight_min", "reward_prob", "expected_policy_loss"),
+    [
+        (1e18, 1e-25, 1e-5, 0.5, 4.0e16),
+        (1e19, 1e-40, 1e-5, 0.5, 4000.0),
+        (2e19, 1e-40, 1e-5, 1.0, 16000.0),
+    ],
+)
+def test_post_reduction_adaptive_weight_division_avoids_fp32_overflow(
+    extreme_x0: float,
+    small_weight: float,
+    adaptive_weight_min: float,
+    reward_prob: float,
+    expected_policy_loss: float,
+):
+    cfg = _nft_config(
+        loss_mode="diffusion_nft",
+        ref_kl_coef=0.0,
+        mix_beta=0.5,
+        adv_clip_max=2.0,
+        adaptive_weight_min=adaptive_weight_min,
+    )
+    zeros = torch.zeros((1, 2, 1), dtype=torch.float32)
+    branch = {
+        "forward_prediction": zeros.clone(),
+        "old_prediction": zeros.clone(),
+        "ref_forward_prediction": torch.tensor([[[0.0], [extreme_x0]]], dtype=torch.float32),
+        "x0": torch.tensor([[[0.0], [extreme_x0]]], dtype=torch.float32),
+        "xt": zeros.clone(),
+        "t_expanded": torch.full((1, 2, 1), 0.5, dtype=torch.float32),
+        "reward_prob": torch.tensor([reward_prob], dtype=torch.float32),
+    }
+    mask = torch.tensor([[[1.0], [small_weight]]], dtype=torch.float64)
+
+    with torch.autograd.detect_anomaly():
+        loss, metrics, grad = _run_nft(branch, cfg, loss_mask=mask)
+
+    assert torch.isfinite(loss)
+    assert loss.item() == pytest.approx(expected_policy_loss, rel=1e-4)
+    assert all(torch.isfinite(torch.tensor(v)) for v in metrics.values())
+    assert grad is not None and torch.isfinite(grad).all()
+
+
+@pytest.mark.parametrize(
+    "mask_shape",
+    [(2, 0, 1), (2, 0, 4), (2, 1, 1)],
+)
+def test_zero_length_non_batch_dim_returns_fsdp_safe_zero_loss(mask_shape: tuple[int, ...]):
+    nft_cfg = _nft_config(loss_mode="diffusion_nft", ref_kl_coef=0.5)
+    empty = _make_branch(seed=157, shape=(2, 0, 4))
+    mask = torch.ones(mask_shape, dtype=torch.bool)
+
+    loss, metrics, grad = _run_nft(empty, nft_cfg, loss_mask=mask)
+    assert loss.requires_grad and loss.item() == 0.0 and all(v == 0.0 for v in metrics.values())
+    assert grad is not None and grad.shape == (2, 0, 4)
+
+    omni_cfg = _nft_config(loss_mode="omni_nft", video_ref_kl_coef=0.2, audio_ref_kl_coef=0.2)
+    video = _make_branch(seed=159, shape=(2, 5, 4))
+    omni_loss, omni_metrics, vg, ag = _run_omni(
+        video,
+        empty,
+        omni_cfg,
+        video_loss_mask=torch.ones((2, 5, 1), dtype=torch.bool),
+        audio_loss_mask=mask,
+    )
+    assert omni_loss.requires_grad and torch.isfinite(omni_loss)
+    assert omni_metrics["actor/audio/policy_loss"] == 0.0 and omni_metrics["actor/video/policy_loss"] > 0.0
+    assert vg is not None and torch.isfinite(vg).all() and vg.abs().sum() > 0
+    assert ag is not None and ag.shape == (2, 0, 4)

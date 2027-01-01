@@ -16,6 +16,7 @@
 import functools
 import hashlib
 import logging
+import math
 import random
 import zlib
 from abc import ABC, abstractmethod
@@ -866,7 +867,7 @@ def _extract_optional_mask(
     return mask
 
 
-def _normalize_nft_loss_mask(loss_mask: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+def _normalize_nft_loss_mask(loss_mask: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool]:
     if not isinstance(loss_mask, torch.Tensor):
         raise TypeError(f"NFT loss_mask must be a torch.Tensor, got {type(loss_mask).__name__}.")
     if loss_mask.is_complex():
@@ -884,20 +885,35 @@ def _normalize_nft_loss_mask(loss_mask: torch.Tensor, target: torch.Tensor) -> t
                 f"shape {tuple(target.shape)} along dim {dim}."
             )
     mask_fp64 = loss_mask.to(device=target.device, dtype=torch.float64)
+    positive_mask = mask_fp64 > 0
     if loss_mask.dtype != torch.bool:
-        if not bool(torch.isfinite(mask_fp64).all()):
+        non_finite = ~torch.isfinite(mask_fp64)
+        has_non_finite, has_negative, has_positive = torch.stack(
+            (non_finite.any(), (mask_fp64 < 0).any(), positive_mask.any())
+        ).tolist()
+        if has_non_finite:
             raise ValueError("NFT loss_mask must contain only finite values.")
-        if bool((mask_fp64 < 0).any()):
+        if has_negative:
             raise ValueError("NFT loss_mask must be non-negative.")
-    return mask_fp64.expand_as(target)
+        return mask_fp64, positive_mask, bool(has_positive)
+    return mask_fp64, positive_mask, bool(positive_mask.any())
 
 
-def _masked_sample_mean(
-    values: torch.Tensor,
-    norm_w_acc: torch.Tensor,
+def _masked_sample_sq_mean(
+    delta: torch.Tensor,
+    sqrt_w_acc: torch.Tensor,
     reduce_dims: tuple[int, ...],
 ) -> torch.Tensor:
-    weighted = values * norm_w_acc
+    weighted = (delta * sqrt_w_acc).square()
+    return weighted.sum(dim=reduce_dims) if reduce_dims else weighted
+
+
+def _masked_sample_abs_mean(
+    values: torch.Tensor,
+    sqrt_w_acc: torch.Tensor,
+    reduce_dims: tuple[int, ...],
+) -> torch.Tensor:
+    weighted = (values * sqrt_w_acc).abs() * sqrt_w_acc
     return weighted.sum(dim=reduce_dims) if reduce_dims else weighted
 
 
@@ -927,7 +943,8 @@ def _compute_masked_nft_terms(
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     batch_size = x0.shape[0]
     reduce_dims = tuple(range(1, x0.ndim))
-    m_fp64 = _normalize_nft_loss_mask(loss_mask, x0)
+    m_fp64, positive_mask, has_positive = _normalize_nft_loss_mask(loss_mask, x0)
+    broadcast_factor = math.prod(1 if m_fp64.shape[d] == x0.shape[d] else x0.shape[d] for d in reduce_dims)
     acc_dtype = functools.reduce(
         torch.promote_types,
         (
@@ -941,9 +958,8 @@ def _compute_masked_nft_terms(
         torch.float32,
     )
     zero_elem = torch.zeros((), device=x0.device, dtype=acc_dtype)
-    positive_mask = m_fp64 > 0
 
-    if not bool(positive_mask.any()):
+    if x0.numel() == 0 or not has_positive:
         zero_loss = torch.where(positive_mask, forward_prediction.to(dtype=acc_dtype), zero_elem).sum()
         zero_scalar = zero_loss.detach()
         details = {
@@ -962,15 +978,15 @@ def _compute_masked_nft_terms(
     row_max = m_fp64.amax(dim=reduce_dims, keepdim=True) if reduce_dims else m_fp64
     safe_row_max = torch.where(row_max > 0, row_max, torch.ones_like(row_max))
     m_unit = m_fp64 / safe_row_max
-    denom_unit = m_unit.sum(dim=reduce_dims, keepdim=True) if reduce_dims else m_unit
+    denom_unit = (m_unit.sum(dim=reduce_dims, keepdim=True) if reduce_dims else m_unit) * broadcast_factor
     safe_denom_unit = torch.where(denom_unit > 0, denom_unit, torch.ones_like(denom_unit))
     zero_fp64 = torch.zeros((), device=x0.device, dtype=torch.float64)
     norm_w_fp64 = torch.where(positive_mask, m_unit / safe_denom_unit, zero_fp64)
-    norm_w_acc = norm_w_fp64.to(dtype=acc_dtype)
+    sqrt_w_acc = norm_w_fp64.sqrt().to(dtype=acc_dtype)
 
     # Zero masked elements and inactive rows before arithmetic so NaN/Inf or extreme values
     # at zero-weight positions cannot poison active losses, metrics, or gradients.
-    elem_active = norm_w_acc > 0
+    elem_active = sqrt_w_acc > 0
     active = denom_unit.reshape(batch_size) > 0
     active_count = active.to(dtype=acc_dtype).sum()
 
@@ -991,35 +1007,27 @@ def _compute_masked_nft_terms(
         pos_err_w = torch.abs(positive_x0.double() - x0_safe.double()) * norm_w_fp64
         neg_err_w = torch.abs(negative_x0.double() - x0_safe.double()) * norm_w_fp64
         positive_weight = (
-            (pos_err_w.sum(dim=reduce_dims, keepdim=True) if reduce_dims else pos_err_w)
+            (pos_err_w.sum(dim=reduce_dims) if reduce_dims else pos_err_w)
             .clamp_min(adaptive_weight_min)
             .to(dtype=acc_dtype)
         )
         negative_weight = (
-            (neg_err_w.sum(dim=reduce_dims, keepdim=True) if reduce_dims else neg_err_w)
+            (neg_err_w.sum(dim=reduce_dims) if reduce_dims else neg_err_w)
             .clamp_min(adaptive_weight_min)
             .to(dtype=acc_dtype)
         )
 
-    positive_loss = _masked_sample_mean(
-        (positive_x0 - x0_safe).square() / positive_weight,
-        norm_w_acc,
-        reduce_dims,
-    )
-    negative_loss = _masked_sample_mean(
-        (negative_x0 - x0_safe).square() / negative_weight,
-        norm_w_acc,
-        reduce_dims,
-    )
+    positive_loss = _masked_sample_sq_mean(positive_x0 - x0_safe, sqrt_w_acc, reduce_dims) / positive_weight
+    negative_loss = _masked_sample_sq_mean(negative_x0 - x0_safe, sqrt_w_acc, reduce_dims) / negative_weight
 
     policy_per_sample = reward_safe * positive_loss / beta + (1.0 - reward_safe) * negative_loss / beta
     policy_loss = _active_row_mean(policy_per_sample * adv_clip_max, active, active_count, zero_elem)
 
-    ref_loss_per_sample = _masked_sample_mean((fwd_safe - ref_safe).square(), norm_w_acc, reduce_dims)
+    ref_loss_per_sample = _masked_sample_sq_mean(fwd_safe - ref_safe, sqrt_w_acc, reduce_dims)
     ref_loss = _active_row_mean(ref_loss_per_sample, active, active_count, zero_elem)
 
     with torch.no_grad():
-        old_dev_per_sample = _masked_sample_mean((fwd_safe - old_safe).square(), norm_w_acc, reduce_dims)
+        old_dev_per_sample = _masked_sample_sq_mean(fwd_safe - old_safe, sqrt_w_acc, reduce_dims)
         details = {
             "positive_loss": _active_row_mean(positive_loss, active, active_count, zero_elem).detach(),
             "negative_loss": _active_row_mean(negative_loss, active, active_count, zero_elem).detach(),
@@ -1033,13 +1041,13 @@ def _compute_masked_nft_terms(
             contraction = adv_clip_max * beta * t_safe * (fwd_safe - old_safe)
             reward_term = adv_clip_max * 2.0 * (reward_weight_col - 0.5) * (x0_old - x0_safe)
             contraction_scale = _active_row_mean(
-                _masked_sample_mean(contraction.abs(), norm_w_acc, reduce_dims),
+                _masked_sample_abs_mean(contraction, sqrt_w_acc, reduce_dims),
                 active,
                 active_count,
                 zero_elem,
             )
             reward_term_scale = _active_row_mean(
-                _masked_sample_mean(reward_term.abs(), norm_w_acc, reduce_dims),
+                _masked_sample_abs_mean(reward_term, sqrt_w_acc, reduce_dims),
                 active,
                 active_count,
                 zero_elem,
@@ -1093,6 +1101,17 @@ class DiffusionNFTLoss(DiffusionLossFn):
         Only the first term grows with `A * beta`; the second is the whole learning signal, and
         `A` cancels out of it because `r - 0.5 = adv / (2*A)`. `log10_signal_ratio` reports the
         two scales separately, since the `1/beta` scaling of the loss values hides that balance.
+
+        Optional ``loss_mask`` contract (``None`` keeps the unmasked path bit-identical):
+        - Must be a real-valued or boolean ``torch.Tensor`` with exact ``ndim`` and ``shape[0]``
+          matching ``x0``; non-batch dims must equal ``1`` or ``x0.shape[d]``. Non-boolean masks
+          must contain only finite non-negative weights (detached and row-normalized).
+        - ``__call__`` prefers ``model_output["loss_mask"]`` over ``data["loss_mask"]`` when both
+          are present.
+        - An all-zero micro-batch returns a zero scalar connected to ``forward_prediction`` via
+          ``torch.where`` (preserving finite zero gradients for FSDP2 hooks) and zeroed metrics.
+        - Active rows are averaged by micro-batch-local ``active_count``; uneven inactive rows
+          across micro-batches or DP ranks reweight active rows when ``micro_batch_size > 1``.
         """
         loss_cfg = config.diffusion_loss
         beta = loss_cfg.mix_beta
@@ -1475,6 +1494,20 @@ class OmniNFTLoss(DiffusionNFTLoss):
         """Combine modality policy losses and reference MSEs with separate coefficients.
 
         Modality loss weights are independent of reward-routing weights.
+
+        Optional ``video_loss_mask`` / ``audio_loss_mask`` contract (``None`` keeps each branch's
+        unmasked path bit-identical):
+        - Each mask must be a real-valued or boolean ``torch.Tensor`` with exact ``ndim`` and
+          ``shape[0]`` matching its modality ``x0``; non-batch dims must equal ``1`` or the target
+          size. Non-boolean masks must contain only finite non-negative weights (detached and
+          row-normalized).
+        - ``__call__`` prefers ``model_output[key]`` over ``data[key]`` for each modality mask.
+        - An all-zero modality micro-batch returns a zero scalar connected to its
+          ``forward_prediction`` via ``torch.where`` (FSDP2-safe finite zero gradients) and zeroed
+          modality metrics.
+        - Active rows are averaged by micro-batch-local ``active_count`` per modality; uneven
+          inactive rows across micro-batches or DP ranks reweight active rows when
+          ``micro_batch_size > 1``.
         """
         video_policy, video_ref, video_details = cls._compute_modality_loss(
             forward_prediction=video_forward_prediction,
