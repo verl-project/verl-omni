@@ -331,7 +331,7 @@ Reference:
 
 ### VeOmni backend (optional)
 
-Install PyPI VeOmni **0.1.14** and its GPU kernels using the
+Install VeOmni **0.1.15** and its GPU kernels using the
 [optional engine backends guide](../start/engine_backends.md).
 The [Thinker GSPO recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/README.md#veomni-full-parameter-thinker-training)
 provides a complete launch example. Select the backend with:
@@ -386,7 +386,7 @@ as a model-specific reference:
   VeOmni constructs only the Thinker even when the checkpoint config enables
   speech; the guard detects changes to that behavior. These are the same
   excluded-module names used by the FSDP adapter.
-- VeOmni 0.1.14 loads `qwen3_omni_moe/modeling_qwen3_omni_moe.py`. Its
+- VeOmni 0.1.15 loads `qwen3_omni_moe/modeling_qwen3_omni_moe.py`. Its
   standalone model calls `create_causal_mask` directly, so no adapter
   causal-mask shim is needed.
 
@@ -435,7 +435,8 @@ Run both checks from the repository root through normal package initialization
 with the installed VeOmni and pinned verl/vLLM-Omni stack. They need two GPUs
 and use tiny random checkpoints without downloading the 30B model. Both use
 FA2 and fused Triton MoE. The EP check keeps the pinned engine's defaults for
-other VeOmni selectors and compares verl's torch fused LM output with logits.
+other VeOmni selectors. It sets `impl_backend="auto"` for verl's fused LM head
+and compares its output with a reference computed from logits.
 The two-step GSPO smoke exercises the launcher's explicit actor/ref Liger settings.
 
 ```bash

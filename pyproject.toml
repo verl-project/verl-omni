@@ -99,7 +99,8 @@ dev = [
 ocr = [
     "Levenshtein",
 ]
-veomni = ["veomni==0.1.14"]
+# VeOmni v0.1.15
+veomni = ["veomni @ git+https://github.com/ByteDance-Seed/VeOmni.git@202fcf33497dbafe58b01e4022d7cd75836d1a90"]
 
 # -------------------------------
 # tool.ruff - Linting configuration

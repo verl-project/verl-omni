@@ -849,9 +849,9 @@ binary `<answer>` exact-match reward): `critic/rewards/mean` rose from ~0.73 to
 ## VeOmni full-parameter Thinker training
 
 [`run_qwen3_omni_thinker_gspo_veomni.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh)
-uses VeOmni **0.1.14** (PyPI) with FSDP2 and expert parallelism for the
+uses VeOmni with FSDP2 and expert parallelism for the
 actor/reference, and vLLM-Omni for text rollout. Follow the
-[installation guide](../../docs/start/install.md#optional-engine-backends) on
+[installation guide](../../docs/start/engine_backends.md) on
 every node and prepare the MMK12 parquet files above. The Ray cluster must
 already span the requested nodes.
 

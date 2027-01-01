@@ -16,6 +16,7 @@ on:
       - .github/vllm_omni_pin.txt
       - .github/triton_cpu_pin.txt
       - .github/verl_pin.txt
+      - .github/veomni_pin.txt
       - .github/workflows/*.yml
       - .github/actions/**
       - .github/actionlint.yaml

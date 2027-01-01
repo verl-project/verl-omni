@@ -220,7 +220,9 @@ class VeOmniDiffusionEngine(BaseEngine):
         except ModuleNotFoundError as e:
             if e.name != "veomni.lora":
                 raise
-            raise RuntimeError("VeOmni diffusion LoRA requires the pinned VeOmni wheel (veomni==0.1.14).") from e
+            raise RuntimeError(
+                "VeOmni diffusion LoRA requires the veomni.lora module. Install the [veomni] extra."
+            ) from e
 
         if self._local_lora_adapter_path is not None:
             return {"lora_adapter": self._local_lora_adapter_path}
