@@ -161,3 +161,12 @@ def test_thinking_score_separates_content_and_format(record, tmp_path, response,
     result = reward.compute_score_fish_thinking(response, truth)
     assert result["score"] == pytest.approx(score)
     assert result["acc"] == correct
+
+
+@pytest.mark.parametrize("truth", ["B", "speech"])
+def test_fish_string_truth_has_no_choice_index(truth):
+    wrong = reward.compute_score_fish_thinking("sound</think><answer>A</answer>", truth)
+    assert wrong["acc"] == 0
+    assert wrong["score"] == pytest.approx(0.2)
+    right = reward.compute_score_fish_thinking(f"sound</think><answer>{truth}</answer>", truth)
+    assert right["score"] == 1

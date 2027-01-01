@@ -88,7 +88,10 @@ def compute_score_fish_thinking(solution_str: str, ground_truth: Any, **kwargs: 
     if not end:
         final = solution_str
     think_valid = bool(end and reasoning.strip() and "<think>" not in solution_str and "</think>" not in final)
-    answer, _, indices = _ground_truth_fields(ground_truth)
+    if isinstance(ground_truth, str):
+        answer, indices = ground_truth, []
+    else:
+        answer, _, indices = _ground_truth_fields(ground_truth)
     tags = _FISH_ANSWER_TAG.findall(final)
     match = _ANSWER_PATTERN.search(final) if len(tags) == 2 else None
     predicted = _normalize_answer(match.group(1) if match else final)

@@ -14,6 +14,8 @@
 
 """Train the Fish speech-conditioned text policy using the rollout encoder."""
 
+from copy import deepcopy
+
 from torch import nn
 from transformers import GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
@@ -49,6 +51,7 @@ class FishThinker(PreTrainedModel, GenerationMixin):
         return Qwen3_5MoeTextModel._can_set_experts_implementation()
 
     def __init__(self, config):
+        config = deepcopy(config)
         super().__init__(config)
         if not config.is_thinker_only:
             raise ValueError("Expected a Fish Realtime1-Mini-Thinker checkpoint")

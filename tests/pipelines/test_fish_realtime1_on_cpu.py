@@ -255,3 +255,17 @@ def test_explicit_text_backends_take_precedence(tiny_thinker):
     model = adapter.auto_model_class.from_config(config)
     assert model.model.language_model.config._attn_implementation == "eager"
     assert model.model.language_model.config._experts_implementation == "eager"
+
+
+def test_reused_config_inherits_current_backends(tiny_thinker):
+    adapter, config = tiny_thinker
+    config._attn_implementation = "eager"
+    config._experts_implementation = "eager"
+    first = adapter.auto_model_class.from_config(config)
+    config._attn_implementation = "sdpa"
+    config._experts_implementation = "grouped_mm"
+    second = adapter.auto_model_class.from_config(config)
+    assert first.model.language_model.config._attn_implementation == "eager"
+    assert first.model.language_model.config._experts_implementation == "eager"
+    assert second.model.language_model.config._attn_implementation == "sdpa"
+    assert second.model.language_model.config._experts_implementation == "grouped_mm"
