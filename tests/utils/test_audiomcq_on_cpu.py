@@ -170,3 +170,13 @@ def test_fish_string_truth_has_no_choice_index(truth):
     assert wrong["score"] == pytest.approx(0.2)
     right = reward.compute_score_fish_thinking(f"sound</think><answer>{truth}</answer>", truth)
     assert right["score"] == 1
+
+
+@pytest.mark.parametrize(
+    "truth, prediction, correct",
+    [("A", "(A)", True), ("B", "b)", True), ("B", "(A)", False), ("speech", "(A)", False)],
+)
+def test_fish_formatted_string_labels(truth, prediction, correct):
+    result = reward.compute_score_fish_thinking(f"sound</think><answer>{prediction}</answer>", truth)
+    assert result["acc"] == correct
+    assert result["score"] == pytest.approx(1.0 if correct else 0.2)

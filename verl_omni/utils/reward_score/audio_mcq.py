@@ -98,6 +98,8 @@ def compute_score_fish_thinking(solution_str: str, ground_truth: Any, **kwargs: 
     format_valid = match is not None and bool(predicted)
     expected = _normalize_answer(answer)
     labels = {chr(ord("a") + index) for index in indices}
+    if isinstance(ground_truth, str) and re.fullmatch("[a-z]", expected):
+        labels.add(expected)
     labeled = re.fullmatch(r"\(?([a-z])[.):]\s*(.*)", predicted)
     correct = predicted == expected or predicted in labels
     if labeled and not correct:
