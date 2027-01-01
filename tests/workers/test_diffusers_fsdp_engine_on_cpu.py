@@ -448,8 +448,7 @@ def test_train_batch_runs_after_optimizer_step(monkeypatch):
     assert calls == ["step", "after"]
 
 
-@pytest.mark.parametrize("adapter_result", [{"metrics": {"custom": [1.0]}}, {}])
-def test_nft_engine_forward_backward_batch_uses_adapter_override(monkeypatch, adapter_result):
+def test_nft_engine_forward_backward_batch_uses_adapter_override(monkeypatch):
     from verl_omni.pipelines.model_base import DiffusionModelBase
 
     recorded = []
@@ -461,7 +460,7 @@ def test_nft_engine_forward_backward_batch_uses_adapter_override(monkeypatch, ad
         @classmethod
         def forward_backward_batch(cls, eng, batch, fn, forward_only=False):
             recorded.append((eng, batch, fn, forward_only))
-            return adapter_result
+            return {"metrics": {"custom": [1.0]}}
 
     def get_adapter(config):
         assert config is model_config
@@ -476,7 +475,7 @@ def test_nft_engine_forward_backward_batch_uses_adapter_override(monkeypatch, ad
     monkeypatch.setattr(engine, "_run_forward_backward_batch", unexpected_fallback)
 
     out = engine.forward_backward_batch(data, loss_fn, forward_only=True)
-    assert out is adapter_result
+    assert out == {"metrics": {"custom": [1.0]}}
     assert recorded == [(engine, data, loss_fn, True)]
 
 

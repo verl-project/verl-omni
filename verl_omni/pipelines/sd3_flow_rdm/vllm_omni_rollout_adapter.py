@@ -16,8 +16,12 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
+from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
 from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import StableDiffusion3PipelineWithLogProb
@@ -37,6 +41,16 @@ class StableDiffusion3FlowRDMPipeline(StableDiffusion3PipelineWithLogProb):
     """
 
     supports_request_batch = True
+
+    def forward(
+        self,
+        req: OmniDiffusionRequest | DiffusionRequestBatch,
+        *args: Any,
+        logprobs: bool = False,
+        **kwargs: Any,
+    ) -> DiffusionOutput | list[DiffusionOutput]:
+        """Generate with ``logprobs`` off by default, since the engine's warmup request does not set it."""
+        return super().forward(req, *args, logprobs=logprobs, **kwargs)
 
     def diffuse(
         self,

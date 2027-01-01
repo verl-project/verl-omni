@@ -1,6 +1,6 @@
 # FlowRDM Trainer
 
-Last updated: 12/25/2026
+Last updated: 01/01/2027
 
 This example post-trains `stabilityai/stable-diffusion-3.5-medium` with
 [FlowRDM](../../docs/algo/flowrdm.md) (*Flow Model Post-Training as
@@ -72,6 +72,7 @@ for the batch layout, LoRA rank and sequence parallelism settings.
 ```bash
 actor_rollout_ref.model.algorithm=flow_rdm
 actor_rollout_ref.model.model_type=diffusion_nft_model
+actor_rollout_ref.actor.strategy=fsdp2
 actor_rollout_ref.actor.diffusion_loss.loss_mode=flow_rdm
 actor_rollout_ref.actor.diffusion_loss.flowrdm_kernel=gaussian
 actor_rollout_ref.actor.diffusion_loss.flowrdm_bandwidth_multiplier=0.5

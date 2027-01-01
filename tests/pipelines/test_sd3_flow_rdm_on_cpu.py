@@ -20,6 +20,7 @@ import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -325,8 +326,9 @@ def test_vjp_matches_finite_differences() -> None:
         for entry in entries
     }
 
-    def scalar_objective(x64: torch.Tensor) -> float:
-        total = 0.0
+    def per_sample_objective(x64: torch.Tensor) -> torch.Tensor:
+        copies = x64.shape[0] // latents.shape[0]
+        total = torch.zeros(x64.shape[0], dtype=torch.float64)
         for entry in entries:
             assert entry.block is not None
             captured: dict[int, torch.Tensor] = {}
@@ -338,8 +340,8 @@ def test_vjp_matches_finite_differences() -> None:
                 timesteps = torch.full((x64.shape[0],), entry.noise_level * 1000.0, dtype=torch.float64)
                 base_fp64(
                     hidden_states=noised,
-                    encoder_hidden_states=pe64,
-                    pooled_projections=pp64,
+                    encoder_hidden_states=pe64.repeat(copies, 1, 1),
+                    pooled_projections=pp64.repeat(copies, 1),
                     timestep=timesteps,
                     return_dict=False,
                 )
@@ -347,23 +349,17 @@ def test_vjp_matches_finite_differences() -> None:
                 handle.remove()
             clip_tokens = captured[entry.block][:, :SD3_CLIP_TOKENS]
             phi = F.layer_norm(clip_tokens, (clip_tokens.shape[-1],)).flatten(1)
-            total += float(entry.weight) * float((phi * dirs64[entry.key]).sum().item())
+            total += entry.weight * (phi * dirs64[entry.key].repeat(copies, 1)).sum(dim=1)
         return total
 
     eps = 1e-4
     x_base = latents.double()
-    fd_grad = torch.zeros_like(x_base)
-    flat_x = x_base.reshape(-1)
-    flat_fd = fd_grad.reshape(-1)
+    coord_count = x_base[0].numel()
+    offsets = eps * torch.eye(coord_count, dtype=torch.float64).view(coord_count, 1, *x_base.shape[1:])
     with torch.no_grad():
-        for coord in range(flat_x.numel()):
-            x_pos = flat_x.clone()
-            x_neg = flat_x.clone()
-            x_pos[coord] += eps
-            x_neg[coord] -= eps
-            val_pos = scalar_objective(x_pos.reshape(x_base.shape))
-            val_neg = scalar_objective(x_neg.reshape(x_base.shape))
-            flat_fd[coord] = (val_pos - val_neg) / (2.0 * eps)
+        val_pos = per_sample_objective((x_base + offsets).flatten(0, 1))
+        val_neg = per_sample_objective((x_base - offsets).flatten(0, 1))
+    fd_grad = ((val_pos - val_neg) / (2.0 * eps)).view(coord_count, -1).T.reshape_as(x_base)
 
     torch.testing.assert_close(vjp, fd_grad.float(), atol=1e-3, rtol=1e-2)
 
@@ -414,6 +410,10 @@ def test_feature_extractor_unpads_nested_prompt_embeds() -> None:
     g_nested, a_nested, _ = compute_flowrdm_guidance(_build_wrapped_engine(seed=41)[0], maskless_nested)
     torch.testing.assert_close(g_nested, g_dense, atol=1e-6, rtol=1e-6)
     assert torch.equal(a_nested, a_dense)
+
+    nested_batch["prompt_embeds_mask"] = mask
+    with pytest.raises(ValueError, match="requires a nested prompt_embeds_mask"):
+        compute_flowrdm_guidance(nested_engine, nested_batch)
 
 
 def test_vjp_pullback_preserves_grad_ckpt_tf32_and_zero_param_grads() -> None:
@@ -600,10 +600,39 @@ def test_gaussian_bandwidth_waits_for_active_group_and_survives_resume() -> None
     _, _, metrics = compute_flowrdm_guidance(restored, batch)
     assert metrics["flowrdm/bandwidth/latent"] == pytest.approx(10.0)
 
-    tu.assign_non_tensor(batch, flowrdm_fixed_bandwidths={"latent": 1.75})
     batch["flowrdm_rewards"].fill_(1.0)
     _, _, metrics = compute_flowrdm_guidance(restored, batch)
+    assert metrics["flowrdm/bandwidth/latent"] == pytest.approx(10.0)
+
+    tu.assign_non_tensor(batch, flowrdm_fixed_bandwidths={"latent": 1.75})
+    _, _, metrics = compute_flowrdm_guidance(restored, batch)
     assert metrics["flowrdm/bandwidth/latent"] == pytest.approx(1.75)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"flowrdm_kernel": "linear"},
+        {"flowrdm_fixed_bandwidths": {entry.key: 1.5 for entry in SD3_DEFAULT_ENTRIES}},
+    ],
+)
+def test_inactive_batch_skips_the_frozen_dit(options: dict[str, Any]) -> None:
+    engine, base, _ = _build_wrapped_engine()
+    batch = _make_sd3_batch(rewards=[1.0] * 4)
+    tu.assign_non_tensor(batch, **options)
+    guidance, anchor, metrics = compute_flowrdm_guidance(engine, batch)
+    assert base.forward_call_count == 0
+    assert not guidance.any() and not anchor.any()
+    bandwidths = {key.rpartition("/")[2]: value for key, value in metrics.items() if "/bandwidth/" in key}
+    assert bandwidths == options.get("flowrdm_fixed_bandwidths", {})
+
+
+def test_missing_fixed_bandwidth_fails_on_an_inactive_batch() -> None:
+    engine, _, _ = _build_wrapped_engine()
+    batch = _make_sd3_batch(rewards=[1.0] * 4)
+    tu.assign_non_tensor(batch, flowrdm_fixed_bandwidths={"latent": 1.5})
+    with pytest.raises(ValueError, match="missing entry 'text_b6_s65'"):
+        compute_flowrdm_guidance(engine, batch)
 
 
 def test_multi_entry_weighting_and_engine_bandwidth_cache(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -797,9 +826,7 @@ class _DualAdapterPeftWrapper(nn.Module):
 
 def test_sd3_flow_rdm_registry_and_stateless_contract() -> None:
     import inspect
-    from types import SimpleNamespace
 
-    pytest.importorskip("vllm_omni")
     import verl_omni.pipelines as pipelines_pkg
     from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineBase
     from verl_omni.pipelines.sd3_flow_grpo.diffusers_training_adapter import StableDiffusion3FlowGRPO
@@ -833,7 +860,6 @@ def test_sd3_flow_rdm_prepare_inputs_and_forward_backward_batch_end_to_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from functools import partial
-    from types import SimpleNamespace
 
     from verl_omni.pipelines.sd3_flow_rdm import StableDiffusion3FlowRDM
     from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
@@ -850,6 +876,7 @@ def test_sd3_flow_rdm_prepare_inputs_and_forward_backward_batch_end_to_end(
         architecture="StableDiffusion3Pipeline",
         algorithm="flow_rdm",
         external_lib=None,
+        condition_row_fields=[],
         pipeline=SimpleNamespace(guidance_scale=guidance_scale),
     )
     scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
@@ -1080,14 +1107,56 @@ def test_sd3_flow_rdm_prepare_inputs_and_forward_backward_batch_end_to_end(
     assert "flowrdm/active_groups" not in cached_output["metrics"]
 
 
-def test_rollout_adapter_captures_full_trajectory_for_ode_and_sde(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("vllm_omni")
-    from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import StableDiffusion3PipelineWithLogProb
+def test_training_adapter_requires_fsdp2() -> None:
+    from verl_omni.pipelines.sd3_flow_rdm import StableDiffusion3FlowRDM
+
+    StableDiffusion3FlowRDM.validate_engine_config(SimpleNamespace(strategy="fsdp2"))
+    with pytest.raises(ValueError, match="fsdp2"):
+        StableDiffusion3FlowRDM.validate_engine_config(SimpleNamespace(strategy="fsdp"))
+
+
+def test_rollout_forward_runs_engine_warmup_and_rejects_logprob_requests() -> None:
+    from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
     from verl_omni.pipelines.sd3_flow_rdm import StableDiffusion3FlowRDMPipeline
 
-    for inherited_attr in ("forward", "diffusion_io_spec"):
-        assert inherited_attr not in StableDiffusion3FlowRDMPipeline.__dict__
-    assert StableDiffusion3FlowRDMPipeline.supports_request_batch is True
+    pipe = object.__new__(StableDiffusion3FlowRDMPipeline)
+    nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe.od_config = SimpleNamespace(dtype=torch.float32)
+    pipe.vae_scale_factor = 8
+    pipe.scheduler = FlowMatchSDEDiscreteScheduler()
+    pipe.__dict__["transformer"] = SimpleNamespace(in_channels=16)
+    pipe.__dict__["vae"] = SimpleNamespace(
+        config=SimpleNamespace(scaling_factor=1.0, shift_factor=0.0),
+        dtype=torch.float32,
+        decode=lambda latents, return_dict: (torch.zeros(latents.shape[0], 3, 32, 32),),
+    )
+    pipe.encode_prompt = lambda **_: (torch.zeros(1, 80, 8), torch.zeros(1, 6))
+    pipe.predict_noise_maybe_with_cfg = lambda _cfg, _scale, positive, *_: positive["hidden_states"] * 0.1
+
+    def request(**extra_args: Any) -> OmniDiffusionRequest:
+        return OmniDiffusionRequest(
+            request_id=DUMMY_DIFFUSION_REQUEST_ID,
+            prompt={"prompt": "dummy run"},
+            sampling_params=OmniDiffusionSamplingParams(
+                height=32, width=32, num_inference_steps=2, guidance_scale=0.0, extra_args=extra_args
+            ),
+        )
+
+    output = pipe.forward(request())
+    assert output.trajectory_latents.shape == (1, 3, 16, 4, 4)
+    assert output.trajectory_log_probs is None
+
+    with pytest.raises(ValueError, match="log-prob"):
+        pipe.forward(request(logprobs=True))
+
+
+def test_rollout_adapter_captures_full_trajectory_for_ode_and_sde(monkeypatch: pytest.MonkeyPatch) -> None:
+    from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import StableDiffusion3PipelineWithLogProb
+    from verl_omni.pipelines.sd3_flow_rdm import StableDiffusion3FlowRDMPipeline
 
     captured_calls: list[tuple[Any, ...]] = []
 

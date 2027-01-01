@@ -34,7 +34,7 @@ from verl import DataProto
 from verl.trainer.ppo.core_algos import get_policy_loss_fn
 from verl.utils.tensor import tensordict_utils as tu
 
-from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid, old_policy_decay
+from verl_omni.trainer.diffusion.diffusion_trainer_utils import group_index_from_uid
 from verl_omni.trainer.diffusion.distillation.pdmd import pdmd_loss
 from verl_omni.trainer.diffusion.distillation.tdm import (
     effective_huber_c,
@@ -3146,8 +3146,6 @@ class FlowRDMLoss(DiffusionLossFn):
     """
 
     uses_old_adapter = True
-    requires_advantages = False
-    requires_old_log_probs = False
     requires_whole_groups = True
     required_model_output_keys = ("forward_prediction", "old_prediction", "t_expanded")
     required_data_keys = ("flowrdm_guidance", "sigma_next")
@@ -3607,21 +3605,18 @@ class FlowRDMLoss(DiffusionLossFn):
         prefix = "actor_rollout_ref.actor.diffusion_loss"
         raw_fixed = cls._cfg_get(config, f"{prefix}.flowrdm_fixed_bandwidths", default=None)
         fixed_bandwidths = {str(k): float(v) for k, v in raw_fixed.items()} if raw_fixed is not None else None
-        schedule = cls._cfg_get(config, "algorithm.old_policy_decay_schedule", default="copy") or "copy"
         batch.meta_info.update(
             {
                 "flowrdm_kernel": str(cls._cfg_get(config, f"{prefix}.flowrdm_kernel", default="gaussian")),
                 "flowrdm_bandwidth_multiplier": float(
                     cls._cfg_get(config, f"{prefix}.flowrdm_bandwidth_multiplier", default=0.5)
                 ),
-                "flowrdm_step_size": float(cls._cfg_get(config, f"{prefix}.flowrdm_step_size", default=1.0)),
                 "flowrdm_representation_mode": str(
                     cls._cfg_get(config, f"{prefix}.flowrdm_representation_mode", default="dit_text_latent")
                 ),
                 "flowrdm_feature_chunk": int(cls._cfg_get(config, f"{prefix}.flowrdm_feature_chunk", default=8)),
                 "flowrdm_pull_back_chunk": int(cls._cfg_get(config, f"{prefix}.flowrdm_pull_back_chunk", default=4)),
                 "flowrdm_fixed_bandwidths": fixed_bandwidths,
-                "old_policy_decay": float(old_policy_decay(0, str(schedule))),
             }
         )
 
@@ -3679,9 +3674,6 @@ class FlowRDMLoss(DiffusionLossFn):
                 "algorithm.timestep_fraction must be 1.0 (FlowRDM trains every rollout step), "
                 f"got {timestep_fraction!r}"
             )
-        for key in ("train_timestep_range", "train_timestep_count"):
-            if cls._cfg_get(config, f"algorithm.{key}", default=None) is not None:
-                problems.append(f"algorithm.{key} must be null (FlowRDM trains every rollout step)")
         return problems
 
     @classmethod
@@ -3813,6 +3805,11 @@ class FlowRDMLoss(DiffusionLossFn):
                 "actor_rollout_ref.model.model_type must be diffusion_nft_model "
                 f"(the engine that recomputes v_old with the old adapter), got {model_type}"
             )
+        strategy = cls._cfg_get(config, "actor_rollout_ref.actor.strategy", default=None)
+        if strategy != "fsdp2":
+            problems.append(f"actor_rollout_ref.actor.strategy must be fsdp2, got {strategy}")
+        if cls._cfg_get(config, "actor_rollout_ref.model.lora.merge", default=False):
+            problems.append("actor_rollout_ref.model.lora.merge must be False (rollout needs the old adapter unmerged)")
         problems += cls._validate_flowrdm_trainer_and_policy(config)
         problems += cls._validate_flowrdm_batch_layout(config)
         problems += cls._validate_flowrdm_rollout_config(config)

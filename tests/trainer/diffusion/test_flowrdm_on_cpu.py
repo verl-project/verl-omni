@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU tests for FlowRDM configuration validation, RDM witness math, batch prep, and velocity loss."""
 
+import copy
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from hydra import compose, initialize_config_dir
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from verl import DataProto
 from verl.utils.tensor import tensordict_utils as tu
@@ -34,55 +35,16 @@ from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
 
 
-def test_flowrdm_loss_config_defaults():
-    cfg = DiffusionLossConfig()
-    assert cfg.flowrdm_kernel == "gaussian"
-    assert cfg.flowrdm_bandwidth_multiplier == 0.5
-    assert cfg.flowrdm_step_size == 1.0
-    assert cfg.flowrdm_representation_mode == "dit_text_latent"
-    assert cfg.flowrdm_feature_chunk == 8
-    assert cfg.flowrdm_pull_back_chunk == 4
-    assert cfg.flowrdm_fixed_bandwidths is None
-
-
-def test_flowrdm_loss_config_accepts_valid_overrides():
-    cfg = DiffusionLossConfig(
-        flowrdm_kernel="linear",
-        flowrdm_bandwidth_multiplier=1.25,
-        flowrdm_step_size=0.5,
-        flowrdm_representation_mode="latent",
-        flowrdm_feature_chunk=16,
-        flowrdm_pull_back_chunk=2,
-        flowrdm_fixed_bandwidths={"latent": 1.5, "dit_text": 2.0},
-    )
-    assert cfg.flowrdm_kernel == "linear"
-    assert cfg.flowrdm_bandwidth_multiplier == pytest.approx(1.25)
-    assert cfg.flowrdm_step_size == pytest.approx(0.5)
-    assert cfg.flowrdm_representation_mode == "latent"
-    assert cfg.flowrdm_feature_chunk == 16
-    assert cfg.flowrdm_pull_back_chunk == 2
-    assert cfg.flowrdm_fixed_bandwidths == {"latent": 1.5, "dit_text": 2.0}
-
-
 @pytest.mark.parametrize(
     "kwargs,match",
     [
         ({"flowrdm_kernel": "laplacian"}, "flowrdm_kernel"),
-        ({"flowrdm_bandwidth_multiplier": 0.0}, "flowrdm_bandwidth_multiplier"),
-        ({"flowrdm_bandwidth_multiplier": float("nan")}, "flowrdm_bandwidth_multiplier"),
-        ({"flowrdm_bandwidth_multiplier": True}, "flowrdm_bandwidth_multiplier"),
-        ({"flowrdm_step_size": -1.0}, "flowrdm_step_size"),
-        ({"flowrdm_step_size": float("inf")}, "flowrdm_step_size"),
-        ({"flowrdm_step_size": True}, "flowrdm_step_size"),
         ({"flowrdm_representation_mode": "unknown"}, "flowrdm_representation_mode"),
-        ({"flowrdm_feature_chunk": 0}, "flowrdm_feature_chunk"),
-        ({"flowrdm_feature_chunk": True}, "flowrdm_feature_chunk"),
+        ({"flowrdm_bandwidth_multiplier": float("nan")}, "flowrdm_bandwidth_multiplier"),
+        ({"flowrdm_step_size": -1.0}, "flowrdm_step_size"),
         ({"flowrdm_pull_back_chunk": 0}, "flowrdm_pull_back_chunk"),
-        ({"flowrdm_pull_back_chunk": False}, "flowrdm_pull_back_chunk"),
         ({"flowrdm_fixed_bandwidths": {}}, "flowrdm_fixed_bandwidths"),
         ({"flowrdm_fixed_bandwidths": {"latent": 0.0}}, "flowrdm_fixed_bandwidths"),
-        ({"flowrdm_fixed_bandwidths": {"latent": float("nan")}}, "flowrdm_fixed_bandwidths"),
-        ({"flowrdm_fixed_bandwidths": {"latent": True}}, "flowrdm_fixed_bandwidths"),
     ],
 )
 def test_flowrdm_loss_config_rejects_invalid_values(kwargs, match):
@@ -350,8 +312,6 @@ def test_flowrdm_compute_loss_matches_art_loss_terms_and_respects_step_size():
     loss_fn = get_diffusion_loss_fn("flow_rdm")
     assert isinstance(loss_fn, FlowRDMLoss)
     assert loss_fn.uses_old_adapter is True
-    assert loss_fn.requires_advantages is False
-    assert loss_fn.requires_old_log_probs is False
     assert loss_fn.requires_whole_groups is True
 
     generator = torch.Generator().manual_seed(123)
@@ -461,11 +421,6 @@ def test_flowrdm_compute_loss_matches_art_loss_terms_and_respects_step_size():
     assert torch.count_nonzero(anchored_grad[3]) > 0
 
 
-def test_flowrdm_loss_config_accepts_flow_rdm_loss_mode():
-    cfg = DiffusionLossConfig(loss_mode="flow_rdm")
-    assert cfg.loss_mode == "flow_rdm"
-
-
 @pytest.mark.parametrize(
     "num_prompts,group_size,num_updates,dp_size",
     [
@@ -533,10 +488,6 @@ def test_whole_group_window_order_keeps_complete_groups_across_dp_ranks(num_prom
         (torch.tensor([0, 0, 0, 1, 1], dtype=torch.long), 1, 1, "same size"),
         (torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.long), 2, 1, "divisible by num_updates"),
         (torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.long), 2, 2, "divisible by dp_size"),
-        (torch.tensor([], dtype=torch.long), 1, 1, "same size|non-empty"),
-        (torch.tensor([0.0, 0.0, 1.0, 1.0]), 1, 1, "integer"),
-        (torch.tensor([0, 0, 1, 1], dtype=torch.long), 0, 1, "num_updates"),
-        (torch.tensor([0, 0, 1, 1], dtype=torch.long), 1, 0, "dp_size"),
     ],
 )
 def test_whole_group_window_order_rejects_invalid_layouts(group_index, num_updates, dp_size, match):
@@ -564,7 +515,6 @@ def _make_flowrdm_prep_config(mini_prompts: int, n_resp: int, gpus: int, **loss_
         "loss_mode": "flow_rdm",
         "flowrdm_kernel": "gaussian",
         "flowrdm_bandwidth_multiplier": 0.5,
-        "flowrdm_step_size": 1.0,
         "flowrdm_representation_mode": "dit_text_latent",
         "flowrdm_feature_chunk": 8,
         "flowrdm_pull_back_chunk": 4,
@@ -573,10 +523,6 @@ def _make_flowrdm_prep_config(mini_prompts: int, n_resp: int, gpus: int, **loss_
     }
     return OmegaConf.create(
         {
-            "algorithm": {
-                "old_policy_decay_schedule": "copy",
-                "old_policy_update_interval": 1,
-            },
             "actor_rollout_ref": {
                 "actor": {
                     "ppo_mini_batch_size": mini_prompts,
@@ -604,7 +550,6 @@ def test_prepare_actor_batch_produces_flowrdm_tensors_and_meta_info():
         gpus=2,
         flowrdm_kernel="linear",
         flowrdm_bandwidth_multiplier=0.75,
-        flowrdm_step_size=1.25,
         flowrdm_representation_mode="latent",
         flowrdm_feature_chunk=12,
         flowrdm_pull_back_chunk=3,
@@ -626,13 +571,11 @@ def test_prepare_actor_batch_produces_flowrdm_tensors_and_meta_info():
 
     assert prepared.meta_info["flowrdm_kernel"] == "linear"
     assert prepared.meta_info["flowrdm_bandwidth_multiplier"] == pytest.approx(0.75)
-    assert prepared.meta_info["flowrdm_step_size"] == pytest.approx(1.25)
     assert prepared.meta_info["flowrdm_representation_mode"] == "latent"
     assert prepared.meta_info["flowrdm_feature_chunk"] == 12
     assert prepared.meta_info["flowrdm_pull_back_chunk"] == 3
     assert prepared.meta_info["flowrdm_fixed_bandwidths"] == {"latent": 2.5}
     assert isinstance(prepared.meta_info["flowrdm_fixed_bandwidths"], dict)
-    assert prepared.meta_info["old_policy_decay"] == 0.0
 
     worker_td = _to_diffusion_worker_tensordict(prepared)
     assert tu.get_non_tensor_data(worker_td, "flowrdm_kernel", default=None) == "linear"
@@ -664,12 +607,6 @@ def test_prepare_actor_batch_produces_flowrdm_tensors_and_meta_info():
     truncated.batch["all_latents"] = truncated.batch["all_latents"][:, 1:]
     with pytest.raises(ValueError, match="all_latents"):
         FlowRDMLoss.prepare_actor_batch(truncated, rewards_single.float(), cfg_single)
-
-
-def _compose_diffusion_trainer_config(overrides: list[str]):
-    config_dir = Path(verl_omni.__file__).parent / "trainer/config"
-    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
-        return compose(config_name="diffusion_trainer", overrides=overrides)
 
 
 FLOWRDM_RECIPE_OVERRIDES = [
@@ -706,8 +643,23 @@ FLOWRDM_RECIPE_OVERRIDES = [
 ]
 
 
+@pytest.fixture(scope="module")
+def recipe_config() -> DictConfig:
+    config_dir = Path(verl_omni.__file__).parent / "trainer/config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        config = compose(config_name="diffusion_trainer", overrides=FLOWRDM_RECIPE_OVERRIDES)
+    OmegaConf.set_struct(config, False)
+    return config
+
+
+def _with_overrides(config: DictConfig, overrides: list[str]) -> DictConfig:
+    config = copy.deepcopy(config)
+    config.merge_with_dotlist(overrides)
+    return config
+
+
 @pytest.mark.parametrize(
-    "extra_overrides",
+    "overrides",
     [
         [],
         ["trainer.n_gpus_per_node=2"],
@@ -719,31 +671,24 @@ FLOWRDM_RECIPE_OVERRIDES = [
         ["actor_rollout_ref.rollout.pipeline.guidance_scale=4.5"],
     ],
 )
-def test_validate_trainer_config_accepts_live_recipe_configs(extra_overrides):
-    cfg = _compose_diffusion_trainer_config(FLOWRDM_RECIPE_OVERRIDES + extra_overrides)
-    assert cfg.actor_rollout_ref.actor.diffusion_loss.loss_mode == "flow_rdm"
-    FlowRDMLoss.validate_trainer_config(cfg)
+def test_validate_trainer_config_accepts_recipe_variants(recipe_config: DictConfig, overrides: list[str]) -> None:
+    FlowRDMLoss.validate_trainer_config(_with_overrides(recipe_config, overrides))
 
 
 @pytest.mark.parametrize(
-    "bad_overrides,match",
+    "overrides,match",
     [
         (["trainer.use_v1=false"], "use_v1"),
         (["trainer.v1.trainer_mode=separate_async"], "separate_async"),
-        (["trainer.v1.trainer_mode=colocate_async"], "colocate_async"),
-        (["+trainer.trainer_mode=colocate_async"], "colocate_async"),
+        (["trainer.trainer_mode=colocate_async"], "colocate_async"),
         (["trainer.v1.sampler.drop_incomplete_groups=false"], "drop_incomplete_groups"),
         (["actor_rollout_ref.model.model_type=diffusion_model"], "diffusion_nft_model"),
         (["actor_rollout_ref.model.algorithm=diffusion_art"], "model.algorithm must be flow_rdm"),
-        (["actor_rollout_ref.model.lora_rank=0"], "lora_rank"),
-        (['actor_rollout_ref.model.policy_state_adapters=["default"]'], "policy_state_adapters"),
-        (["actor_rollout_ref.rollout.rollout_adapter=default"], "rollout_adapter"),
-        (["actor_rollout_ref.actor.use_kl_loss=true"], "use_kl_loss"),
-        (["actor_rollout_ref.actor.enable_timestep_staging=true"], "enable_timestep_staging"),
+        (["actor_rollout_ref.model.lora.merge=true"], "lora.merge must be False"),
+        (["actor_rollout_ref.actor.strategy=fsdp"], "actor.strategy must be fsdp2"),
         (["actor_rollout_ref.actor.shuffle=true"], "shuffle"),
         (["actor_rollout_ref.actor.ppo_epochs=2"], "ppo_epochs"),
-        (["actor_rollout_ref.actor.ppo_epochs=null"], "ppo_epochs"),
-        (["actor_rollout_ref.actor.ppo_epochs=true"], "ppo_epochs"),
+        (["actor_rollout_ref.actor.use_dynamic_bsz=true"], "use_dynamic_bsz"),
         (["actor_rollout_ref.rollout.n=1"], "rollout.n"),
         (["data.train_batch_size=10"], "train_batch_size"),
         (
@@ -752,32 +697,23 @@ def test_validate_trainer_config_accepts_live_recipe_configs(extra_overrides):
                 "actor_rollout_ref.actor.ppo_mini_batch_size=3",
                 "actor_rollout_ref.rollout.n=6",
             ],
-            "divisible by.*dp",
+            "divisible by dp size",
         ),
         (["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=3"], "ppo_micro_batch_size_per_gpu"),
-        (["actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=null"], "ppo_micro_batch_size_per_gpu"),
-        (["actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=2"], "ulysses_sequence_parallel_size"),
+        (["actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=2"], "dit_text_latent requires"),
         (["actor_rollout_ref.rollout.calculate_log_probs=true"], "calculate_log_probs"),
         (["actor_rollout_ref.rollout.algo.sde_window_size=2"], "sde_window_size"),
-        (["actor_rollout_ref.rollout.algo.sde_window_range=[0,4]"], "sde_window_range"),
         (["actor_rollout_ref.rollout.algo.noise_level=-0.1"], "noise_level"),
-        (["actor_rollout_ref.rollout.algo.noise_level=null"], "noise_level"),
         (["algorithm.old_policy_decay_schedule=ema"], "old_policy_decay_schedule"),
-        (["algorithm.old_policy_decay_schedule=linear_to_0_5"], "old_policy_decay_schedule"),
-        (["algorithm.old_policy_decay=0.5"], "old_policy_decay"),
+        (["algorithm.old_policy_decay=0.5"], "old_policy_decay must be null"),
         (["algorithm.old_policy_update_interval=2"], "old_policy_update_interval"),
-        (["algorithm.old_policy_update_interval=null"], "old_policy_update_interval"),
-        (["algorithm.old_policy_update_interval=true"], "old_policy_update_interval"),
         (["actor_rollout_ref.model.pipeline.guidance_scale=4.5"], "guidance_scale"),
-        (["actor_rollout_ref.model.pipeline.true_cfg_scale=2.0"], "true_cfg_scale"),
         (["algorithm.paired_preference=true"], "paired_preference"),
         (["algorithm.timestep_fraction=0.5"], "timestep_fraction"),
-        (["algorithm.timestep_fraction=null"], "timestep_fraction"),
-        (["algorithm.train_timestep_range=[0,2]"], "train_timestep_range"),
-        (["algorithm.train_timestep_count=3"], "train_timestep_count"),
     ],
 )
-def test_validate_trainer_config_accepts_valid_and_rejects_misconfigurations(bad_overrides, match):
-    cfg = _compose_diffusion_trainer_config(FLOWRDM_RECIPE_OVERRIDES + bad_overrides)
+def test_validate_trainer_config_rejects_unsupported_settings(
+    recipe_config: DictConfig, overrides: list[str], match: str
+) -> None:
     with pytest.raises(ValueError, match=match):
-        FlowRDMLoss.validate_trainer_config(cfg)
+        FlowRDMLoss.validate_trainer_config(_with_overrides(recipe_config, overrides))

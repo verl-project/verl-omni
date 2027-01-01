@@ -1,6 +1,6 @@
 # FlowRDM
 
-Last updated: 12/29/2026
+Last updated: 01/01/2027
 
 FlowRDM (*Flow Model Post-Training as Representation Distribution Matching*,
 [paper](https://arxiv.org/abs/2612.16508),
@@ -73,6 +73,10 @@ $$
 g_i = J_\phi\!\left(x_0^{(i)}\right)^{\!\top} d_i.
 $$
 
+The frozen DiT forward and backward run in the actor's
+`fsdp_config.mixed_precision.param_dtype` (`bf16` by default). Features, the
+objective and $g_i$ are fp32.
+
 On SD3.5-Medium (`flowrdm_representation_mode=dit_text_latent`), $\phi$ mirrors
 the reference SD3.5 recipe: three LayerNorm-normalized CLIP text-stream hidden
 states (first 77 prompt tokens) of the frozen base MMDiT (LoRA adapters
@@ -134,8 +138,11 @@ update to stay faithful at startup:
 - `actor_rollout_ref.model.algorithm=flow_rdm`,
   `actor_rollout_ref.model.model_type=diffusion_nft_model`,
   `actor_rollout_ref.model.lora_rank > 0`,
+  `actor_rollout_ref.model.lora.merge=False`,
   `policy_state_adapters` containing `"old"`, and
   `actor_rollout_ref.rollout.rollout_adapter=old`.
+- `actor_rollout_ref.actor.strategy=fsdp2`. The config default `fsdp` is rejected:
+  FSDP1's backward hooks do not support the feature VJP.
 - `algorithm.timestep_fraction=1.0`,
   `algorithm.old_policy_decay_schedule=copy`, `old_policy_update_interval=1`,
   `actor_rollout_ref.actor.ppo_epochs=1`, `actor.shuffle=False`,

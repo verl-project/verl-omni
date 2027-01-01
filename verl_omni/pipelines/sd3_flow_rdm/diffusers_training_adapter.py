@@ -47,6 +47,12 @@ class StableDiffusion3FlowRDM(StableDiffusion3FlowGRPO):
     uses_reference_prediction: bool = False
 
     @classmethod
+    def validate_engine_config(cls, engine_config: Any) -> None:
+        """Require FSDP2, whose backward hooks also fire for the feature VJP."""
+        if engine_config.strategy != "fsdp2":
+            raise ValueError(f"FlowRDM requires actor.strategy=fsdp2, got {engine_config.strategy!r}.")
+
+    @classmethod
     def configure_optimizers(cls, engine: Any) -> None:
         """Persist the frozen bandwidths with each rank's optimizer checkpoint."""
         engine._flowrdm_bandwidths = {}

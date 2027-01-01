@@ -11,7 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Frozen-SD3 text-stream feature extraction, fp32 VJP pullback, and DP guidance for FlowRDM.
+"""Frozen-SD3 text-stream feature extraction, VJP pullback, and DP guidance for FlowRDM.
+
+The frozen DiT runs in the actor's ``mixed_precision.param_dtype``, in both directions. The
+features, the VJP objective, and the returned guidance are fp32.
 
 Adapted from https://github.com/vita-epfl/FlowRDM (Apache-2.0) and arXiv:2612.16508.
 """
@@ -37,13 +40,11 @@ from verl_omni.trainer.diffusion.diffusion_algos import FlowRDMLoss
 __all__ = [
     "SD3_CLIP_TOKENS",
     "SD3_DEFAULT_ENTRIES",
-    "SD3_NOISE_SEED_BASE",
     "SD3FeatureEntry",
     "compute_flowrdm_guidance",
 ]
 
 SD3_CLIP_TOKENS: int = 77
-SD3_NOISE_SEED_BASE: int = 20261105
 
 
 @dataclass(frozen=True)
@@ -144,7 +145,7 @@ def _unwrap_transformer_blocks(module: nn.Module) -> nn.ModuleList:
 
 
 def _deterministic_noise(shape: tuple[int, ...], noise_level: float, device: torch.device) -> torch.Tensor:
-    seed = SD3_NOISE_SEED_BASE + int(round(float(noise_level) * 100))
+    seed = 20261105 + int(round(float(noise_level) * 100))
     generator = torch.Generator(device="cpu").manual_seed(seed)
     return torch.randn((1, *shape), generator=generator, dtype=torch.float32).to(device=device)
 
@@ -374,47 +375,46 @@ def _gather_across_dp(tensor: torch.Tensor, dp_group: Any) -> tuple[torch.Tensor
     return torch.cat(gathered, dim=0), start, start + local_count
 
 
-def _resolve_bandwidths(
-    engine: Any,
-    features: Mapping[str, torch.Tensor],
-    window_group_id: torch.Tensor,
-    group_count: int,
-    *,
+def _configured_bandwidths(
     kernel: str,
-    multiplier: float,
     fixed_bandwidths: Mapping[str, float] | None,
     entry_keys: Sequence[str],
-) -> dict[str, float | None]:
+) -> dict[str, float | None] | None:
+    """Return the bandwidths the config determines, or ``None`` when they must be estimated from features."""
     if kernel == "linear":
         return {key: None for key in entry_keys}
     if kernel != "gaussian":
         raise ValueError(f"Unsupported flowrdm_kernel: {kernel!r}.")
-    if fixed_bandwidths is not None:
-        if not isinstance(fixed_bandwidths, Mapping):
-            raise ValueError("flowrdm_fixed_bandwidths must be a mapping when provided.")
-        resolved: dict[str, float | None] = {}
-        for key in entry_keys:
-            if key not in fixed_bandwidths:
-                raise ValueError(f"flowrdm_fixed_bandwidths is missing entry {key!r}.")
-            raw = fixed_bandwidths[key]
-            if isinstance(raw, bool) or not isinstance(raw, int | float) or not math.isfinite(raw) or float(raw) <= 0:
-                raise ValueError(f"flowrdm_fixed_bandwidths[{key!r}] must be a finite positive float, got {raw!r}.")
-            resolved[key] = float(raw)
-        return resolved
+    if fixed_bandwidths is None:
+        return None
+    if not isinstance(fixed_bandwidths, Mapping):
+        raise ValueError("flowrdm_fixed_bandwidths must be a mapping when provided.")
+    resolved: dict[str, float | None] = {}
+    for key in entry_keys:
+        if key not in fixed_bandwidths:
+            raise ValueError(f"flowrdm_fixed_bandwidths is missing entry {key!r}.")
+        raw = fixed_bandwidths[key]
+        if isinstance(raw, bool) or not isinstance(raw, int | float) or not math.isfinite(raw) or float(raw) <= 0:
+            raise ValueError(f"flowrdm_fixed_bandwidths[{key!r}] must be a finite positive float, got {raw!r}.")
+        resolved[key] = float(raw)
+    return resolved
 
+
+def _estimated_bandwidths(
+    engine: Any,
+    features: Mapping[str, torch.Tensor],
+    window_group_id: torch.Tensor,
+    group_count: int,
+    multiplier: float,
+) -> dict[str, float]:
     cache = getattr(engine, "_flowrdm_bandwidths", None)
     if not isinstance(cache, dict):
         cache = {}
         engine._flowrdm_bandwidths = cache
-    for key in entry_keys:
+    for key, values in features.items():
         if key not in cache:
-            cache[key] = FlowRDMLoss.median_bandwidth(
-                features[key],
-                window_group_id,
-                group_count,
-                multiplier=multiplier,
-            )
-    return {key: float(cache[key]) for key in entry_keys}
+            cache[key] = FlowRDMLoss.median_bandwidth(values, window_group_id, group_count, multiplier=multiplier)
+    return {key: float(cache[key]) for key in features}
 
 
 def _prepare_sd3_conditioning(engine: Any, data: TensorDict) -> tuple[torch.Tensor, torch.Tensor]:
@@ -425,42 +425,22 @@ def _prepare_sd3_conditioning(engine: Any, data: TensorDict) -> tuple[torch.Tens
         raise KeyError("SD3 FlowRDM feature extraction requires `pooled_prompt_embeds` in the actor batch.")
 
     prompt_embeds = data["prompt_embeds"]
-    prompt_embeds_mask = data.get("prompt_embeds_mask", None)
     if prompt_embeds.is_nested:
-        if not isinstance(prompt_embeds_mask, torch.Tensor) or not prompt_embeds_mask.is_nested:
-            lengths = prompt_embeds.offsets().diff().tolist()
-            prompt_embeds_mask = torch.nested.as_nested_tensor(
-                [torch.ones(int(length), dtype=torch.bool, device=prompt_embeds.device) for length in lengths],
-                layout=torch.jagged,
-            )
-        prompt_embeds, _ = engine._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
+        prompt_embeds, _ = engine._unpad_nested_embeds(prompt_embeds, tu.get(data, "prompt_embeds_mask"))
 
     return prompt_embeds, data["pooled_prompt_embeds"]
 
 
 def _resolve_guidance_options(
-    engine: Any,
     data: TensorDict,
     entries: tuple[SD3FeatureEntry, ...] | None,
 ) -> tuple[tuple[SD3FeatureEntry, ...], str, float, int, int, Mapping[str, float] | None]:
-    loss_cfg = getattr(engine, "diffusion_loss", None)
-
-    def _opt(key: str, default: Any) -> Any:
-        val = tu.get_non_tensor_data(data, key, default=None)
-        if val is not None:
-            return val
-        if loss_cfg is not None and hasattr(loss_cfg, key):
-            cfg_val = getattr(loss_cfg, key)
-            if cfg_val is not None:
-                return cfg_val
-        return default
-
-    kernel = str(_opt("flowrdm_kernel", "gaussian"))
-    multiplier = float(_opt("flowrdm_bandwidth_multiplier", 0.5))
-    representation_mode = str(_opt("flowrdm_representation_mode", "dit_text_latent"))
-    feature_chunk = int(_opt("flowrdm_feature_chunk", 8))
-    pull_back_chunk = int(_opt("flowrdm_pull_back_chunk", 4))
-    fixed_bandwidths = _opt("flowrdm_fixed_bandwidths", None)
+    kernel = str(tu.get_non_tensor_data(data, "flowrdm_kernel", default="gaussian"))
+    multiplier = float(tu.get_non_tensor_data(data, "flowrdm_bandwidth_multiplier", default=0.5))
+    representation_mode = str(tu.get_non_tensor_data(data, "flowrdm_representation_mode", default="dit_text_latent"))
+    feature_chunk = int(tu.get_non_tensor_data(data, "flowrdm_feature_chunk", default=8))
+    pull_back_chunk = int(tu.get_non_tensor_data(data, "flowrdm_pull_back_chunk", default=4))
+    fixed_bandwidths = tu.get_non_tensor_data(data, "flowrdm_fixed_bandwidths", default=None)
 
     if entries is not None:
         if not entries:
@@ -562,16 +542,17 @@ def compute_flowrdm_guidance(
     latent_shape = tuple(latents_clean.shape[1:])
 
     resolved_entries, kernel, multiplier, feature_chunk, pull_back_chunk, fixed_bandwidths = _resolve_guidance_options(
-        engine, data, entries
+        data, entries
     )
+    entry_keys = [entry.key for entry in resolved_entries]
+    bandwidths = _configured_bandwidths(kernel, fixed_bandwidths, entry_keys)
     latent_entries = [entry for entry in resolved_entries if entry.block is None]
     if len(latent_entries) > 1:
         raise ValueError("At most one latent (block=None) entry may be configured.")
     latent_entry = latent_entries[0] if latent_entries else None
     text_entries = [entry for entry in resolved_entries if entry.block is not None]
 
-    get_dp_group = getattr(engine, "get_data_parallel_group", None)
-    dp_group = get_dp_group() if callable(get_dp_group) else None
+    dp_group = engine.get_data_parallel_group()
     local_group_id = data["flowrdm_group_id"].detach().to(device=exec_device, dtype=torch.long).reshape(-1)
     local_rewards = data["flowrdm_rewards"].detach().to(device=exec_device, dtype=torch.float32).reshape(-1)
     global_group_id, start, end = _gather_across_dp(local_group_id, dp_group)
@@ -580,14 +561,14 @@ def compute_flowrdm_guidance(
     group_count = int(unique_groups.numel())
     alpha, active = FlowRDMLoss.centered_weights(global_rewards, window_group_id, group_count)
     active_count = int(active.sum().item())
-    if kernel == "gaussian" and fixed_bandwidths is None and active_count == 0:
+    if active_count == 0:
         guidance = torch.zeros_like(latents_clean, dtype=torch.float32)
         anchor = torch.zeros(latents_clean.shape[0], dtype=torch.bool, device=out_device)
         metrics = {"flowrdm/active_groups": 0.0, "flowrdm/directed_samples": 0.0, "flowrdm/guidance_rms": 0.0}
-        cache = getattr(engine, "_flowrdm_bandwidths", {})
-        for entry in resolved_entries:
-            if entry.key in cache:
-                metrics[f"flowrdm/bandwidth/{entry.key}"] = cache[entry.key]
+        known_bandwidths = getattr(engine, "_flowrdm_bandwidths", {}) if bandwidths is None else bandwidths
+        for key in entry_keys:
+            if known_bandwidths.get(key) is not None:
+                metrics[f"flowrdm/bandwidth/{key}"] = known_bandwidths[key]
         return guidance, anchor, metrics
 
     local_features: dict[str, torch.Tensor] = {}
@@ -612,16 +593,8 @@ def compute_flowrdm_guidance(
     global_features = {
         entry.key: _gather_across_dp(local_features[entry.key], dp_group)[0] for entry in resolved_entries
     }
-    bandwidths = _resolve_bandwidths(
-        engine,
-        global_features,
-        window_group_id,
-        group_count,
-        kernel=kernel,
-        multiplier=multiplier,
-        fixed_bandwidths=fixed_bandwidths,
-        entry_keys=[entry.key for entry in resolved_entries],
-    )
+    if bandwidths is None:
+        bandwidths = _estimated_bandwidths(engine, global_features, window_group_id, group_count, multiplier)
 
     feature_directions: dict[str, torch.Tensor] = {}
     directed: dict[str, torch.Tensor] = {}
