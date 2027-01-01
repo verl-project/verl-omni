@@ -131,3 +131,52 @@ def test_smoke_contains_decodable_nonempty_wav(tmp_path):
             assert (handle.getnchannels(), handle.getframerate()) == (1, 16000)
             assert handle.getnframes() > 0
             assert any(handle.readframes(handle.getnframes()))
+
+
+@pytest.mark.parametrize(
+    ("response", "score", "correct"),
+    [
+        ("speech</think><answer>B</answer>", 1.0, 1),
+        ("speech</think><answer>B. A voice</answer>", 1.0, 1),
+        ("speech</think><answer>A. A voice</answer>", 0.2, 0),
+        ("speech</think><answer>B. A bell</answer>", 0.2, 0),
+        ("speech</think><answer>A</answer>", 0.2, 0),
+        ("<answer>B</answer>", 0.95, 1),
+        ("B", 0.8, 1),
+        ("speech</think>B", 0.85, 1),
+        ("<answer>B</answer> maybe</think><answer>A</answer>", 0.2, 0),
+        ("speech</think><answer>A</answer><answer>B</answer>", 0.05, 0),
+        ("speech</think><answer>B", 0.05, 0),
+        ("speech</think><answer>B</answer><answer>A", 0.05, 0),
+        ("speech</think></ANSWER><answer>B</answer>", 0.05, 0),
+        ("speech</think><answer><answer>B</answer></answer>", 0.05, 0),
+        ("speech</think><answer>B</answer><answer", 0.05, 0),
+        ("speech</think><ANSWER >B</ANSWER >.", 1.0, 1),
+        ("speech</think><answer>B</answer><answer>B</answer>", 0.05, 0),
+        ("speech</think></think><answer>B</answer>", 0.95, 1),
+    ],
+)
+def test_thinking_score_separates_content_and_format(record, tmp_path, response, score, correct):
+    truth = build_rl_row(record, tmp_path, 0)["reward_model"]["ground_truth"]
+    result = reward.compute_score_fish_thinking(response, truth)
+    assert result["score"] == pytest.approx(score)
+    assert result["acc"] == correct
+
+
+@pytest.mark.parametrize("truth", ["B", "speech"])
+def test_fish_string_truth_has_no_choice_index(truth):
+    wrong = reward.compute_score_fish_thinking("sound</think><answer>A</answer>", truth)
+    assert wrong["acc"] == 0
+    assert wrong["score"] == pytest.approx(0.2)
+    right = reward.compute_score_fish_thinking(f"sound</think><answer>{truth}</answer>", truth)
+    assert right["score"] == 1
+
+
+@pytest.mark.parametrize(
+    "truth, prediction, correct",
+    [("A", "(A)", True), ("B", "b)", True), ("B", "(A)", False), ("speech", "(A)", False)],
+)
+def test_fish_formatted_string_labels(truth, prediction, correct):
+    result = reward.compute_score_fish_thinking(f"sound</think><answer>{prediction}</answer>", truth)
+    assert result["acc"] == correct
+    assert result["score"] == pytest.approx(1.0 if correct else 0.2)
