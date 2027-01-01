@@ -34,10 +34,7 @@ from verl_omni.pipelines.diffusion_rollout_output import (
     with_visual_artifacts,
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
-from verl_omni.pipelines.request_batch import (
-    requested_outputs_for_batch,
-    sde_window_generator_for_step,
-)
+from verl_omni.pipelines.request_batch import make_rollout_generators, requested_outputs_for_batch
 from verl_omni.pipelines.request_batch import (
     sample_per_sample_sde_windows as _sample_per_sample_sde_windows,
 )
@@ -471,12 +468,15 @@ class StableDiffusion3PipelineWithLogProb(SD3TokenIdPromptMixin, StableDiffusion
             else None
         )
 
+        latent_generator, window_generator, window_device = make_rollout_generators(
+            request_batch, generator=generator, device=self.device
+        )
         latents = self.prepare_latents(
             batch_size * num_images_per_prompt,
             self.transformer.in_channels,
             height,
             width,
-            generator,
+            latent_generator,
             latents,
         )
 
@@ -485,11 +485,6 @@ class StableDiffusion3PipelineWithLogProb(SD3TokenIdPromptMixin, StableDiffusion
         )
         self._num_timesteps = len(timesteps)
 
-        window_generator, window_device = sde_window_generator_for_step(
-            sampling_params.extra_args,
-            fallback=generator,
-            fallback_device=self.device,
-        )
         sde_window = _sample_per_sample_sde_windows(
             sde_window_size=sde_window_size,
             sde_window_range=sde_window_range,

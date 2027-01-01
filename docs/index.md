@@ -69,6 +69,7 @@ start/rl_insight.md
 :caption: Algorithms
 
 algo/flowgrpo.md
+algo/tempflowgrpo.md
 algo/flowdppo.md
 algo/dancegrpo.md
 algo/dualgrpo.md
@@ -102,6 +103,7 @@ algo/performance.md
 
 examples/overview.md
 examples/flowgrpo_trainer.md
+examples/tempflowgrpo_trainer.md
 examples/flowdppo_trainer.md
 examples/dpo_trainer.md
 examples/minicpm/dpo_trainer_minicpm.md

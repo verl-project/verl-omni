@@ -27,6 +27,7 @@ from verl_omni.pipelines.rollout_request import prompt_ids_from_payload
 __all__ = [
     "collate_prompt_mask",
     "collate_prompt_rows",
+    "make_rollout_generators",
     "sample_per_sample_sde_windows",
     "sde_window_generator_for_step",
     "sde_window_seed_for_step",
@@ -96,6 +97,37 @@ def sde_window_generator_for_step(
     if seed is None:
         return fallback, fallback_device
     return torch.Generator().manual_seed(seed), "cpu"
+
+
+def make_rollout_generators(
+    batch: Any,
+    *,
+    generator: torch.Generator | list[torch.Generator] | None,
+    device: torch.device | str,
+) -> tuple[
+    torch.Generator | list[torch.Generator] | None,
+    torch.Generator | list[torch.Generator] | None,
+    torch.device | str,
+]:
+    """Return latent and window generators and the window device, leaving action noise on the caller's RNG.
+
+    Requests with an ``initial_seed`` replay it and draw the window from a separate CPU stream derived from it.
+    This takes precedence over a round-wide window seed and is independent of latent shape and packing.
+    """
+    requests = [sampling.extra_args or {} for sampling in batch.sampling_params_list]
+    seeds = [extra_args.get("initial_seed") for extra_args in requests]
+    if all(seed is None for seed in seeds):
+        window, window_device = sde_window_generator_for_step(requests[0], fallback=generator, fallback_device=device)
+        return generator, window, window_device
+
+    settings = ("noise_level", "sde_window_size", "sde_window_range", "sde_type", "logprobs")
+    if None in seeds or any(extra.get(name) != requests[0].get(name) for extra in requests for name in settings):
+        raise ValueError(f"Requests packed with a seed group must all set initial_seed and share {settings}.")
+    if any(sampling.num_outputs_per_prompt > 1 for sampling in batch.sampling_params_list):
+        raise ValueError("Requests of a seed group must keep num_outputs_per_prompt=1.")
+    window_seeds = [int(np.random.SeedSequence(seed).generate_state(1)[0]) for seed in seeds]
+    latents = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
+    return latents, [torch.Generator().manual_seed(seed) for seed in window_seeds], "cpu"
 
 
 def _to_prompt_row(value: Any, *, device: torch.device, field_name: str) -> torch.Tensor | None:

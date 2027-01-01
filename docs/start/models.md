@@ -119,6 +119,7 @@ alignment and does not directly enforce source-image preservation.
 | Trainer | Example script | GPU config |
 |---------|---------------|------------|
 | Flow-GRPO (LoRA, V1 sync — default) | `examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU (2 actor+rollout, 1 reward) |
+| [TempFlow-GRPO](../algo/tempflowgrpo.md) (Medium LoRA, V1 sync) | `examples/tempflowgrpo_trainer/sd35/run_sd35_pickscore.sh` | 4×GPU (3 actor+rollout, 1 PickScore) |
 | Flow-GRPO (DiNa-LRM) | `examples/flowgrpo_trainer/sd35/run_sd35_medium_drm_lora.sh` | 8×GPU (7 actor+rollout, 1 latent-reward server) |
 | Diffusion-DPO (offline, v0 by design) | `examples/dpo_trainer/sd35/run_sd35_medium_offline_dpo_lora.sh` | 3×GPU |
 | [DiffusionOPD](../algo/diffusion_opd.md) (single teacher, OCR) | `examples/diffusionopd_trainer/sd35/run_sd35_medium_ocr_distill.sh` | 3×GPU (2 actor+rollout+teacher, 1 reward) |
@@ -482,7 +483,7 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 |-------------|---------------|----------|---------|------------|
 | Qwen3-VL-8B-Instruct | `Qwen/Qwen3-VL-8B-Instruct` | Vision-Language | Qwen-Image (all trainers) | vLLM, TP=4, colocated |
 | Qwen2.5-VL-3B-Instruct | `Qwen/Qwen2.5-VL-3B-Instruct` | Vision-Language | SD3.5 (Flow-GRPO, DGPO, DiffusionOPD) | vLLM, TP=1, dedicated pool |
-| PickScore | `yuvalkirstain/PickScore_v1` | Vision (preference) | Qwen-Image-Edit (Flow-GRPO), BAGEL (PickScore recipe), Cosmos3 Edge/Nano (T2I Flow-GRPO), SD3.5 (MOPD monitor) | Local CLIP load, async workers |
+| PickScore | `yuvalkirstain/PickScore_v1` | Vision (preference) | Qwen-Image-Edit (Flow-GRPO), BAGEL (PickScore recipe), Cosmos3 Edge/Nano (T2I Flow-GRPO), SD3.5 (MOPD monitor, [TempFlow-GRPO](../examples/tempflowgrpo_trainer.md)) | Local CLIP load, async workers |
 | HPSv3 | Local `.safetensors` | Vision (aesthetic) | Wan2.2 (DanceGRPO) | Local safetensors load |
 | VideoAlign | OmniNFT VideoReward checkpoint + Qwen2-VL-2B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART), Cosmos3 Edge/Nano (I2V Flow-GRPO) | Native named-model workers |
 | HPSv3 (OmniNFT definition) | Local `.safetensors` + Qwen2-VL-7B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
@@ -510,6 +511,7 @@ trainer's README in `examples/`.
 | GRPO | — | — | — | — | — | — | — | — | — | — | — | — | — | GPU ✅ |
 | Flow-GRPO | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅ | GPU ✅ | GPU ✅ | — | GPU ✅ | — | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅<br>MLU ✅ | — | GPU ✅ | — | — | — |
 | Flow-DPPO | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| [TempFlow-GRPO](../algo/tempflowgrpo.md) | — | — | GPU recipe (FSDP2 LoRA) | — | — | — | — | — | — | — | — | — | — | — |
 | GRPO-Guard | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | Mix-GRPO | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | DanceGRPO | — | — | — | — | NPU ✅ | — | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — |
