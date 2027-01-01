@@ -119,6 +119,27 @@ diffusion_loss:
   # OmniNFT audio prediction-space reference MSE coefficient
   audio_ref_kl_coef: 0.0
 
+  # FlowRDM MMD kernel type (gaussian or linear)
+  flowrdm_kernel: gaussian
+
+  # FlowRDM multiplier applied to median-heuristic kernel bandwidths
+  flowrdm_bandwidth_multiplier: 0.5
+
+  # FlowRDM step size scaling the functional Wasserstein gradient target
+  flowrdm_step_size: 1.0
+
+  # FlowRDM feature representation mode (dit_text_latent or latent)
+  flowrdm_representation_mode: dit_text_latent
+
+  # FlowRDM micro-chunk size for representation feature extraction
+  flowrdm_feature_chunk: 8
+
+  # FlowRDM micro-chunk size for vector-Jacobian pull-back passes
+  flowrdm_pull_back_chunk: 4
+
+  # FlowRDM optional mapping of representation names to fixed positive kernel bandwidths
+  flowrdm_fixed_bandwidths: null
+
 # Rollout Correction config.  Fields mirror RolloutCorrectionConfig.
 # rollout_is defaults to null (off); override for IS diagnostics.
 rollout_correction:

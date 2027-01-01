@@ -46,6 +46,7 @@ from . import (
     sd3_dgpo,
     sd3_dpo,
     sd3_flow_grpo,
+    sd3_flow_rdm,
     sd3_tdm,
     wan22_dance_grpo,
 )
@@ -82,6 +83,7 @@ from .sd3_crd import *  # noqa: F401, F403
 from .sd3_dgpo import *  # noqa: F401, F403
 from .sd3_dpo import *  # noqa: F401, F403
 from .sd3_flow_grpo import *  # noqa: F401, F403
+from .sd3_flow_rdm import *  # noqa: F401, F403
 from .sd3_tdm import *  # noqa: F401, F403
 from .wan22_dance_grpo import *  # noqa: F401, F403
 
@@ -109,6 +111,7 @@ __all__ += list(sd3_awm.__all__)
 __all__ += list(sd3_dgpo.__all__)
 __all__ += list(sd3_dpo.__all__)
 __all__ += list(sd3_flow_grpo.__all__)
+__all__ += list(sd3_flow_rdm.__all__)
 __all__ += list(wan22_dance_grpo.__all__)
 __all__ += list(qwen_image_dpo.__all__)
 __all__ += list(qwen_image_dual_grpo.__all__)
