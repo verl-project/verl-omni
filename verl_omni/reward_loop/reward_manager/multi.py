@@ -26,7 +26,7 @@ from verl import DataProto
 from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase
 
 from verl_omni.protocol.rollout_media import PRIMARY_ARTIFACT, ArtifactContractError
-from verl_omni.utils.reward_score.reward_utils import get_audio
+from verl_omni.utils.reward_score.reward_utils import get_audio, validate_positive_fps
 from verl_omni.utils.reward_score.scorers.registry import load_reward_object as load_extern_object
 from verl_omni.workers.config.reward import (
     REWARD_TERM_METADATA_KEYS,
@@ -282,13 +282,14 @@ class MultiRewardManager(RewardManagerBase, ABC):
                 fps_arg = sig.parameters.get("fps")
                 if fps_arg is not None and fps_arg.default is inspect.Parameter.empty:
                     fps = filtered_kwargs["fps"]
-                    message = f"Invalid arguments for sub-reward {key!r}: fps must be finite and positive, got {fps!r}"
-                    try:
-                        numeric_fps = float(fps)
-                    except (TypeError, ValueError, OverflowError) as exc:
-                        raise ValueError(message) from exc
-                    if isinstance(fps, bool) or not math.isfinite(numeric_fps) or numeric_fps <= 0:
-                        raise ValueError(message)
+                    if not (isinstance(fps, str) and fps == "auto"):
+                        try:
+                            validate_positive_fps(fps)
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"Invalid arguments for sub-reward {key!r}: "
+                                f"fps must be finite and positive (or 'auto'): {exc}"
+                            ) from exc
             return filtered_kwargs
 
         async def run_term(sub, filtered_kwargs):
