@@ -13,7 +13,9 @@
 # limitations under the License.
 """Native audio/video scorer contracts with CPU tensors and injected models."""
 
+import array
 import importlib
+import math
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -550,3 +552,330 @@ async def test_new_audio_scorers_do_not_inherit_clap_rate_default(scorer):
             reward_model=model, solution_image=_video([0, 1]), fps=24, extra_info={"audio": torch.ones(16)}
         )
     model.infer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fps_auto_resolves_preview_fps_in_direct_scorers_with_latent_primary():
+    latent_response = torch.zeros(4, 2, 2, 2, dtype=torch.float32)
+
+    desync_frames = _video([255] * 8)
+    desync_info = {
+        "media_artifacts": {
+            "video_latent": MediaArtifact(MediaSpec("video", "latent", "CTHW"), latent_response),
+            "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=12.5), desync_frames),
+            "audio": MediaArtifact(MediaSpec("audio", "decoded", "CT", sample_rate=16000), torch.ones(1, 1600)),
+        },
+        "primary_artifact": "video_latent",
+        "preview_artifact": "video",
+    }
+    desync_logits = torch.zeros(2, 1, 21)
+    desync_logits[:, 0, 10] = 1.0
+    desync_model = SimpleNamespace(infer=AsyncMock(return_value=desync_logits))
+    desync_result = await desync.compute_score(
+        reward_model=desync_model,
+        solution_image=latent_response,
+        extra_info=desync_info,
+        fps="auto",
+    )
+    assert desync_result == {"score": pytest.approx(1.0)}
+    prepared = desync_model.infer.await_args.args[0]
+    assert int((prepared[0, :, 0, 0, 0] > -1.0).sum().item()) == 16
+
+    align_frames = _video(range(8))
+    align_info = {
+        "media_artifacts": {
+            "video_latent": MediaArtifact(MediaSpec("video", "latent", "CTHW"), latent_response),
+            "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=48.0), align_frames),
+        },
+        "primary_artifact": "video_latent",
+        "preview_artifact": "video",
+    }
+    align_model = SimpleNamespace(infer=AsyncMock(return_value=torch.tensor([[3.0, 5.0, 7.0]])))
+    align_result = await videoalign.compute_score(
+        reward_model=align_model,
+        solution_image=latent_response,
+        ground_truth="video prompt",
+        extra_info=align_info,
+        fps="auto",
+    )
+    assert math.isfinite(align_result["score"])
+    sampled_videos, _ = align_model.infer.await_args.args
+    assert sampled_videos[0][:, 0, 0, 0].tolist() == [0, 2, 5, 7]
+
+    resolved_tensor, resolved_fps = reward_utils.resolve_video_reward_tensor(latent_response, align_info, "auto")
+    assert resolved_fps == pytest.approx(48.0)
+    assert torch.equal(resolved_tensor, align_frames)
+    assert torch.equal(reward_utils.video_reward_tensor(latent_response, align_info, "auto"), align_frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_base", [{}, {"media_artifacts": None}])
+@pytest.mark.parametrize(("fallback_fps", "expected_fps"), [(16.0, 16.0), (np.array(24.0, dtype=object), 24.0)])
+async def test_fps_auto_falls_back_to_extra_info_fps_when_media_artifacts_absent(
+    extra_base: dict[str, object],
+    fallback_fps: object,
+    expected_fps: float,
+):
+    frames = _video([255] * 8)
+    tensor, resolved = reward_utils.resolve_video_reward_tensor(
+        frames,
+        {**extra_base, "fps": fallback_fps},
+        "auto",
+    )
+    assert torch.equal(tensor, frames)
+    assert resolved == pytest.approx(expected_fps)
+
+    align_model = SimpleNamespace(infer=AsyncMock(return_value=torch.zeros((1, 3))))
+    await videoalign.compute_score(
+        reward_model=align_model,
+        solution_image=frames,
+        ground_truth="prompt",
+        extra_info={**extra_base, "fps": fallback_fps},
+        fps="auto",
+    )
+    align_model.infer.assert_awaited_once()
+
+    desync_logits = torch.zeros(2, 1, 21)
+    desync_logits[:, 0, 10] = 1.0
+    desync_model = SimpleNamespace(infer=AsyncMock(return_value=desync_logits))
+    legacy_audio = {"audio": torch.ones(1, 1600), "audio_sample_rate": 16000}
+    await desync.compute_score(
+        reward_model=desync_model,
+        solution_image=frames,
+        extra_info={**extra_base, "fps": fallback_fps, **legacy_audio},
+        audio_layout="CT",
+        fps="auto",
+    )
+    expected_desync_frames = 12 if expected_fps == 16.0 else 8
+    assert int((desync_model.infer.await_args.args[0][0, :, 0, 0, 0] > -1.0).sum().item()) == expected_desync_frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scorer_mod", [desync, videoalign])
+@pytest.mark.parametrize(
+    ("extra_info", "fps"),
+    [
+        ({}, "auto"),
+        ({"media_artifacts": None}, "auto"),
+        (
+            {
+                "media_artifacts": {
+                    "image": MediaArtifact(
+                        MediaSpec("image", "decoded", "CHW"),
+                        torch.zeros(3, 4, 4, dtype=torch.uint8),
+                    )
+                },
+                "preview_artifact": "image",
+            },
+            "auto",
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "image": MediaArtifact(
+                        MediaSpec("image", "decoded", "CHW"),
+                        torch.zeros(3, 4, 4, dtype=torch.uint8),
+                    )
+                },
+                "preview_artifact": "image",
+            },
+            24.0,
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=None), _video([0, 1]))
+                },
+                "preview_artifact": "video",
+            },
+            "auto",
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=0), _video([0, 1]))
+                },
+                "preview_artifact": "video",
+            },
+            "auto",
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=-1.0), _video([0, 1]))
+                },
+                "preview_artifact": "video",
+            },
+            "auto",
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=float("nan")), _video([0, 1]))
+                },
+                "preview_artifact": "video",
+            },
+            "auto",
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=float("inf")), _video([0, 1]))
+                },
+                "preview_artifact": "video",
+            },
+            "auto",
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=True), _video([0, 1]))
+                },
+                "preview_artifact": "video",
+            },
+            "auto",
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=10**400), _video([0, 1]))
+                },
+                "preview_artifact": "video",
+            },
+            "auto",
+        ),
+        (
+            {
+                "media_artifacts": {
+                    "video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=24.0), _video([0, 1]))
+                },
+                "preview_artifact": "video",
+            },
+            16.0,
+        ),
+        ({"fps": 0}, "auto"),
+        ({"fps": -1.0}, "auto"),
+        ({"fps": float("nan")}, "auto"),
+        ({"fps": float("inf")}, "auto"),
+        ({"fps": True}, "auto"),
+        ({"fps": np.array(True, dtype=object)}, "auto"),
+        ({"media_kind": "image", "fps": 24.0}, "auto"),
+        ({"media_kind": "image", "fps": 24.0}, 24.0),
+        ({"media_artifacts": None, "media_kind": "image", "fps": 24.0}, "auto"),
+        ({"media_artifacts": None, "media_kind": "image", "fps": 24.0}, 24.0),
+        ({"media_kind": "audio", "fps": 24.0}, "auto"),
+        ({"media_kind": "audio", "fps": 24.0}, 24.0),
+        ({"media_kind": np.ma.masked_array("video", mask=True), "fps": 24.0}, "auto"),
+    ],
+)
+async def test_video_fps_contract_errors_block_inference(scorer_mod, extra_info: dict[str, object], fps: float | str):
+    frames = _video([0, 1])
+    model = SimpleNamespace(infer=AsyncMock())
+    with pytest.raises(ArtifactContractError):
+        await scorer_mod.compute_score(
+            reward_model=model,
+            solution_image=frames,
+            ground_truth="prompt",
+            extra_info=extra_info,
+            fps=fps,
+        )
+    model.infer.assert_not_awaited()
+
+
+def _make_cyclic_object_array() -> np.ndarray:
+    a = np.empty(1, dtype=object)
+    b = np.empty(1, dtype=object)
+    a[0] = b
+    b[0] = a
+    return a
+
+
+def _make_deep_object_array(leaf: object, depth: int = 150) -> np.ndarray:
+    value: object = leaf
+    for _ in range(depth):
+        arr = np.empty(1, dtype=object)
+        arr[0] = value
+        value = arr
+    return value
+
+
+_INVALID_FPS_VALUES = [
+    True,
+    False,
+    np.bool_(True),
+    np.bool_(False),
+    np.array(True),
+    np.array([True]),
+    torch.tensor(True),
+    torch.tensor([True]),
+    np.array([24.0, 25.0]),
+    np.array([]),
+    np.array(True, dtype=object),
+    np.array([True], dtype=object),
+    np.array([np.array(True, dtype=object)], dtype=object),
+    _make_cyclic_object_array(),
+    _make_deep_object_array(True, depth=150),
+    np.ma.masked_array([24.0], mask=[True]),
+    torch.tensor(24.0 + 0j),
+    torch.tensor(24.0 + 5j),
+    torch.tensor(24.0, device="meta"),
+    torch.empty((), dtype=torch.bits8),
+    torch.tensor([[24.0]]).to_sparse_csr(),
+    torch.nested.nested_tensor([[24.0]]),
+    np.array("auto"),
+    np.array(["auto"]),
+    np.array(["auto", "auto"]),
+    ["auto"],
+    b"auto",
+    b"24.0",
+    bytearray(b"24.0"),
+    memoryview(b"24.0"),
+    array.array("B", b"24.0"),
+    np.void(b"24.0"),
+    np.timedelta64(24),
+    np.array(np.timedelta64(24, "ns")),
+    np.array(np.datetime64("2026-01-01", "ns")),
+    0,
+    -1.0,
+    float("nan"),
+    float("inf"),
+]
+
+
+def test_deep_fps_conflict_and_clap_none_media_artifacts_raise_contract_error():
+    frames = _video([0, 1, 2, 3])
+    deep_24 = _make_deep_object_array(24.0, depth=150)
+    extra = {
+        "media_artifacts": {
+            "preview_video": MediaArtifact(MediaSpec("video", "decoded", "TCHW", fps=16.0), frames),
+        },
+        "preview_artifact": "preview_video",
+    }
+    with pytest.raises(ArtifactContractError, match="Video reward FPS=24.0 conflicts with preview FPS=16.0"):
+        reward_utils.resolve_video_reward_tensor(frames, extra, deep_24)
+    with pytest.raises(ArtifactContractError, match="CLAP decoded audio is absent"):
+        clap._get_audio({"media_artifacts": None})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_fps", _INVALID_FPS_VALUES)
+async def test_fps_validation_rejects_bools_arrays_and_non_string_auto(bad_fps: object):
+    frames = _video([0, 1, 2, 3])
+    with pytest.raises(ValueError, match="fps must be finite and positive"):
+        reward_utils.validate_positive_fps(bad_fps)
+    with pytest.raises(ValueError, match="fps must be finite and positive"):
+        reward_utils.resolve_video_reward_tensor(frames, {"fps": 24.0}, bad_fps)
+    with pytest.raises(ArtifactContractError, match="fps='auto'"):
+        reward_utils.resolve_video_reward_tensor(frames, {"fps": bad_fps}, "auto")
+
+    for scorer_mod in (desync, videoalign):
+        model = SimpleNamespace(infer=AsyncMock())
+        with pytest.raises(ValueError, match="fps must be finite and positive"):
+            await scorer_mod.compute_score(
+                reward_model=model,
+                solution_image=frames,
+                ground_truth="prompt",
+                extra_info={"fps": 24.0},
+                fps=bad_fps,
+            )
+        model.infer.assert_not_awaited()
