@@ -22,6 +22,12 @@ from verl import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 
 from verl_omni.trainer.config.algorithm import OLD_POLICY_DECAY_SCHEDULES
+from verl_omni.utils.reward_score.reward_utils import (
+    is_scalar_reward_number,
+    reduce_ar_trace_values,
+    reward_extra_default_value,
+    to_reward_extra_column,
+)
 
 # ``rollout_media`` artifact field names, spelled literally to keep this core
 # trainer module free of the pipeline package's import graph.
@@ -66,6 +72,134 @@ def extract_reward(batch: DataProto) -> tuple[torch.Tensor, dict[str, np.ndarray
     """Read the score tensor and the per-example fields declared by the reward worker."""
     keys = batch.meta_info.get("reward_extra_keys", [])
     return batch.batch["rm_scores"], {key: batch.non_tensor_batch[key] for key in keys}
+
+
+def extend_aligned_reward_extra_infos(
+    reward_extra_infos_dict: dict[str, list],
+    reward_extra_info: dict,
+    *,
+    num_rows: int,
+) -> None:
+    prior_rows = max(0, len(reward_extra_infos_dict.get("reward", [])) - num_rows)
+    present: set[str] = set()
+    for key, values in reward_extra_info.items():
+        column = values.tolist() if isinstance(values, np.ndarray) else values
+        if not isinstance(column, list):
+            column = [column]
+        default_val = reward_extra_default_value(key)
+        if default_val is not None:
+            column = [default_val if value is None else value for value in column]
+        if key not in reward_extra_infos_dict:
+            reward_extra_infos_dict[key] = [default_val] * prior_rows
+        reward_extra_infos_dict[key].extend(column)
+        present.add(key)
+    for key in reward_extra_infos_dict:
+        if key == "reward" or key in present:
+            continue
+        default_val = reward_extra_default_value(key)
+        reward_extra_infos_dict[key].extend([default_val] * num_rows)
+
+
+def _resolve_ar_primary_scores(batch_reward: DataProto, *, detach_from_diffusion: bool) -> tuple[str, np.ndarray]:
+    reward_key = "reward/ar" if detach_from_diffusion else "reward/combined"
+    if not detach_from_diffusion and reward_key not in batch_reward.non_tensor_batch:
+        raise AssertionError("AR reward needs reward/ar, or reward/combined when no separate AR term is configured")
+    if reward_key not in batch_reward.non_tensor_batch:
+        return reward_key, np.full(len(batch_reward), None, dtype=object)
+    scores = (
+        batch_reward.non_tensor_batch.pop(reward_key)
+        if detach_from_diffusion
+        else batch_reward.non_tensor_batch[reward_key]
+    )
+    return reward_key, scores
+
+
+def _reduce_ar_primary_scores(
+    reward_scores: np.ndarray,
+    *,
+    num_traces: int,
+    avg_size: int,
+) -> list[float | None]:
+    flat = reward_scores.tolist()
+    trace_means: list[float | None] = []
+    for trace_idx in range(num_traces):
+        chunk = flat[trace_idx * avg_size : (trace_idx + 1) * avg_size]
+        observed: list[float] = []
+        for value in chunk:
+            if value is None:
+                continue
+            if not is_scalar_reward_number(value):
+                raise TypeError(f"AR reward value must be numeric or None, got {value!r}.")
+            observed.append(float(value))
+        trace_means.append(float(sum(observed) / len(observed)) if observed else None)
+    return trace_means
+
+
+def _reduce_ar_extra_column(
+    values: np.ndarray,
+    *,
+    key: str,
+    num_traces: int,
+    avg_size: int,
+) -> np.ndarray:
+    expected = num_traces * avg_size
+    if values.ndim == 1 and values.shape[0] == expected:
+        flat_values = values.tolist()
+    elif values.ndim > 1 and values.shape[0] == expected and values.size == expected:
+        flat_values = values.reshape(-1).tolist()
+    else:
+        return values[::avg_size]
+    trace_values = [
+        reduce_ar_trace_values(flat_values[trace_idx * avg_size : (trace_idx + 1) * avg_size], key=key)
+        for trace_idx in range(num_traces)
+    ]
+    return to_reward_extra_column(trace_values)
+
+
+def extract_ar_reward_tensor(batch_reward: DataProto, ar_batch: DataProto, avg_size: int) -> None:
+    if "rm_scores" in ar_batch.batch.keys():
+        return
+    detach_from_diffusion = (
+        "reward/ar" in batch_reward.non_tensor_batch or "reward/ar/applicable" in batch_reward.non_tensor_batch
+    )
+    reward_key, reward_scores = _resolve_ar_primary_scores(batch_reward, detach_from_diffusion=detach_from_diffusion)
+
+    num_rewards = ar_batch.batch["responses"].shape[0]
+    if reward_scores.ndim != 1 or num_rewards * avg_size != reward_scores.shape[0]:
+        raise AssertionError(
+            f"reward_scores shape: {reward_scores.shape}, num_rewards: {num_rewards}, avg_size: {avg_size}"
+        )
+
+    trace_means = _reduce_ar_primary_scores(reward_scores, num_traces=num_rewards, avg_size=avg_size)
+    ar_batch.batch["rm_scores"] = torch.tensor(
+        [[0.0 if value is None else value] for value in trace_means], dtype=torch.float32
+    )
+    ar_batch.non_tensor_batch[reward_key] = to_reward_extra_column(trace_means)
+
+    reward_extra_keys = list(batch_reward.meta_info.get("reward_extra_keys") or [])
+    if detach_from_diffusion and reward_key in reward_extra_keys:
+        reward_extra_keys.remove(reward_key)
+        batch_reward.meta_info["reward_extra_keys"] = reward_extra_keys
+
+    ar_reward_extra_keys = [reward_key]
+    sub_prefix = f"{reward_key}/" if detach_from_diffusion else "reward/"
+    for key in list(reward_extra_keys):
+        if key == reward_key or not key.startswith(sub_prefix):
+            continue
+        sub_scores = (
+            batch_reward.non_tensor_batch.pop(key) if detach_from_diffusion else batch_reward.non_tensor_batch[key]
+        )
+        if detach_from_diffusion:
+            reward_extra_keys.remove(key)
+            batch_reward.meta_info["reward_extra_keys"] = reward_extra_keys
+        ar_batch.non_tensor_batch[key] = _reduce_ar_extra_column(
+            sub_scores,
+            key=key,
+            num_traces=num_rewards,
+            avg_size=avg_size,
+        )
+        ar_reward_extra_keys.append(key)
+    ar_batch.meta_info["reward_extra_keys"] = ar_reward_extra_keys
 
 
 def _to_diffusion_worker_tensordict(batch: DataProto):

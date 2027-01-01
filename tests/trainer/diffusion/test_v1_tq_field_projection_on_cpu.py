@@ -473,6 +473,8 @@ def test_metrics_fetches_only_metric_fields_and_preserves_outputs(monkeypatch, c
     }
     if policy_gradient:
         expected_fields.update({"advantages", "returns"})
+    else:
+        expected_fields.add("reward_valid_mask")
     assert selected == expected_fields
     assert captured["pad_token_id"] == 7
     assert metrics["critic/rewards/mean"] == pytest.approx(2.0)

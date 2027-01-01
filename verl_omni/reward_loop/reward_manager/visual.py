@@ -115,7 +115,7 @@ def _sampling_params_from_rollout(rollout_config) -> dict:
 
 
 def _validate_visual_response(response_visual, config, *, is_validate: bool, extra_info=None) -> None:
-    if extra_info is not None and "media_artifacts" in extra_info:
+    if extra_info is not None and extra_info.get("media_artifacts") is not None:
         artifacts = extra_info["media_artifacts"]
         primary = extra_info.get(PRIMARY_ARTIFACT)
         if primary not in artifacts:

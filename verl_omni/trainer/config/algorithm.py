@@ -20,8 +20,11 @@ from typing import Optional
 from verl.base_config import BaseConfig
 from verl.trainer.config.algorithm import AlgoConfig, RolloutCorrectionConfig
 
+from verl_omni.utils.misc.config import VALID_ROUTING_WEIGHT_NORMS, check_routing_weight_norm
+
 __all__ = [
     "OLD_POLICY_DECAY_SCHEDULES",
+    "VALID_ROUTING_WEIGHT_NORMS",
     "DeterminismConfig",
     "DiffusionAlgoConfig",
     "OmniAlgoConfig",
@@ -59,6 +62,7 @@ class DiffusionAlgoConfig(BaseConfig):
     train_timestep_range: Optional[list[int]] = None
     train_timestep_count: Optional[int] = None
     adv_mode: str = "continuous"
+    routing_weight_norm: str = "none"
     art_pairwise_reward: bool = False
     art_exclude_final_step: bool = True
     art_split_groups_across_updates: bool = True
@@ -80,6 +84,7 @@ class DiffusionAlgoConfig(BaseConfig):
         valid_adv_modes = {"continuous", "positive_only", "negative_only", "one_only", "binary"}
         if self.adv_mode not in valid_adv_modes:
             raise ValueError(f"Invalid adv_mode: {self.adv_mode}. Must be one of {sorted(valid_adv_modes)}")
+        check_routing_weight_norm(self.routing_weight_norm)
         if self.old_policy_decay_schedule not in OLD_POLICY_DECAY_SCHEDULES:
             raise ValueError(
                 f"Invalid old_policy_decay_schedule: {self.old_policy_decay_schedule}. "

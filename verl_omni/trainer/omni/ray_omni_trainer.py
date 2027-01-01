@@ -56,7 +56,7 @@ from verl_omni.trainer.omni.trainer_base import OmniPPOTrainer
 from verl_omni.trainer.utils.checkpoint import NoOpCheckpointManager
 from verl_omni.utils.dataset.offline_mllm_dpo_dataset import get_batch_modality
 from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
-from verl_omni.utils.misc.config import resolve_lora_config
+from verl_omni.utils.misc.config import resolve_lora_config, validate_routing_weight_norm
 from verl_omni.utils.misc.metrics_utils import GroupedMetricMean
 from verl_omni.workers.config import OmniModelConfig
 
@@ -117,6 +117,7 @@ class OmniDirectPreferenceRayTrainer:
         val_sampler: Optional[Sampler] = None,
         device_name=None,
     ):
+        validate_routing_weight_norm(config, loss_supports_norm=False)
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config

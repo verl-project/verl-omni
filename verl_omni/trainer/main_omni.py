@@ -55,6 +55,7 @@ from verl_omni.utils.distributed.determinism import (
 from verl_omni.utils.logger.rl_insight import enable_rl_insight
 from verl_omni.utils.misc.config import (
     resolve_lora_config,
+    validate_routing_weight_norm,
 )
 from verl_omni.utils.misc.config import (
     validate_config as validate_omni_config,
@@ -405,6 +406,7 @@ def run_omni(config: DictConfig, task_runner_class: Any = None) -> None:
     """Initialize Ray and run distributed Omni training."""
     config = normalize_reward_config(config)
     OmegaConf.resolve(config)
+    validate_routing_weight_norm(config, loss_supports_norm=False)
     warn_deprecated_reward_config(config)
     if named_streaming_enabled(config):
         raise ValueError(

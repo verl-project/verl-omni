@@ -93,7 +93,7 @@ from verl_omni.trainer.utils.training_watchdog import (
 from verl_omni.utils.agentic.image_gen_rollout_parse import last_user_prompt
 from verl_omni.utils.distributed.net_utils import worker_group_port_ranges
 from verl_omni.utils.logger.tracking import ValidationAudio, export_validation_audio, log_validation_audio
-from verl_omni.utils.misc.config import resolve_lora_config
+from verl_omni.utils.misc.config import resolve_lora_config, validate_routing_weight_norm
 from verl_omni.workers.config.omni.distillation import is_self_distillation_enabled
 from verl_omni.workers.rollout.replica import OmniLLMServerManager as LLMServerManager
 
@@ -229,6 +229,7 @@ class OmniPPOTrainer(ProfileWindowMixin, PPOTrainer):
     _validation_audio: dict[str, ValidationAudio | None] | None = None
 
     def __init__(self, config: Any) -> None:
+        validate_routing_weight_norm(config, loss_supports_norm=False)
         super().__init__(config)
         self._training_watchdog = build_training_watchdog(config)
         self._init_profile_state()

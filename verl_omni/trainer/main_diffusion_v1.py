@@ -43,6 +43,7 @@ from verl_omni.utils.misc.config import (
     export_full_determinism_env,
     validate_composite_v1_config,
     validate_config,
+    validate_routing_weight_norm,
 )
 from verl_omni.workers.config.reward import (
     get_reward_model_entries,
@@ -70,6 +71,7 @@ def run_diffusion_v1(config, task_runner_class=None) -> None:
     """
     config = normalize_reward_config(config)
     OmegaConf.resolve(config)
+    validate_routing_weight_norm(config)
     prepare_determinism(config)
     warn_deprecated_reward_config(config)
     if named_streaming_enabled(config):

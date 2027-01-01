@@ -45,6 +45,7 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
     DiffusionAgentLoopOutput,
     DiffusionAgentLoopWorker,
     _InternalDiffusionAgentLoopOutput,
+    align_reward_extra_chunks,
 )
 from verl_omni.agent_loop.utils import (
     derive_validation_seed,
@@ -53,6 +54,7 @@ from verl_omni.agent_loop.utils import (
     per_rollout_seeds_or_entropy,
 )
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
+from verl_omni.utils.reward_score.reward_utils import build_reward_extra_batch, reduce_ar_trace_values
 
 AR_REWARD_KEY = "reward/ar"
 COMBINED_REWARD_KEY = "reward/combined"
@@ -403,64 +405,49 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
         ar_internal: _InternalARAgentLoopOutput,
         diffusion_internals: list[_InternalDiffusionAgentLoopOutput],
     ) -> None:
-        """Populate AR ``rm_scores`` from diffusion reward extras.
-
-        A dedicated ``reward/ar`` term is averaged and removed from the diffusion metrics.
-        Mirrors ``CompositePolicyGradientRayTrainer._extract_ar_reward_tensor`` for one AR row.
-
-        Without ``reward/ar``, the AR score is the mean of ``reward/combined`` and the per-sample
-        diffusion metrics stay in place.
-        """
         if output.ar_reward_score is not None or self.reward_loop_worker_handles is None or not diffusion_internals:
             return
 
         reward_extra_infos = [item.extra_fields.get("reward_extra_info", {}) for item in diffusion_internals]
-        detach_from_diffusion = all(AR_REWARD_KEY in info for info in reward_extra_infos)
+        detach_from_diffusion = any(
+            AR_REWARD_KEY in info or f"{AR_REWARD_KEY}/applicable" in info for info in reward_extra_infos
+        )
         reward_key = AR_REWARD_KEY if detach_from_diffusion else COMBINED_REWARD_KEY
-        if not all(reward_key in info for info in reward_extra_infos):
+        if not detach_from_diffusion and not any(reward_key in info for info in reward_extra_infos):
             raise AssertionError("AR reward needs reward/ar, or reward/combined when no separate AR term is configured")
 
-        avg_size = len(diffusion_internals)
-        per_image_scores = np.array([float(info[reward_key]) for info in reward_extra_infos], dtype=np.float32)
-        ar_reward_score = float(per_image_scores.mean())
+        reduced_primary = reduce_ar_trace_values([info.get(reward_key) for info in reward_extra_infos])
+        ar_reward_score = 0.0 if reduced_primary is None else float(reduced_primary)
         output.ar_reward_score = ar_reward_score
         ar_internal.ar_reward_score = ar_reward_score
 
-        ar_reward_extra_info: dict[str, Any] = {
-            AR_REWARD_KEY: ar_reward_score
-        }  # keep using "ar" as key for ar reward metrics display
-        sub_prefix = AR_REWARD_KEY if detach_from_diffusion else "reward/"
+        ar_reward_extra_info: dict[str, Any] = {}
+        if reduced_primary is not None:
+            ar_reward_extra_info[AR_REWARD_KEY] = ar_reward_score
+        sub_prefix = f"{AR_REWARD_KEY}/" if detach_from_diffusion else "reward/"
 
-        # extract shared keys from all reward_extra_infos,
-        # some images may have reward/<name>/errors while others don't.
-        shared_keys = [key for key in reward_extra_infos[0] if all(key in info for info in reward_extra_infos)]
-        for key in shared_keys:
+        all_keys = list(dict.fromkeys(key for info in reward_extra_infos for key in info))
+        for key in all_keys:
             if key == reward_key or not key.startswith(sub_prefix):
                 continue
-            sub_scores = np.array([info[key] for info in reward_extra_infos], dtype=object)
-            if sub_scores.ndim == 1:
-                sub_scores = sub_scores.reshape(-1, 1)
-            first_val = sub_scores.flat[0]
-            is_number = isinstance(first_val, np.number) or isinstance(first_val, (int | float))
-            if is_number:
-                numeric = np.array([info[key] for info in reward_extra_infos], dtype=np.float32)
-                if numeric.ndim == 1:
-                    numeric = numeric.reshape(-1, 1)
-                sub_reward = numeric.reshape(1, avg_size, numeric.shape[1]).mean(axis=1)[0]
-                ar_reward_extra_info[key] = sub_reward[0].item()
-            else:
-                ar_reward_extra_info[key] = sub_scores.reshape(-1)[0]
+            reduced = reduce_ar_trace_values([info.get(key) for info in reward_extra_infos], key=key)
+            if reduced is not None:
+                ar_reward_extra_info[key] = reduced
 
-        ar_internal.extra_fields["reward_extra_info"] = dict(ar_reward_extra_info)
+        ar_internal.extra_fields["reward_extra_info"] = ar_reward_extra_info
 
-        if not detach_from_diffusion:
-            return
+        if detach_from_diffusion:
+            self._detach_ar_reward_keys(diffusion_internals)
+
+    @staticmethod
+    def _detach_ar_reward_keys(diffusion_internals: list[_InternalDiffusionAgentLoopOutput]) -> None:
+        prefix = f"{AR_REWARD_KEY}/"
         for diffusion_internal in diffusion_internals:
             reward_extra_info = diffusion_internal.extra_fields.get("reward_extra_info")
             if not reward_extra_info:
                 continue
             for key in list(reward_extra_info.keys()):
-                if AR_REWARD_KEY in key:
+                if key == AR_REWARD_KEY or key.startswith(prefix):
                     del reward_extra_info[key]
 
     def _postprocess_ar(
@@ -502,9 +489,8 @@ class CompositeAgentLoopWorker(DiffusionAgentLoopWorker):
             non_tensor_batch.update(input_non_tensor_batch)
 
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
-        reward_extra_keys = sorted(set.intersection(*(set(info) for info in reward_extra_infos)))
-        for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+        reward_extra_keys, reward_extra_columns = build_reward_extra_batch(reward_extra_infos, sorted_keys=True)
+        non_tensor_batch.update(reward_extra_columns)
 
         text_encoder_responses = np.empty(len(inputs), dtype=object)
         text_encoder_responses[:] = [input.extra_fields.get("text_encoder_responses") for input in inputs]
@@ -552,8 +538,8 @@ class CompositeAgentLoopManager(AgentLoopManager):
         )
 
         # concatenate outputs
-        ar_outputs = [output[0] for output in outputs]
-        diffusion_outputs = [output[1] for output in outputs]
+        ar_outputs = align_reward_extra_chunks([output[0] for output in outputs])
+        diffusion_outputs = align_reward_extra_chunks([output[1] for output in outputs])
 
         ar_batch = DataProto.concat(ar_outputs)
         diffusion_batch = DataProto.concat(diffusion_outputs)
