@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-TOOL_ROOT = Path(__file__).resolve().parents[2] / "tools" / "magi2_phase0"
+TOOL_ROOT = Path(__file__).resolve().parents[2] / "tools" / "media_validation"
 SOURCE = Path("source.mp4")
 CANDIDATE = Path("candidate.mp4")
 

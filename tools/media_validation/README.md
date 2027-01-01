@@ -9,8 +9,8 @@ Use Python 3.10 or later and matching FFmpeg and ffprobe builds. FFmpeg needs `l
 From the repository root, use an existing output directory and a new filename.
 
 ```sh
-python3 tools/magi2_phase0/stage3_phase0.py input-720p.mp4 output-1080p.mp4
-python3 tools/magi2_phase0/stage3_phase0.py input-720p.mp4 candidate-1080p.mp4 --verify-only
+python3 tools/media_validation/stage3_phase0.py input-720p.mp4 output-1080p.mp4
+python3 tools/media_validation/stage3_phase0.py input-720p.mp4 candidate-1080p.mp4 --verify-only
 ```
 
 The recipe checks dimensions, frame count, frame timestamps, AAC packet identity, decoded stereo PCM, and the audio/video start and end offsets. Both commands verify the raw AAC timing as well as playback with the edit list applied. The audio and video clocks must support a combined timing tolerance of at most 1 ms. The video track uses an integer timescale, and remuxing derives the MP4 movie timescale from the input AAC sample rate.
@@ -24,7 +24,7 @@ When FFmpeg presents a shortened raw AAC tail as a longer packet and the source 
 ## Run the synthetic checks
 
 ```sh
-tool=tools/magi2_phase0
+tool=tools/media_validation
 work="$(mktemp -d)"
 bash "$tool/smoke.sh" "$work/smoke"
 ```
