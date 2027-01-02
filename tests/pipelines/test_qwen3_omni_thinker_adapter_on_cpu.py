@@ -114,6 +114,27 @@ def test_configure_model_enables_ascend_fusions_only_when_requested(monkeypatch,
     assert enable_text_fusions.call_args_list == ([call()] if enabled else [])
 
 
+@pytest.mark.parametrize("freeze_vision", [True, False])
+@pytest.mark.parametrize("freeze_audio", [True, False])
+def test_configure_model_freezes_only_requested_encoder_towers(freeze_vision, freeze_audio):
+    thinker = nn.Module()
+    thinker.visual = nn.Linear(2, 2)
+    thinker.audio_tower = nn.Linear(2, 2)
+    thinker.model = nn.Linear(2, 2)
+    thinker.get_input_embeddings = Mock()
+    thinker.set_input_embeddings = Mock()
+    config = SimpleNamespace(
+        override_config={"freeze_vision_tower": freeze_vision, "freeze_audio_tower": freeze_audio},
+        true_on_policy=False,
+    )
+
+    module = Qwen3OmniThinkerAdapter.configure_model(SimpleNamespace(thinker=thinker), config)
+
+    assert all(param.requires_grad == (not freeze_vision) for param in module.thinker.visual.parameters())
+    assert all(param.requires_grad == (not freeze_audio) for param in module.thinker.audio_tower.parameters())
+    assert all(param.requires_grad for param in module.thinker.model.parameters())
+
+
 def test_prepare_megatron_config_rejects_ascend_grouped_mm():
     model_config = SimpleNamespace(override_config={"experts_implementation": "ascend_grouped_mm"})
 

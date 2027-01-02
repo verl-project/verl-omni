@@ -1,0 +1,102 @@
+# @package _global_
+# Shared task settings for the Qwen3-Omni AVQA GSPO presets.
+
+data:
+  seed: 42
+  train_batch_size: 18
+  max_prompt_length: 4096
+  max_response_length: 2048
+  filter_overlong_prompts: true
+  filter_overlong_prompts_workers: 4
+  dataloader_num_workers: 0
+  custom_cls:
+    path: pkg://verl_omni.utils.dataset.omni_rl_datasets
+    name: QwenOmniRLHFDataset
+  mm_processor_kwargs:
+    sampling_rate: 16000
+
+actor_rollout_ref:
+  hybrid_engine: false
+  model:
+    model_type: omni_model
+    model_stage: thinker
+    use_remove_padding: false
+  actor:
+    ppo_mini_batch_size: ${data.train_batch_size}
+    ppo_micro_batch_size_per_gpu: 2
+    ppo_epochs: 1
+    use_dynamic_bsz: false
+    use_kl_loss: false
+    loss_agg_mode: seq-mean-token-mean
+    clip_ratio_low: 0.0003
+    clip_ratio_high: 0.0004
+    clip_ratio_c: 10.0
+    policy_loss:
+      loss_mode: gspo
+    optim:
+      lr: 1.0e-6
+      weight_decay: 0.1
+  rollout:
+    name: vllm_omni
+    mode: async
+    nnodes: 1
+    n_gpus_per_node: 4
+    tensor_model_parallel_size: 2
+    data_parallel_size: 1
+    n: 8
+    seed: ${data.seed}
+    temperature: 1.0
+    top_p: 1.0
+    load_format: safetensors
+    gpu_memory_utilization: 0.4
+    max_num_seqs: 16
+    enable_prefix_caching: false
+    calculate_log_probs: true
+    logprobs_mode: raw_logprobs
+    log_prob_use_dynamic_bsz: false
+    checkpoint_engine:
+      backend: nccl
+      update_weights_bucket_megabytes: 256
+    engine_kwargs:
+      vllm_omni:
+        output_mode: ar
+        pipeline_name: qwen3_omni_moe
+        pipeline_mode: thinker_only
+        limit_mm_per_prompt:
+          image: 1
+          video: 0
+          audio: 1
+
+algorithm:
+  adv_estimator: grpo
+  norm_adv_by_std_in_grpo: true
+  use_kl_in_reward: false
+  rollout_correction:
+    bypass_mode: false
+
+reward:
+  reward_manager:
+    source: register
+    name: naive
+  custom_reward_function:
+    path: verl_omni/utils/reward_score/choice_reward.py
+
+trainer:
+  nnodes: 1
+  n_gpus_per_node: 4
+  project_name: qwen3_omni_avqa
+  val_before_train: true
+  resume_mode: disable
+  save_freq: -1
+  logger: [console, tensorboard]
+  v1:
+    trainer_mode: omni_separate_async
+    separate_async:
+      parameter_sync_step: 1
+      num_warmup_batches: 0
+      hybrid_rollout:
+        enable_switch: false
+    sampler:
+      max_off_policy_threshold: 1
+      max_off_policy_strategy: drop
+      sync_refill_failed_groups: false
