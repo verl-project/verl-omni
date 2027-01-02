@@ -226,7 +226,7 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 | FlowGRPO I2V LoRA — Edge 4B (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
 | FlowGRPO T2I LoRA — Nano 16B (`1024×1024` PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_nano_t2i_pickscore_lora_v1.sh` | 4×GPU (`FSDP_SIZE=1` on B200; `FSDP_SIZE=4` on 80 GB) |
 | FlowGRPO I2V LoRA — Nano 16B (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_nano_i2v_videoalign_lora_v1.sh` | 4×GPU (`FSDP_SIZE=1` on B200; `FSDP_SIZE=4` + offload on 80 GB) |
-| FlowGRPO T2I LoRA — Super 64B (`1024×1024` PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_super_t2i_pickscore_lora_v1.sh` | 4×B200 (`TP=2, FSDP=4`; `TP=4` + offload on 4–8× 80 GB) |
+| FlowGRPO T2I LoRA — Super 64B (`1024×1024` PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_super_t2i_pickscore_lora_v1.sh` | 4×B200 (`TP=2, FSDP=4`; `TP=4` + offload on 4 or 8× 80 GB) |
 | FlowGRPO I2V LoRA — Super 64B (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_super_i2v_videoalign_lora_v1.sh` | 4×B200 (`TP=2, FSDP=4`; `TP=4` for 720p / 80 GB offload) |
 
 See [Examples - Cosmos3 FlowGRPO training](../examples/cosmos3/flowgrpo_trainer_cosmos3.md) for data preparation, checkpoint license notes, B200 convergence plots, and H100 parity notes.

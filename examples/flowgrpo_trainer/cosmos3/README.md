@@ -156,9 +156,10 @@ MODEL_PATH=/path/to/Cosmos3-Super \
 ```
 
 For `nvidia/Cosmos3-Super-Text2Image`, override
-`MODEL_PATH=/path/to/Cosmos3-Super-Text2Image GUIDANCE_SCALE=4.0`. On 4-8x
+`MODEL_PATH=/path/to/Cosmos3-Super-Text2Image GUIDANCE_SCALE=4.0`. On 4 or 8x
 80 GB GPUs, pass `ROLLOUT_TP=4 ENABLE_GRADIENT_CHECKPOINTING=True
-PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True`.
+PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True` (and `NUM_GPUS=8` on 8-GPU nodes,
+since `NUM_GPUS` defaults to 4).
 
 ### Cosmos3-Super (64B) First-Frame I2V with VideoAlign (`Super` & `Super-Image2Video`)
 
