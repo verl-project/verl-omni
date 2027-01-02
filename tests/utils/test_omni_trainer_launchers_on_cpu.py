@@ -80,6 +80,8 @@ def launcher_inputs(launcher_root):
         "data/train.parquet",
         "data/validation.parquet",
         "data/speaker.json",
+        "train.parquet",
+        "val.parquet",
     ):
         (root / path).touch()
 
