@@ -1,6 +1,6 @@
 # Testing Guide
 
-Last updated: 12/30/2026.
+Last updated: 12/31/2026.
 
 This guide explains the test hierarchy for `verl_omni`, starting with L1 CPU tests and leaving room for higher layers such as L2 GPU smoke tests.
 
@@ -56,7 +56,7 @@ Use L1 for lightweight coverage of:
 
 Do not use L1 for GPU kernels, Ray clusters, rollout engines, real checkpoints, or full trainer smoke scripts. Put those in L2 or above. Only two L1 files use local Ray workers. One checks reward actor cancellation and restart. The other checks how the V1 actor mesh distributes batch shards. They run in one step on two `--dist loadfile` workers, so each file keeps a fresh process.
 
-No test is skipped in CI. Any `skipif`, `importorskip`, `pytest.skip` or `xfail` in the unit job fails it via `tests/special_sanity/check_test_budget.py`, which enforces a skip ceiling of zero. A test that needs an optional dependency gets that dependency declared in `pyproject.toml` and installed by the workflow; a test that cannot run on CPU belongs to the GPU or NPU tier, not behind a skip guard. Tests that need a stack only the GPU image ships (boogu-image) live beside the CPU tests without the `*_on_cpu` suffix and run in the GPU component lane (`run_gpu_smoke_core.sh` test 11). Megatron-gated tests are not in the suite until a CI tier installs Megatron-Core.
+No test is skipped in CI. Any `skipif`, `importorskip`, `pytest.skip` or `xfail` in the unit job fails it via `tests/special_sanity/check_test_budget.py`, which enforces a skip ceiling of zero; the `VO013` AST rule rejects those markers in `tests/` at lint time, so a GPU test asserts its precondition in an autouse fixture instead. A test that needs an optional dependency gets that dependency declared in `pyproject.toml` and installed by the workflow; a test that cannot run on CPU belongs to the GPU or NPU tier, not behind a skip guard. Tests that need a stack only the GPU image ships (boogu-image) live beside the CPU tests without the `*_on_cpu` suffix and run in the GPU component lane (`run_gpu_smoke_core.sh` test 11). Megatron-gated tests are not in the suite until a CI tier installs Megatron-Core.
 
 ### File Naming
 

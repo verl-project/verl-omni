@@ -14,6 +14,7 @@
 """CPU tests for the MiniCPM-o 4.5 duplex rollout adapter."""
 
 import pytest
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import policy
 
 from tests.pipelines._minicpm_duplex_fixtures import REF_SAMPLES, FakeStreamingProcessor, layout, trajectory
 from verl_omni.pipelines.minicpm.duplex_layout import MiniCPMODuplexLayout
@@ -150,10 +151,6 @@ def test_session_config_passes_the_instructions_to_the_session(instructions):
     # Rollout/replay parity: the plugin builds the system prompt from the session
     # instructions exactly as the replay's context layout does, so the loop's
     # parity guard (a row's instructions must reach the session config) holds.
-    policy = pytest.importorskip(
-        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy",
-        reason="the engine's MiniCPM-o 4.5 duplex policy module is not importable",
-    )
     config = MiniCPMODuplexRolloutAdapter.duplex_session_config(None, instructions=instructions)
     replay_text = layout().context_layout(instructions, ref_audio_rows=60).instructions
     assert policy.MiniCPMO45DuplexPolicy.session_context_texts(config["instructions"], True) == (
