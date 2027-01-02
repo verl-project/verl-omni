@@ -32,7 +32,7 @@ _BUILDER_PATH = Path(__file__).resolve().parents[2] / "tests/special_e2e/build_m
 def _remote_code_dir() -> str:
     """The checkpoint's remote code: a local directory, the HF cache, or a code-only download."""
     builder = runpy.run_path(str(_BUILDER_PATH))
-    return builder["_source_dir"](builder["DEFAULT_SOURCE_MODEL"])
+    return builder["_source_dir"](builder["DEFAULT_SOURCE_MODEL"], list(builder["_SOURCE_FILES"]))
 
 
 @pytest.fixture(autouse=True)

@@ -35,6 +35,7 @@ start/install_mlu.md
 start/models.md
 start/flowgrpo_quickstart.md
 start/diffusion_v1.md
+start/omni_v1.md
 start/multi_node_training.md
 start/model_merger.md
 start/metrics.md
@@ -137,6 +138,7 @@ examples/boogu_image/diffusionnft_trainer_boogu_image.md
 examples/cosmos3/flowgrpo_trainer_cosmos3.md
 examples/bagel/flowgrpo_trainer_bagel.md
 examples/gspo_trainer.md
+examples/fish_realtime1/grpo_trainer_fish_realtime1.md
 examples/qwen3_omni/gspo_trainer_qwen3_omni.md
 examples/dapo_trainer.md
 examples/stage_skip.md

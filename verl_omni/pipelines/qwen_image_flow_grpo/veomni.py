@@ -29,5 +29,5 @@ def configure_lora_queries(transformer: torch.nn.Module) -> None:
     for block in transformer.transformer_blocks:
         query = block.attn.to_q
         if type(query) is LoraLinear and not hasattr(query, "weight"):
-            # VeOmni 0.1.14 reads to_q.weight.dtype. Keep the injected parameters and their checkpoint keys.
+            # VeOmni reads to_q.weight.dtype. Keep the injected parameters and their checkpoint keys.
             query.__class__ = _QwenImageLoraQuery

@@ -55,5 +55,12 @@ run_test 7 "Qwen3-Omni Thinker GSPO LoRA + on-policy distillation e2e (V1)" \
 run_test 8 "MiniCPM-o 4.5 talker OPD recipe LoRA e2e (collocated sync, V1, packed actor)" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS=2 \
     bash tests/special_e2e/run_talker_opd_minicpmo_lora_smoke.sh "${omni_trainer_args[@]}"
+# MiniCPM-o 4.5 streaming duplex GRPO, collocated sync: the real recipe for two
+# steps on a tiny random checkpoint (bundled reference clip included) over
+# synthetic tone-burst episodes; asserts the step, reward, advantage, KL and
+# weight-sync columns on the train log.
+run_test 9 "MiniCPM-o 4.5 duplex GRPO e2e (2 steps, tiny random)" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS=2 \
+    bash tests/special_e2e/run_minicpmo_duplex_grpo_smoke.sh "${omni_trainer_args[@]}"
 
 gpu_smoke_summary

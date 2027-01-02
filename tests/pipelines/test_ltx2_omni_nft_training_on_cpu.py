@@ -99,6 +99,7 @@ def _register_adapter(monkeypatch):
         external_lib=None,
         enable_gradient_checkpointing=True,
         lora_rank=0,
+        condition_row_fields=[],
     )
 
 

@@ -25,6 +25,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl_omni.workers.config import DiffusionModelConfig
 
 if TYPE_CHECKING:
+    from verl_omni.tools.fsdp2_shard_loading import FSDP2LoadPlan
     from verl_omni.utils.duplex.replay_payload import DuplexReplay
     from verl_omni.utils.duplex.trajectory import DuplexTrajectory
     from verl_omni.workers.config import OmniModelConfig
@@ -191,6 +192,16 @@ class DiffusionModelBase(ABC):
 
         Return ``None`` to use the default ``AutoModel`` path.
         Override this for models that diffusers cannot load.
+        """
+        return None
+
+    @classmethod
+    def fsdp2_load_plan(cls, model_config: DiffusionModelConfig) -> Optional["FSDP2LoadPlan"]:
+        """Opt into checkpoint loading after FSDP2 has sharded the meta model.
+
+        Return a plan that builds the model in its checkpoint dtypes and loads
+        local state after LoRA injection and sharding. The default keeps the
+        regular model loading path.
         """
         return None
 
@@ -608,15 +619,22 @@ def apply_rollout_parallel_setup(pipeline: Any, od_config: Any) -> None:
         return
     dits = {name: getattr(pipeline, name, None) for name in getattr(pipeline, "_dit_modules", ())}
     dits = {name: dit for name, dit in dits.items() if dit is not None}
-    if not dits or any(not get_sp_plan_from_model(dit) for dit in dits.values()):
+    plans = {name: get_sp_plan_from_model(dit) for name, dit in dits.items()}
+    validate_native = getattr(pipeline, "validate_native_rollout_sequence_parallelism", None)
+    if validate_native is not None:
+        if not dits or any(plans.values()):
+            raise ValueError("Native rollout sequence parallelism requires DiT modules without generic SP plans.")
+        validate_native(parallel_config)
+        return
+    if not dits or not all(plans.values()):
         raise ValueError(f"{type(pipeline).__name__} does not support rollout sequence parallelism.")
     sp_config = SequenceParallelConfig(
         ulysses_degree=parallel_config.ulysses_degree,
         ring_degree=parallel_config.ring_degree,
         allgather_degree=parallel_config.allgather_degree,
     )
-    for dit in dits.values():
-        apply_sequence_parallel(dit, sp_config, get_sp_plan_from_model(dit))
+    for name, dit in dits.items():
+        apply_sequence_parallel(dit, sp_config, plans[name])
 
     # Inference creates fresh contexts after load_model's context has exited.
     for name in ("forward", "denoise_step", "post_decode"):
@@ -639,6 +657,10 @@ class VllmOmniPipelineBase:
         @VllmOmniPipelineBase.register("QwenImagePipeline", algorithm="flow_grpo")
         class QwenImagePipelineWithLogProb(QwenImagePipeline):
             ...
+
+    Pipelines that shard sequences internally can implement
+    ``validate_native_rollout_sequence_parallelism(parallel_config)`` to
+    validate their process groups before serving requests.
     """
 
     _registry: dict[tuple[str, str], type] = {}
@@ -1184,10 +1206,12 @@ class OmniRolloutPipelineBase:
         """Return the ``open_session`` fields the adapter owns.
 
         Merged into the duplex agent loop's session config: the driver's own
-        keys (``modalities``, ``action_capture``, ``seed``, ``temperature`` and
-        ``extra_body.auto_response``) win, a nested ``extra_body`` merges
-        key-wise. Return the fields a duplex session of this model needs beyond
-        the driver's own.
+        keys (``action_capture``, ``seed``, ``temperature`` and
+        ``extra_body.auto_response``) win, and a nested ``extra_body`` merges
+        key-wise. ``modalities`` stays the adapter's: omit it to let the
+        deployment's default output modalities apply, or name ``["text"]`` for
+        a text-only duplex deployment. Return the fields a duplex session of
+        this model needs beyond the driver's own.
 
         Args:
             model_path: The actor model path, or ``None`` when the loop has

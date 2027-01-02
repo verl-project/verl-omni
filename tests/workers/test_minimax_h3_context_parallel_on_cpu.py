@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from tests.special_e2e.run_flowgrpo_minimax_h3_tiny import _hydra_overrides, _validate_actor_sp
+from tests.trainer.launcher_utils import Invocation, compose_launcher
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     TEXT_TAG,
     h3_ulysses_forward,
@@ -173,11 +174,12 @@ def test_minimax_h3_smoke_config_enables_sp_for_each_task(task, train_batch_size
         num_inference_steps=4,
     )
 
-    assert "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=2" in overrides
-    assert f"data.train_batch_size={train_batch_size}" in overrides
-    assert f"actor_rollout_ref.rollout.pipeline.task={task}" in overrides
-    assert "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code=True" in overrides
-    assert "actor_rollout_ref.model.trust_remote_code=True" not in overrides
+    config = compose_launcher(Invocation(["-m", "verl_omni.trainer.main_diffusion_v1", *overrides]))
+    assert config.actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size == 2
+    assert config.data.train_batch_size == train_batch_size
+    assert config.actor_rollout_ref.rollout.pipeline.task == task
+    assert config.actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code is True
+    assert config.actor_rollout_ref.model.trust_remote_code is False
 
 
 def test_minimax_h3_smoke_config_rejects_invalid_sp_partition() -> None:

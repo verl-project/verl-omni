@@ -16,7 +16,7 @@ import asyncio
 import logging
 import os
 import secrets
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from functools import partial
 from typing import Any
 
@@ -33,6 +33,7 @@ from verl_omni.agent_loop.diffusion_agent_loop import (
     DiffusionAgentLoopWorker,
     _config_to_sampling_dict,
     _InternalDiffusionAgentLoopOutput,
+    _pad_condition_row_fields,
 )
 from verl_omni.agent_loop.utils import derive_rollout_seed, derive_validation_seed
 from verl_omni.protocol.rollout_media import ROLLOUT_MEDIA_METADATA_KEYS, ArtifactContractError
@@ -51,6 +52,8 @@ async def write_diffusion_trajectories_to_tq(
     trajectory: dict | None,
     validate: bool,
     global_steps: int | None = None,
+    condition_row_fields: Sequence[str],
+    max_prompt_embed_length: int,
     **kwargs,
 ) -> int:
     """Write the finished sessions of one prompt as batched TransferQueue rows.
@@ -60,6 +63,9 @@ async def write_diffusion_trajectories_to_tq(
     returns a method already bound to the Ray ``ActorClass``, so
     ``ActorClass._write_trajectories_to_tq(self, ...)`` double-binds ``self`` and raises.
     """
+    _pad_condition_row_fields(
+        [internal.extra_fields for _, internal in outputs], condition_row_fields, max_prompt_embed_length
+    )
     partition_id = "val" if validate else "train"
     # Track the rollout model version this trajectory was generated against.
     step = trajectory["step"] if trajectory else global_steps
@@ -268,7 +274,22 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
     def _extract_prompt(batch: TensorDict, i: int) -> dict:
         """Extract per-sample fields from a TensorDict row."""
         prompt = {}
+        reserved = {
+            "condition_row_fields",
+            "max_prompt_embed_length",
+            "output",
+            "outputs",
+            "sampling_params",
+            "session_id",
+            "trajectory",
+            "validate",
+        }
         for k, v in batch.items():
+            if k in reserved:
+                raise ValueError(
+                    f"Prompt field {k!r} is reserved by the diffusion agent-loop path; "
+                    "rename or drop the dataset column."
+                )
             if isinstance(v, torch.Tensor):
                 prompt[k] = v[i]
             elif isinstance(v, NonTensorStack):
@@ -430,6 +451,8 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
             trajectory=trajectory,
             validate=validate,
             global_steps=global_steps,
+            condition_row_fields=self.model_config.condition_row_fields,
+            max_prompt_embed_length=self.max_prompt_embed_length,
             **kwargs,
         )
 

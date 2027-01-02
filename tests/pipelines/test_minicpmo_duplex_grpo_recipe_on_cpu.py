@@ -23,6 +23,29 @@ import pytest
 
 REPO_ROOT = Path(__file__).parents[2]
 RECIPE = REPO_ROOT / "examples/grpo_trainer/minicpm_o/duplex_grpo/run_minicpmo_4_5_duplex_grpo_lora_v1.sh"
+#: The GPU smoke's trailing overrides over the recipe (run_minicpmo_duplex_grpo_smoke.sh).
+SMOKE_OVERRIDES = (
+    "data.train_batch_size=4",
+    "actor_rollout_ref.rollout.n=2",
+    "actor_rollout_ref.actor.ppo_mini_batch_size=4",
+    "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1",
+    "actor_rollout_ref.model.lora_rank=8",
+    "actor_rollout_ref.model.lora_alpha=16",
+    "trainer.val_before_train=false",
+)
+SMOKE_ENV = {
+    "NUM_AGENT_WORKERS": "2",
+    "TOTAL_TRAINING_STEPS": "2",
+    "TEST_FREQ": "-1",
+    "SAVE_FREQ": "-1",
+    "RESUME_MODE": "disable",
+}
+
+
+#: Every recipe knob the recipe reads from the environment; cleared before a test run so a caller's
+#: exports cannot bend the locked defaults (``env_overrides`` reapplies the ones a test sets).
+RECIPE_KNOBS = "NUM_GPUS SEED TOTAL_TRAINING_STEPS TEST_FREQ SAVE_FREQ RESUME_MODE NUM_AGENT_WORKERS".split()
+RECIPE_KNOBS += "DUPLEX_MAX_SESSIONS_PER_WORKER VAL_MAX_SAMPLES".split()
 
 
 def _recipe_env(tmp_path: Path, env_overrides: dict[str, str] | None = None) -> tuple[dict, Path]:
@@ -42,7 +65,7 @@ def _recipe_env(tmp_path: Path, env_overrides: dict[str, str] | None = None) -> 
     captured = tmp_path / "python-args.txt"
     captured.unlink(missing_ok=True)
     env = {
-        **os.environ,
+        **{name: value for name, value in os.environ.items() if name not in RECIPE_KNOBS},
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "CAPTURED_ARGS": str(captured),
         "PYTHON_BIN": str(python),
@@ -135,6 +158,25 @@ def test_recipe_locks_the_duplex_engine_surface(tmp_path):
     assert _value(overrides, "actor_rollout_ref.rollout.calculate_log_probs") == "false"
 
 
+def test_recipe_defaults_survive_inherited_recipe_knobs(tmp_path, monkeypatch):
+    """A caller's exported recipe knobs (``TOTAL_TRAINING_STEPS=2`` used to leak in) must not bend the locks."""
+    for name in RECIPE_KNOBS:
+        monkeypatch.setenv(name, "7")  # differs from every locked default, RESUME_MODE's "auto" included
+    overrides = _recipe_overrides(tmp_path)
+    locked = {
+        "trainer.total_training_steps": "160",
+        "trainer.n_gpus_per_node": "4",
+        "trainer.test_freq": "10",
+        "trainer.save_freq": "20",
+        "trainer.resume_mode": "auto",
+        "actor_rollout_ref.rollout.agent.num_workers": "16",
+        "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_session.max_sessions_per_worker": "4",
+        "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.seed": "2026",
+        "data.val_max_samples": "-1",
+    }
+    assert {key: _value(overrides, key) for key in locked} == locked
+
+
 def test_recipe_sizes_the_session_cap_per_worker_and_follows_the_worker_count(tmp_path):
     """The strategy sizes ``duplex_session.max_sessions`` to the per-worker knob times
     ``rollout.agent.num_workers``; the recipe sets 4 per worker and forwards the worker count."""
@@ -154,6 +196,29 @@ def test_recipe_forwards_trailing_overrides_after_its_own(tmp_path):
     override = "actor_rollout_ref.rollout.val_kwargs.temperature=1.2"
     overrides = _recipe_overrides(tmp_path, override)
     assert overrides[-1] == override
+
+
+def test_the_smoke_s_override_set_survives_the_recipe(tmp_path):
+    """The GPU smoke calls the recipe with its scale-down overrides; hydra applies the last
+    occurrence, so the smoke's block must come after every recipe argument and win its keys."""
+    overrides = _recipe_overrides(tmp_path, *SMOKE_OVERRIDES, env_overrides=SMOKE_ENV)
+    assert overrides[-len(SMOKE_OVERRIDES) :] == list(SMOKE_OVERRIDES)
+    for override in SMOKE_OVERRIDES:
+        key, smoke_value = override.split("=", 1)
+        values = _values(overrides, key)
+        assert values[-1] == smoke_value, f"{key}: the smoke's value must win"
+        if len(values) > 1:
+            assert values[0] != smoke_value, f"{key}: the recipe's own value must precede the smoke's"
+    assert _value(overrides, "actor_rollout_ref.rollout.agent.num_workers") == "2"
+    assert _value(overrides, "trainer.total_training_steps") == "2"
+    assert _value(overrides, "trainer.test_freq") == "-1"
+    assert _value(overrides, "trainer.save_freq") == "-1"
+    assert _value(overrides, "trainer.resume_mode") == "disable"
+    # The recipe's locks the smoke does not override stay in force.
+    assert _value(overrides, "actor_rollout_ref.rollout.tensor_model_parallel_size") == "2"
+    assert _value(overrides, "actor_rollout_ref.rollout.max_model_len") == "8192"
+    assert _value(overrides, "actor_rollout_ref.rollout.gpu_memory_utilization") == "0.35"
+    assert _value(overrides, "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.duplex_pg_tokens") == "control"
 
 
 @pytest.mark.parametrize("missing", ["MODEL_PATH", "TRAIN_FILE", "VAL_FILE"])

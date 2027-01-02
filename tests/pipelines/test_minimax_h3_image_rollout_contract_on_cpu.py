@@ -17,15 +17,23 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from PIL import Image
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import (
+    MINIMAX_H3_IMAGE_MAX_REFERENCES,
     MiniMaxH3ImagePipeline,
     minimax_h3_image_run_sigmas,
 )
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 
-from verl_omni.pipelines.minimax_h3_diffusion_nft.common import MINIMAX_H3_TOKEN_ID_NATIVE_KEY
+from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
+    MAX_REF_BLOCKS,
+    MINIMAX_H3_TOKEN_ID_NATIVE_KEY,
+    REF_BLOCK_META_WIDTH,
+)
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.common import parse_image_latent_meta, pdd_step_indices
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft.vllm_omni_rollout_adapter import (
     MiniMaxH3ImageDiffusionNFTPipeline,
@@ -196,13 +204,32 @@ class TestEdit:
         assert rl["ref_block_meta"][0, :2, 3:5].tolist() == [[4, 6], [2, 4]]
         assert not rl["ref_block_meta"][0, 2:].count_nonzero()
 
-    def test_reference_count_boundary_rejects_above_twelve_before_generation(self, monkeypatch):
-        grids_12 = ((2, 2),) * 12
-        run = _run(monkeypatch, grids=grids_12, prompt_images=[object()] * 12)
-        assert run.result.output["metadata"]["rl"]["ref_block_count"].tolist() == [[12]]
+    def test_reference_count_boundary_before_generation(self, monkeypatch):
+        """An increase in the native edit limit can overflow NFT replay slots."""
+        cap = get_diffusion_model_metadata("MiniMaxH3ImagePipeline").max_multimodal_image_inputs
+        assert cap == MINIMAX_H3_IMAGE_MAX_REFERENCES > 0
+        image = Image.new("RGB", (32, 32))
+        valid_count = min(cap, MAX_REF_BLOCKS)
+        run = _run(monkeypatch, grids=((2, 2),) * valid_count, prompt_images=[image] * valid_count)
+        rl = run.result.output["metadata"]["rl"]
+        assert rl["ref_block_count"].tolist() == [[valid_count]]
+        assert rl["ref_block_meta"].shape == (1, MAX_REF_BLOCKS, REF_BLOCK_META_WIDTH)
 
-        with pytest.raises(ValueError, match="at most 12 reference blocks"):
-            _run(monkeypatch, grids=((2, 2),) * 13, prompt_images=[object()] * 13)
+        run.pipeline.supported_tasks = {"edit"}
+        run.pipeline.min_generation_area = None
+        media = run.request.prompts[0]["multi_modal_data"]
+        media["image"] = [image] * cap
+        assert len(run.pipeline._parse_request(run.request)["references"]) == cap
+        media["image"] = [image] * (cap + 1)
+        with pytest.raises(OmniClientError, match=f"at most {cap} reference images"):
+            run.pipeline._parse_request(run.request)
+
+        counts = [MAX_REF_BLOCKS + 1]
+        if cap > MAX_REF_BLOCKS + 1:
+            counts.append(cap)
+        for count in counts:
+            with pytest.raises(ValueError, match=f"at most {MAX_REF_BLOCKS} reference blocks"):
+                _run(monkeypatch, grids=((2, 2),) * count, prompt_images=[image] * count)
 
 
 class TestPromptEncoding:

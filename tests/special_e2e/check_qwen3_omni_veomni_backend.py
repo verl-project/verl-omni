@@ -178,6 +178,7 @@ def run(path: Path, moe_implementation: str, attn_implementation: str):
     model_config = SimpleNamespace(
         architecture=config.architectures[0],
         hf_config=config,
+        model_type="omni_model",
         model_stage="thinker",
         lora_rank=0,
         lora={},
@@ -188,7 +189,7 @@ def run(path: Path, moe_implementation: str, attn_implementation: str):
         enable_activation_offload=False,
         true_on_policy=False,
         use_fused_kernels=True,
-        fused_kernel_options={"impl_backend": "torch"},
+        fused_kernel_options={"impl_backend": "auto"},
     )
     engine = OmniVeOmniEngine(
         model_config=model_config,

@@ -59,11 +59,11 @@ class MiniCPMODuplexTrainingMixin:
 
         Runs after verl's own ``prepare_model_outputs`` on every actor forward
         (``old_log_probs``, the update forward's ``log_probs``, ``ref_log_prob``):
-        each masked response position's full-vocabulary log-probability gives
+        each masked-in response position's full-vocabulary log-probability gives
         way to ``two_stage_logprobs`` on the same predicting logit row, so the
-        training measure equals the engine's recorded one. Mask-0 positions
-        keep verl's value and ``entropy`` stays as verl computed it. A
-        non-duplex batch comes back unchanged.
+        training measure equals the engine's recorded one. Only mask-1 positions
+        are scored; mask-0 positions keep verl's value and ``entropy`` stays as
+        verl computed it. A non-duplex batch comes back unchanged.
 
         Args:
             model_output: verl's prepared output; ``log_probs`` is nested
@@ -118,14 +118,26 @@ class MiniCPMODuplexTrainingMixin:
         response_lengths = micro_batch["response_mask"].offsets().diff().to(logits_rmpad.device)
         # Response position r of sample i is the token at packed row off_i + seq_len_i − resp_len_i + r; verl's
         # log_probs[j] scores input_ids_rmpad_rolled[j] from logit row j, so the predicting logit is one row earlier.
+        # in_response's row-major order matches response_mask.values(), so apply filters both lists alike; mask-0
+        # rows (audio placeholders, framing tokens) are dropped before any vocabulary-wide gather or scoring.
         response_starts = cu_seqlens[1:] - response_lengths
         in_response = torch.arange(int(response_lengths.max()), device=logits_rmpad.device) < response_lengths[:, None]
         samples, response_index = in_response.nonzero(as_tuple=True)
-        packed_rows = response_starts[samples] + response_index - 1
+        apply = (micro_batch["response_mask"].values() != 0).to(logits_rmpad.device)
+        packed_rows = (response_starts[samples] + response_index - 1)[apply]
+        if packed_rows.numel() == 0:
+            log_probs = model_output["log_probs"]
+            if log_probs.values().dtype == torch.float32:
+                return model_output
+            # Keep every duplex micro-batch's log_probs fp32: verl's postprocess merges micro-batches
+            # with as_nested_tensor, which refuses mixed dtypes (this bf16 batch vs its scored siblings).
+            return {
+                **model_output,
+                "log_probs": torch.nested.nested_tensor_from_jagged(log_probs.values().float(), cu_seqlens),
+            }
         action_ids = output_args["input_ids_rmpad_rolled"][packed_rows]
         temperature = torch.as_tensor(output_args["temperature_rmpad"], device=logits_rmpad.device)[packed_rows]
         response_logits = logits_rmpad[packed_rows]
-        apply = (micro_batch["response_mask"].values() != 0).to(logits_rmpad.device)
         joint = torch.cat(
             [
                 checkpoint(
@@ -137,14 +149,14 @@ class MiniCPMODuplexTrainingMixin:
                     temperature=temperature[start : start + _DUPLEX_LOGPROB_CHUNK_ROWS],
                     use_reentrant=False,
                 )
-                for start in range(0, apply.shape[0], _DUPLEX_LOGPROB_CHUNK_ROWS)
+                for start in range(0, packed_rows.shape[0], _DUPLEX_LOGPROB_CHUNK_ROWS)
             ]
         )
         verl_log_probs = model_output["log_probs"].values().to(joint.dtype)
         return {
             **model_output,
             "log_probs": torch.nested.nested_tensor_from_jagged(
-                verl_log_probs.index_copy(0, packed_rows, torch.where(apply, joint, verl_log_probs[packed_rows])),
+                verl_log_probs.index_copy(0, packed_rows, joint),
                 cu_seqlens,
             ),
         }

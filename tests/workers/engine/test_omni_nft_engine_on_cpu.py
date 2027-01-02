@@ -23,6 +23,7 @@ from tensordict import TensorDict
 from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
+from verl_omni.tools.fsdp2_shard_loading import FSDP2LoadPlan
 from verl_omni.workers.engine.fsdp import diffusers_impl
 
 
@@ -69,6 +70,7 @@ def _make_engine(monkeypatch, algorithm, lora_rank):
         external_lib=None,
         lora_rank=lora_rank,
         policy_state_adapters=("default", "old"),
+        condition_row_fields=[],
     )
     engine_config = SimpleNamespace(
         strategy="fsdp2", full_determinism=False, param_offload=False, optimizer_offload=False, forward_only=False
@@ -176,6 +178,17 @@ def test_single_policy_skips_snapshots_and_adapter_switches(monkeypatch, batch, 
     predictions = output["model_output"]
     torch.testing.assert_close(predictions["forward_prediction"], predictions["xt"] * 2)
     assert "old_prediction" not in predictions and "ref_forward_prediction" not in predictions
+
+
+def test_full_weight_snapshots_reject_load_plan_before_loading(monkeypatch):
+    engine = _make_engine(monkeypatch, "diffusion_nft", lora_rank=0)
+    adapter = DiffusionModelBase.get_class(engine.model_config)
+    plan = FSDP2LoadPlan(build_module=Mock(), load_local_state=Mock())
+    monkeypatch.setattr(adapter, "fsdp2_load_plan", lambda config: plan)
+    monkeypatch.setattr(engine, "_build_model_optimizer", lambda: pytest.fail("started loading the current policy"))
+
+    with pytest.raises(ValueError, match="Full-weight policy snapshots.*FSDP2 load plan"):
+        engine.initialize()
 
 
 def test_full_weight_without_reference(full_engine, batch, monkeypatch):

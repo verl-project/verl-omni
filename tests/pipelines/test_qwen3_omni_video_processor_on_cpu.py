@@ -16,6 +16,7 @@
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -176,53 +177,62 @@ def test_rejects_audio_runs_that_do_not_match_audio_items(processor_module, text
         processor(text=text, audio=audio)
 
 
-def test_real_hf_processor_reexpands_collapsed_audio_runs(processor_module):
+def test_verl_replays_expanded_audio_and_video_through_hf(processor_module):
+    """Keeping special tokens on decode used to exhaust the HF audio-length iterator on expanded runs."""
     import torch
+    from tokenizers import Tokenizer, decoders, models
+    from transformers import PreTrainedTokenizerFast
+    from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
 
     texts = []
 
-    class Tokenizer:
-        init_kwargs = {}
-
+    class RecordingTokenizer(PreTrainedTokenizerFast):
         def __call__(self, text, **kwargs):
             texts.append(text)
-            return {"input_ids": [[1, 2]]}
+            return super().__call__(text, **kwargs)
 
     class FeatureExtractor:
         def __call__(self, audio, **kwargs):
             count = len(audio)
             return {
-                "attention_mask": torch.ones(count, 16000, dtype=torch.long),
-                "input_features": torch.zeros(count, 128, 300),
+                "attention_mask": torch.ones(count, 16, dtype=torch.long),
+                "input_features": torch.zeros(count, 128, 16),
             }
 
     class MediaProcessor:
         merge_size = 2
         temporal_patch_size = 2
 
+        def __call__(self, videos, **kwargs):
+            return {"video_grid_thw": torch.tensor([[2, 2, 2]] * len(videos))}
+
     processor = object.__new__(processor_module.Qwen3OmniVideoProcessor)
     _set_placeholder_tokens(processor)
-    processor.tokenizer = Tokenizer()
+    backend = Tokenizer(models.WordLevel())
+    backend.decoder = decoders.Fuse()
+    backend.add_special_tokens([processor.audio_token, processor.video_token, processor.image_token])
+    backend.add_tokens(["first", "second"])
+    processor.tokenizer = RecordingTokenizer(tokenizer_object=backend)
     processor.feature_extractor = FeatureExtractor()
     processor.image_processor = MediaProcessor()
     processor.video_processor = MediaProcessor()
-    processor.audio_token = "<|audio_pad|>"
-    processor.image_token = "<|image_pad|>"
-    processor.video_token = "<|video_pad|>"
-    audios = [object(), object()]
-    collapsed = ["<|audio_bos|><|audio_pad|><|audio_eos|> first", "<|audio_pad|> second"]
-    expanded = [collapsed[0].replace("<|audio_pad|>", "<|audio_pad|>" * 50), "<|audio_pad|>" * 73 + " second"]
+    audios = [torch.zeros(2560), torch.zeros(2560)]
+    videos = [torch.zeros(4, 3, 28, 28)]
+    prompt = "<|audio_pad|>first<|video_pad|>second<|audio_pad|>"
+    expanded = processor(text=prompt, audio=audios, videos=videos, return_tensors="pt")
+    worker = object.__new__(AgentLoopWorker)
+    worker.processor = processor
+    worker.tokenizer = processor.tokenizer
+    output = SimpleNamespace(multi_modal_data={"audios": audios, "videos": videos}, mm_processor_kwargs={})
+    # A response may contain an image pad even though the prompt has no image.
+    response = torch.tensor([[processor.tokenizer.convert_tokens_to_ids(processor.image_token)]])
+    worker._compute_multi_modal_inputs(output, torch.cat([expanded["input_ids"], response], dim=-1))
 
-    processor(text=expanded, audio=audios, return_tensors="pt")
-    processor(text=collapsed, audio=audios, return_tensors="pt")
-
-    # Both requests re-expand to the same processor text, one audio run per item.
+    assert texts[0] == ["<|audio_pad|>" * 2 + "first" + "<|video_pad|>" * 2 + "second" + "<|audio_pad|>" * 2]
     assert texts[0] == texts[1]
-    assert texts[0][0].count("<|audio_pad|>") > 1
-    assert texts[0][1].count("<|audio_pad|>") == texts[0][0].count("<|audio_pad|>")
     # The parent alone exhausts its audio lengths on the expanded runs.
     with pytest.raises(StopIteration):
-        processor_module.Qwen3OmniMoeProcessor.__call__(processor, text=expanded, audio=audios)
+        processor_module.Qwen3OmniMoeProcessor.__call__(processor, text=processor.audio_token * 2, audio=audios[:1])
 
 
 @pytest.mark.parametrize("audio", [None, []], ids=["none", "empty"])

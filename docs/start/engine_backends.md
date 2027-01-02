@@ -1,6 +1,6 @@
 # Optional Engine Backends
 
-Last updated: 12/25/2026
+Last updated: 12/30/2026
 
 VeRL-Omni trains the policy and reference models with FSDP — the shipped config
 default is `actor.strategy: fsdp`, with `fsdp2` a selectable strategy that many
@@ -11,13 +11,14 @@ reference recipes opt into. The diffusion trainer and Qwen3-Omni Thinker can alt
 For MiniMax H3 T2VA on Ascend, see the [A5 setup and V1 launch example](install_npu.md#minimax-h3-veomni-on-a5).
 The installation commands below target NVIDIA GPUs.
 
-`vllm==0.35.0` requires `torch==2.14.0`, while `veomni[gpu]==0.1.14` requires
+`vllm==0.35.0` requires `torch==2.14.0`, while `veomni[gpu]==0.1.15` requires
 `torch==2.11.0+cu130`. A single `uv pip install` command cannot satisfy both
 requirements. If a matching wheel is available, installing `veomni[gpu]`
 separately with `uv pip install` can downgrade `torch` and leave vLLM's
 dependency requirement unsatisfied.
 
-Install the `veomni` extra from the `verl-omni` repository root, then add its media runtime dependencies
+The `veomni` extra installs the [v0.1.15 release](https://github.com/ByteDance-Seed/VeOmni/releases/tag/v0.1.15)
+from Git. Install it from the `verl-omni` repository root, then add its media runtime dependencies
 (CI runs the image-only VeOmni smoke and pulls `librosa`/`soundfile`/`av`/`audioread`
 from the `[audio]`/`[omni]` extras; `torchcodec` is only needed when the VeOmni
 engine decodes video). For Qwen3-Omni Thinker, install the
@@ -30,7 +31,7 @@ uv pip install -e ".[veomni]"
 uv pip install torchcodec librosa soundfile av audioread
 ```
 
-VeOmni 0.1.14 requires `datasets>=2.20.0,<=2.21.0`, so installing `.[veomni]`
+VeOmni 0.1.15 requires `datasets>=2.20.0,<=2.21.0`, so installing `.[veomni]`
 can downgrade an existing `datasets` installation.
 
 Verify the engine is importable:
@@ -40,12 +41,12 @@ python -c "import veomni; print('veomni', veomni.__version__)"
 python -c "from veomni.distributed.offloading import load_model_to_gpu, load_optimizer, offload_model_to_cpu, offload_optimizer; print('VeOmni offloading helpers OK')"
 ```
 
-The commands above check imports only. With VeOmni 0.1.14, the two-GPU Thinker
-backend check and two-step V1 GSPO smoke covered forward and backward passes,
-optimizer updates, expert-parallel weight export, and full-weight synchronization
-to the rollout workers. Qwen-Image also passed its full-parameter engine check
-and two-step LoRA FlowGRPO smoke on the same stack. These tests used tiny random
-checkpoints and did not validate the full 30B Thinker checkpoint or convergence.
+The commands above check imports only. Use tiny random checkpoints to verify
+the two-GPU Thinker backend and two-step V1 GSPO smoke, including forward and
+backward passes, optimizer updates, expert-parallel weight export and full-weight
+synchronization to rollout. For Qwen-Image, run the full-parameter engine check
+and two-step LoRA FlowGRPO smoke. These checks do not establish convergence or
+validate the full 30B Thinker checkpoint.
 
 ## VeOmni diffusion LoRA weight sync
 
@@ -123,7 +124,7 @@ GPUs with torch 2.13.0+cu130, locally built flash-attn 2.8.3.post1, liger-kernel
 initialization and a tiny random checkpoint.
 
 On each training node, check that FA2 loads and VeOmni can resolve the Thinker operators.
-VeOmni 0.1.14 no longer exports `apply_ops_config`, so this check uses `VeomniOp` to look up each implementation.
+Use `VeomniOp` to look up each implementation.
 
 ```bash
 python - <<'PY'

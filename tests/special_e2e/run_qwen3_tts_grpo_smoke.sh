@@ -17,8 +17,6 @@ NUM_GPUS="${NUM_GPUS:-2}"
     exit 2
 }
 PYTHON_BIN="${PYTHON_BIN:-python3}"
-MODEL_REPO="${MODEL_REPO:-optimum-intel-internal-testing/tiny-random-qwen3-tts}"
-MODEL_REVISION="${MODEL_REVISION:-6374d605b31381cac6f9577f5e742af2f76ba79c}"
 WORK_DIR="${WORK_DIR:-${TMPDIR:-/tmp}/qwen3_tts_grpo_smoke_${USER:-user}_$$}"
 DATA_DIR="${WORK_DIR}/data"
 OUTPUT_DIR="${OUTPUT_DIR:-${WORK_DIR}/output}"
@@ -30,17 +28,8 @@ mkdir -p "${WORK_DIR}" "${OUTPUT_DIR}"
 
 MODEL_PATH="${MODEL_PATH:-}"
 if [[ -z "${MODEL_PATH}" ]]; then
-    SOURCE_MODEL_PATH="$("${PYTHON_BIN}" -c \
-        'import sys
-from huggingface_hub import snapshot_download
-
-print(snapshot_download(sys.argv[1], revision=sys.argv[2], allow_patterns=["*.json", "merges.txt"]))' \
-        "${MODEL_REPO}" "${MODEL_REVISION}")"
-    # The published tiny checkpoint has four codebooks; the production actor
-    # contract has 16, so rebuild its small architecture with random 16-codebook weights.
     MODEL_PATH="${WORK_DIR}/tiny-random-qwen3-tts-16-codebooks"
     "${PYTHON_BIN}" tests/special_e2e/build_qwen3_tts_tiny_random.py \
-        --source-model-path "${SOURCE_MODEL_PATH}" \
         --output-dir "${MODEL_PATH}"
 fi
 [[ -f "${MODEL_PATH}/config.json" ]] || { echo "Invalid MODEL_PATH: ${MODEL_PATH}" >&2; exit 2; }

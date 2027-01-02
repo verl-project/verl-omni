@@ -298,6 +298,8 @@ class CompositeAgentLoopWorkerTQ(CompositeAgentLoopWorker):
                 trajectory={"validate": validate, "step": global_steps},
                 validate=validate,
                 global_steps=global_steps,
+                condition_row_fields=self.model_config.condition_row_fields,
+                max_prompt_embed_length=self.max_prompt_embed_length,
                 **{key: value for key, value in prompt.items() if key not in {"uid", "global_steps"}},
             )
             tag = {"status": "finished", "global_steps": group_version + 1}

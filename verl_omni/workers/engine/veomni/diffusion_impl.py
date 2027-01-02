@@ -220,7 +220,9 @@ class VeOmniDiffusionEngine(BaseEngine):
         except ModuleNotFoundError as e:
             if e.name != "veomni.lora":
                 raise
-            raise RuntimeError("VeOmni diffusion LoRA requires the pinned VeOmni wheel (veomni==0.1.14).") from e
+            raise RuntimeError(
+                "VeOmni diffusion LoRA requires the veomni.lora module. Install the [veomni] extra."
+            ) from e
 
         if self._local_lora_adapter_path is not None:
             return {"lora_adapter": self._local_lora_adapter_path}
@@ -470,7 +472,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         by ``embeds_padding_2_no_padding`` does not support.
         """
         restored = {}
-        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
+        for key in self.model_config.condition_row_fields:
             values = micro_batch.get(key, None)
             if not isinstance(values, torch.Tensor):
                 continue

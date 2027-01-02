@@ -596,7 +596,9 @@ def test_veomni_diffusion_registers_both_devices(diffusion_engine_cls):
 def input_engine(diffusion_engine_cls):
     engine = object.__new__(diffusion_engine_cls)
     engine.module = object()
-    engine.model_config = object()
+    engine.model_config = SimpleNamespace(
+        condition_row_fields=["condition_video_rows", "condition_audio_rows", "condition_image_rows"]
+    )
     engine.use_ulysses_sp = False
     return engine
 

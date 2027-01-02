@@ -1,6 +1,6 @@
 # Deterministic Post-Training
 
-Last updated: 12/29/2026.
+Last updated: 12/30/2026.
 
 By default, verl-omni RL training is **not bitwise reproducible**: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, batch composition, request routing, and sampling. This page documents the effort to make post-training deterministic across multiple aspects (reward inference, actor-rollout generation, diffusion sampling, and eventually end-to-end bitwise-aligned reward curves).
 
@@ -64,6 +64,8 @@ The entrypoints then run the existing component-level export chain: `export_full
 `trainer.determinism.seed` is required when the policy is enabled and must be in `[0, 2**32)` because the downstream determinism hook also seeds NumPy. A component seed may equal the master seed or retain its documented default (`42`, or `null` for data/window/validation seeds); a different non-default value is rejected as a conflict. The unified policy takes precedence over component `full_determinism` booleans. When it is disabled, component-level settings and environment behavior are unchanged.
 
 Policy-owned values in `ray_init.runtime_env.env_vars` must be present and match the unified policy. A conflicting value such as `VERL_FULL_DETERMINISM=0` or a different `PYTHONHASHSEED` is rejected before `ray.init()`, as is an `env_vars=null` override that drops an exported value; unrelated settings such as `OMP_NUM_THREADS` are preserved. The trainer entrypoint must also initialize Ray itself: if Ray is already initialized, enabling the policy fails before any remote work because an existing cluster cannot receive the policy runtime environment.
+
+For V1 DGPO, AWM and CRD, the driver derives training timesteps from the master seed and the global and local update indices. DGPO and CRD use the same private generator for forward noise. With the same ordered rollout batch and `parameter_sync_step`, resuming at a global step boundary replays these draws without restoring the driver's process-wide RNG. AWM still draws noise on the worker and requires its RNG state to be restored. Checkpoints from older versions load unchanged, but the old driver draws cannot be reconstructed.
 
 This policy configures the supported determinism layers; it does not by itself guarantee bitwise equality across request-completion order, distributed reductions, gradient accumulation, checkpoint resume, or async scheduling. End-to-end bitwise reward curves remain future work.
 

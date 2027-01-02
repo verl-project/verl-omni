@@ -11,137 +11,117 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""MiniCPM-o OPD overrides after the wrapper delegates to the GSPO recipe."""
 
-"""Launcher contract test for the MiniCPM-o 4.5 simplex OPD wrapper.
-
-Pins the wiring ``run_simplex_opd_lora.sh`` adds on top of the GSPO AVQA base
-recipe — the distillation group, the DATASET case table, and the teacher
-resource validation — not the tunable hyperparameters.
-"""
-
-import re
+import subprocess
 from pathlib import Path
 
-_SCRIPT = Path(__file__).resolve().parents[2] / "examples/opd_trainer/minicpm_o/run_simplex_opd_lora.sh"
-_REPO_ROOT = _SCRIPT.resolve().parents[3]
+import pytest
+
+from tests.trainer.launcher_utils import capture_launcher, compose_launcher, prepare_launchers
+
+launcher_root = pytest.fixture(scope="module")(prepare_launchers)
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPT = _ROOT / "examples/opd_trainer/minicpm_o/run_simplex_opd_lora.sh"
 
 
-def _active_text() -> str:
-    """The script with comment lines dropped."""
-    return "\n".join(line for line in _SCRIPT.read_text().splitlines() if not line.lstrip().startswith("#"))
-
-
-def _branch(case: str) -> str:
-    """The body of one ``case`` branch, between ``<case>)`` and the next ``;;``."""
-    match = re.search(rf"^\s+{re.escape(case)}\)\n(.*?)\n\s+;;", _active_text(), re.DOTALL | re.MULTILINE)
-    assert match is not None, f"missing DATASET={case} branch"
-    return match.group(1)
-
-
-def _branch_value(case: str, key: str) -> str:
-    pattern = re.escape(f"{key}=${{{key}:-") + '"([^"]+)"'
-    matches = re.findall(pattern, _branch(case))
-    assert len(matches) == 1, f"expected exactly one {key} default in DATASET={case}, got {matches}"
-    return matches[0]
-
-
-def test_wrapper_requires_student_and_teacher_checkpoints():
-    text = _active_text()
-    assert "STUDENT_MODEL:?Set STUDENT_MODEL" in text
-    assert "TEACHER_MODEL:?Set TEACHER_MODEL" in text
-
-
-def test_wrapper_adds_the_distillation_group_to_the_gspo_base():
-    text = _active_text()
-    assert "examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh" in text
-    assert "actor_rollout_ref.model.use_remove_padding=true" in text
-    assert "distillation.enabled=true" in text
-    assert "distillation.teacher_models.teacher_model.inference.name=vllm_omni" in text
-    assert 'distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size="${TEACHER_TP}"' in text
-    assert "distillation.distillation_loss.loss_mode=kl" in text
-    assert "distillation.distillation_loss.use_policy_gradient=true" in text
-
-
-def test_teacher_gpu_budget_must_be_a_positive_multiple_of_tensor_parallel():
-    assert re.search(r"TEACHER_GPUS <= 0 \|\| TEACHER_TP <= 0", _active_text())
-    assert re.search(r"TEACHER_GPUS % TEACHER_TP != 0", _active_text())
-
-
-def test_each_dataset_branch_selects_its_own_data_reward_and_experiment():
-    branches = {
-        "avqa": {
-            "experiment": "minicpm_o_4_5_thinker_lora_avqa_opd",
-            "train": None,
-            "reward": None,
-        },
-        "mmk12": {
-            "experiment": "minicpm_o_4_5_thinker_lora_mmk12_opd",
-            "train": "$HOME/data/mmk12/train.parquet",
-            "reward": "verl_omni/utils/reward_score/mmk12_reward.py",
-        },
-        "gsm8k": {
-            "experiment": "minicpm_o_4_5_thinker_lora_gsm8k_opd",
-            "train": "$HOME/data/gsm8k/train.parquet",
-            "reward": None,
-        },
+def _launch(launcher_root, *args, **env):
+    settings = {
+        "HOME": str(launcher_root),
+        "STUDENT_MODEL": "/checkpoints/student model",
+        "TEACHER_MODEL": "/checkpoints/teacher model",
+        "TRAIN_FILE": "",
+        "VAL_FILE": "",
+        "REWARD_FUNCTION_PATH": "",
+        **env,
     }
-    for case, expected in branches.items():
-        branch = _branch(case)
-        assert f"EXPERIMENT_NAME={expected['experiment']}" in branch, case
-        if expected["train"] is not None:
-            assert _branch_value(case, "TRAIN_FILE") == expected["train"], case
-            assert _branch_value(case, "VAL_FILE") == expected["train"].replace("train.parquet", "test.parquet"), case
-        if expected["reward"] is not None:
-            assert _branch_value(case, "REWARD_FUNCTION_PATH").endswith(expected["reward"]), case
-            assert "reward.custom_reward_function.name=compute_score" in branch, case
+    (invocation,) = capture_launcher(_SCRIPT, launcher_root, *args, **settings)
+    return compose_launcher(invocation)
 
 
-def test_branch_reward_paths_resolve_in_the_repo():
-    reward = _branch_value("mmk12", "REWARD_FUNCTION_PATH")
-    assert (_REPO_ROOT / reward.removeprefix("${REPO_ROOT}/")).is_file()
+@pytest.mark.parametrize(
+    ("dataset", "subdir", "validation", "reward"),
+    [
+        ("avqa", "avqa_r1_6k", "validation", "choice_reward.py"),
+        ("mmk12", "mmk12", "test", "mmk12_reward.py"),
+        ("gsm8k", "gsm8k", "test", None),
+    ],
+)
+def test_opd_student_teacher_and_dataset(launcher_root, dataset, subdir, validation, reward):
+    config = _launch(launcher_root, DATASET=dataset, TEACHER_GPUS="6", TEACHER_TP="3")
+    assert config.actor_rollout_ref.model.path == "/checkpoints/student model"
+    assert config.actor_rollout_ref.model.use_remove_padding is True
+    assert config.actor_rollout_ref.actor.policy_loss.loss_mode == "gspo"
+    distillation = config.distillation
+    assert distillation.enabled is True
+    assert distillation.n_gpus_per_node == 6
+    teacher = distillation.teacher_models.teacher_model
+    assert teacher.model_path == "/checkpoints/teacher model"
+    assert teacher.inference.name == "vllm_omni"
+    assert teacher.inference.tensor_model_parallel_size == 3
+    assert distillation.distillation_loss.loss_mode == "kl"
+    assert distillation.distillation_loss.use_policy_gradient is True
+    assert config.trainer.experiment_name == f"minicpm_o_4_5_thinker_lora_{dataset}_opd"
+    data_dir = launcher_root / "data" / subdir
+    assert config.data.train_files == str(data_dir / "train.parquet")
+    assert config.data.val_files == str(data_dir / f"{validation}.parquet")
+    scorer = config.reward.custom_reward_function
+    if reward is None:
+        assert scorer.path is None
+    else:
+        path = f"verl_omni/utils/reward_score/{reward}"
+        actual = Path(scorer.path)
+        if actual.is_absolute():
+            actual = actual.relative_to(launcher_root / "repo")
+        assert actual == Path(path)
+        assert (_ROOT / actual).is_file()
+        assert scorer.name == "compute_score"
 
 
-def test_gsm8k_branch_relies_on_verls_builtin_reward():
-    # data_source="openai/gsm8k" dispatches to verl's gsm8k reward; the branch
-    # must null out the AVQA base's choice reward instead of wiring its own.
-    branch = _branch("gsm8k")
-    assert "reward.custom_reward_function.path=null" in branch
-    assert "REWARD_FUNCTION_PATH" not in branch
-    assert "reward.custom_reward_function.name=" not in branch
+def test_gsm8k_packed_windows_override_the_avqa_teacher(launcher_root):
+    """AVQA's 20480-token chunks exhausted memory on packed GSM8K batches."""
+    config = _launch(launcher_root, DATASET="gsm8k")
+    policy = config.actor_rollout_ref
+    teacher = config.distillation.teacher_models.teacher_model.inference
+    assert config.data.max_prompt_length == 512
+    assert config.data.max_response_length == teacher.response_length == 1024
+    assert policy.rollout.prompt_length == teacher.prompt_length == 640
+    assert teacher.max_model_len == 2048
+    assert policy.actor.ppo_max_token_len_per_gpu == 4096
+    assert policy.rollout.log_prob_max_token_len_per_gpu == policy.ref.log_prob_max_token_len_per_gpu == 4096
 
 
-def test_gsm8k_branch_sizes_windows_and_chunks_for_the_packed_path():
-    # use_remove_padding=true (set by this wrapper) keeps the log-prob and
-    # update passes at chunk_tokens x vocab tensors; with the base recipe's
-    # 20480-token chunks a GSM8K batch builds 30+ GiB tensors and OOMs. The
-    # branch must ship sized windows,
-    # reduced chunk budgets, and matching teacher windows.
-    branch = _branch("gsm8k")
-    for arg in (
-        "data.max_prompt_length=512",
-        "data.max_response_length=1024",
-        "actor_rollout_ref.rollout.prompt_length=640",
-        "actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=4096",
-        "actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=4096",
-        "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=4096",
-        "distillation.teacher_models.teacher_model.inference.prompt_length=640",
-        "distillation.teacher_models.teacher_model.inference.response_length=1024",
-        "distillation.teacher_models.teacher_model.inference.max_model_len=2048",
-    ):
-        # whole lines, so `512` cannot match a future `5120`
-        assert re.search(rf"^\s*{re.escape(arg)}$", branch, re.MULTILINE), arg
+@pytest.mark.parametrize("dataset", ["mmk12", "gsm8k"])
+def test_opd_caller_overrides_dataset_defaults(launcher_root, dataset):
+    train = str(launcher_root / "custom train.parquet")
+    val = str(launcher_root / "custom test.parquet")
+    reward = str(launcher_root / "custom reward.py")
+    args = ("distillation.teacher_models.teacher_model.inference.response_length=768",) if dataset == "gsm8k" else ()
+    config = _launch(launcher_root, *args, DATASET=dataset, TRAIN_FILE=train, VAL_FILE=val, REWARD_FUNCTION_PATH=reward)
+
+    assert config.data.train_files == train
+    assert config.data.val_files == val
+    if dataset == "gsm8k":
+        # GSM8K uses verl's built-in reward even when the environment specifies a custom scorer.
+        assert config.reward.custom_reward_function.path is None
+        assert config.distillation.teacher_models.teacher_model.inference.response_length == 768
+    else:
+        assert config.reward.custom_reward_function.path == reward
 
 
-def test_dataset_args_follow_the_hardcoded_teacher_windows():
-    # DATASET_ARGS rides the exec line after the wrapper's hardcoded teacher
-    # windows, so the per-dataset overrides win without extra precedence
-    # machinery, and trailing "$@" still wins over both.
-    text = _active_text()
-    assert text.index("distillation.teacher_models.teacher_model.inference.response_length=12288") < text.index(
-        '${DATASET_ARGS[@]+"${DATASET_ARGS[@]}"}'
-    )
-    assert text.index('${DATASET_ARGS[@]+"${DATASET_ARGS[@]}"}') < text.index('"$@"')
-
-
-def test_unknown_dataset_is_rejected():
-    assert re.search(r"DATASET must be avqa, mmk12, or gsm8k", _active_text())
+@pytest.mark.parametrize(
+    ("env", "reason"),
+    [
+        ({"STUDENT_MODEL": ""}, "STUDENT_MODEL"),
+        ({"TEACHER_MODEL": ""}, "TEACHER_MODEL"),
+        ({"DATASET": "unknown"}, "DATASET"),
+        ({"TEACHER_GPUS": "0"}, "positive multiple"),
+        ({"TEACHER_TP": "0"}, "positive multiple"),
+        ({"TEACHER_GPUS": "3", "TEACHER_TP": "2"}, "positive multiple"),
+    ],
+)
+def test_opd_rejects_invalid_launch_before_training(launcher_root, env, reason):
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        _launch(launcher_root, **env)
+    assert reason in failure.value.stderr

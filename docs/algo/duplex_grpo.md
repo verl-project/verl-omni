@@ -76,6 +76,8 @@ dataset (mined episodes) ──▶ omni_duplex_agent ──▶ rollout server (D
 | Agent loop | `verl_omni/agent_loop/omni_duplex_agent_loop.py` | `omni_duplex_agent`; one Ray call per episode; re-anchors interruption episodes onto the unit clock and drops pacing-corrupted episodes (mask 0, out of the group baseline) |
 | Advantage gates | `verl_omni/trainer/omni/advantage_gates.py` | `OmniPPOTrainer._compute_advantage` applies two generic agent-loop columns after verl's scoring: `advantage_mask` (per-token policy-gradient gate, the replay's `pg_mask`) and `advantage_exclude` (a dropped episode leaves its GRPO group's baseline and takes advantage 0); reports `advantage/gated_token_share` and `advantage/excluded_sample_share` |
 | Episode build | `tools/duplex/build_episodes.py` | Mines a transcripts manifest into the framing-stamped parquet |
+| Entry gates | `tools/duplex/calibration_audit.py`, `tools/duplex/m0_parity_check.py` | Standalone: the base policy's per-axis reward sits in a mid band (M1); the actor's log-probabilities match the engine's captured ones on fixed episodes (M0) |
+| Evaluation | `tools/duplex/fdb_metrics.py` | Full-Duplex-Bench v1 rule metrics over the env-gated replay dump |
 | Recipe | `examples/grpo_trainer/minicpm_o/duplex_grpo/` (README one level up) | GRPO LoRA, 4×H800 colocated |
 
 ### The replay layout
@@ -234,6 +236,19 @@ and every row carries its `commit=true`: the dataset reads it and the driver
 commits only when it is true. A lead-in that would start before the track is
 clamped to 0, and event anchors stay relative to that clamped window.
 
+Then run the two entry gates (`tools/duplex/README.md`), each against the
+unmodified starting checkpoint over the mined parquet: the calibration audit
+requires every axis's normalized mean reward inside `[0.30, 0.80]` — a
+floored axis means the event construction or reward band is misaligned with
+the checkpoint, a saturated one leaves the group no variance — and the M0
+parity check replays fixed episodes (a barge-in included) through the
+trainer-side model and requires the listen/speak/turn-eos joint within
+0.05 nats of the capture — `chunk_eos` and text-token residuals are
+reported but diagnostic only, they do not gate (the strict tier adds the
+full-vocabulary KL over an engine raw-logit dump). Re-run both after a
+vLLM-Omni pin bump: the dense replay reconstructs what the engine
+conditioned on, which an engine change can move.
+
 ## Validation
 
 1. **In-loop trip-wires**: the rule scorer emits `duplex_speak_ratio`,
@@ -258,6 +273,10 @@ clamped to 0, and event anchors stay relative to that clamped window.
    tokens (verl's `actor/kl_loss`) stays bounded; and a 10–20-episode
    transcript spot-check of dumped replays after the run finds no silence
    collapse or repetitive speech.
+3. **GPU smoke**: `tests/special_e2e/run_minicpmo_duplex_grpo_smoke.sh` runs
+   the recipe for two steps on a tiny random checkpoint over synthetic
+   episodes and asserts the step count and the reward, advantage and KL
+   columns on the train log; it rides the `ci-e2e-omni` group.
 
 On 4×H800 with the stage-0 fixes (the runner table sized to the session
 capacity, parked sessions releasing their slots, CUDA graphs inside the
@@ -281,14 +300,15 @@ The rollout strategy sizes `duplex_session.max_sessions` to
 `rollout.agent.num_workers` (the recipe sets 4 × 16 = 64), so a burst of
 opens is not refused while earlier sessions are still closing.
 `VERL_OMNI_DUPLEX_MAX_SESSIONS` remains the cap the standalone deploy
-writer uses. The reward manager is verl's registered `naive`
+writer (`tools/duplex/deploy_config.py`) uses. The reward manager is verl's registered `naive`
 (`reward.reward_manager.source=register`). An interruption episode waits for
 the first speak for at most its feed plus tail. The generated deploy raises
 the per-session output budget above the realtime default, so a long spoken
 episode is not closed for backpressure.
 
 CPU tests cover the whole contract surface (`tests/utils/duplex/`, the
-strategy / agent-loop / adapter / layout suites); the MiniCPM-o layout's
+strategy / agent-loop / adapter / layout suites, and the standalone tools
+under `tests/tools/duplex/`); the MiniCPM-o layout's
 engine mirrors — the default instructions, the audio-token arithmetic, the
 forbidden-set composition — are locked against the installed vLLM-Omni.
 

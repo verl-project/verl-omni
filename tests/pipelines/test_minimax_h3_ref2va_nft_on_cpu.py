@@ -39,6 +39,7 @@ from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
 )
 from verl_omni.pipelines.minimax_h3_diffusion_nft.diffusers_training_adapter import MiniMaxH3DiffusionNFT
 from verl_omni.pipelines.minimax_h3_diffusion_nft.vllm_omni_rollout_adapter import MiniMaxH3DiffusionNFTPipeline
+from verl_omni.workers.config.diffusion.model import DiffusionModelConfig
 from verl_omni.workers.engine.fsdp.diffusers_impl import NFTDiffusersFSDPEngine
 from verl_omni.workers.utils.padding import embeds_padding_2_no_padding
 
@@ -60,6 +61,15 @@ _TEXT_LEN = 7
 _TEXT_DIM = 16
 
 
+def _engine_with_condition_rows(engine_cls, *fields: str):
+    """Bypass engine and config ``__init__``: only the declared condition-row fields are under test."""
+    model_config = object.__new__(DiffusionModelConfig)
+    object.__setattr__(model_config, "condition_row_fields", list(fields))
+    engine = engine_cls.__new__(engine_cls)
+    engine.model_config = model_config
+    return engine
+
+
 def test_reference_rows_are_minimally_padded_per_minibatch():
     video_rows = torch.randn(2, 8, VIDEO_ROW_WIDTH)
     video_mask = torch.tensor([[True, True, False, False, False, False, False, False], [True] * 5 + [False] * 3])
@@ -77,7 +87,7 @@ def test_reference_rows_are_minimally_padded_per_minibatch():
         batch_size=2,
     )
     embeds_padding_2_no_padding(micro_batch)
-    engine = object.__new__(NFTDiffusersFSDPEngine)
+    engine = _engine_with_condition_rows(NFTDiffusersFSDPEngine, "condition_video_rows", "condition_audio_rows")
 
     engine._unpad_condition_rows(micro_batch)
 
@@ -99,7 +109,7 @@ def test_reference_row_minibatch_padding_rejects_count_mismatch():
         batch_size=1,
     )
     embeds_padding_2_no_padding(micro_batch)
-    engine = object.__new__(NFTDiffusersFSDPEngine)
+    engine = _engine_with_condition_rows(NFTDiffusersFSDPEngine, "condition_video_rows", "condition_audio_rows")
 
     with pytest.raises(ValueError, match="valid rows \\[2\\] do not match condition_video_row_count \\[3\\]"):
         engine._unpad_condition_rows(micro_batch)
@@ -118,46 +128,36 @@ def test_reference_image_short_edge_environment_override_is_restored(monkeypatch
     assert h3_preprocessing.resolve_minimax_h3_reference_image_shape(image) == original_shape
 
 
-def test_reference_image_short_edge_override_matches_vllm_omni_call_contract():
-    """The override must accept every argument vLLM-Omni's Ref2VA encoder passes."""
-    import inspect
+def test_ref2va_reference_resize_modes_through_upstream_encoder():
+    """The Ref2VA encoder started passing reference_resize_mode to the short-edge override."""
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing, preprocessing
 
-    import vllm_omni.model_executor.models.minimax_h3.encoder_processing as h3_encoder_processing
-    import vllm_omni.model_executor.models.minimax_h3.preprocessing as h3_preprocessing
+    image = Image.new("RGB", (650, 325))
 
-    image = Image.new("RGB", (640, 400))
-    original = h3_preprocessing.resolve_minimax_h3_reference_image_shape
-    canvas_area = 160 * 288
-    capped_shape = original(image, max_area=canvas_area)
+    def encoded_size(mode=None, *, guided=False, width=320, height=160):
+        media = {"image": [image]}
+        if guided:
+            media["timeline_guides"] = [{"frame_index": 0, "image": image}]
+        extra_args = {} if mode is None else {"reference_resize_mode": mode}
+        sampling = SimpleNamespace(width=width, height=height, extra_args=extra_args)
+        prepared = encoder_processing.prepare_encoder_inputs(
+            {"prompt": "test", "multi_modal_data": media}, sampling, task="ref2va"
+        )
+        return prepared.images[0].size
 
+    native = preprocessing.resolve_minimax_h3_reference_image_shape
+    with ref2va_reference_image_short_edge(384):
+        assert encoded_size() == (768, 384)
+        assert encoded_size("diffusers") == (768, 384)
+        assert encoded_size("max") == native(image, reference_resize_mode="max") == (640, 320)
+        assert encoded_size("diffusers", guided=True) == native(
+            image, reference_resize_mode="diffusers", max_area=320 * 160
+        )
+        assert encoded_size("diffusers", guided=True, width=1024, height=512) == (768, 384)
+        with pytest.raises(preprocessing.OmniClientError, match="must be 'max' or 'diffusers'"):
+            encoded_size("bogus")
     with ref2va_reference_image_short_edge(256):
-        override = h3_preprocessing.resolve_minimax_h3_reference_image_shape
-        assert h3_encoder_processing.resolve_minimax_h3_reference_image_shape is override
-        assert set(inspect.signature(original).parameters) <= set(inspect.signature(override).parameters)
-
-        # The real rollout call site: unguided requests pass max_area=None.
-        resized = h3_encoder_processing._prepare_encoder_images("ref2va", [image], height=160, width=288)
-        assert [min(item.size) for item in resized] == [256]
-
-        # Timeline-guided requests still cap the reference to the output canvas area.
-        assert override(image, max_area=canvas_area) == capped_shape
-        # A cap above the requested short edge leaves the override unchanged.
-        assert override(image, max_area=10_000_000) == override(image)
-
-        # "max" still shrinks a reference larger than the short edge, like the default.
-        assert override(image, reference_resize_mode="max") == override(image)
-        multiple = h3_preprocessing.MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE
-        with ref2va_reference_image_short_edge(512):
-            override = h3_preprocessing.resolve_minimax_h3_reference_image_shape
-            # "max" never upscales: a reference shorter than the short edge keeps its size ...
-            assert override(image, reference_resize_mode="max") == (
-                h3_preprocessing._align_multiple(640, multiple),
-                h3_preprocessing._align_multiple(400, multiple),
-            )
-            # ... while "diffusers" scales it up to the short edge, like the override's default.
-            assert override(image, reference_resize_mode="diffusers") == override(image)
-        with pytest.raises(h3_preprocessing.OmniClientError, match="must be 'max' or 'diffusers'"):
-            override(image, reference_resize_mode="bogus")
+        assert encoded_size("max") == (512, 256)
 
 
 def test_request_short_edge_overrides_environment_temporarily(monkeypatch):
@@ -236,6 +236,35 @@ def test_reference_image_short_edge_rejects_invalid_values(monkeypatch, value):
 
 def _identity(**kwargs):
     return kwargs["hidden_states"], kwargs["audio_hidden_states"]
+
+
+def test_ref2va_upstream_limits_fit_the_shared_replay_layout():
+    """A higher upstream reference limit must not overflow the shared NFT/FlowGRPO slots after denoising."""
+    from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
+
+    image = Image.new("RGB", (256, 256))
+    sampling = OmniDiffusionSamplingParams(width=320, height=160)
+
+    def prepare(image_count, **media):
+        media["image"] = [image] * image_count
+        return prepare_encoder_inputs({"prompt": "test", "multi_modal_data": media}, sampling, task="ref2va")
+
+    image_limit = get_diffusion_model_metadata("MiniMaxH3Pipeline").max_multimodal_image_inputs
+    assert image_limit is not None and 1 <= image_limit <= MAX_REF_BLOCKS
+    prepared = prepare(image_limit)
+    metadata, count = serialize_ref_blocks(_IMAGE_REF_BLOCKS * len(prepared.images))
+    assert count == image_limit
+    assert metadata.shape[0] == MAX_REF_BLOCKS
+    with pytest.raises(OmniClientError, match="image references"):
+        prepare(image_limit + 1)
+
+    # Every split is one slot over capacity. Counts must be rejected before decoding the placeholders.
+    extra = MAX_REF_BLOCKS + 1 - image_limit
+    for videos in range(extra + 1):
+        with pytest.raises(OmniClientError, match=r"at most \d+ .*references"):
+            prepare(image_limit, video=[object()] * videos, audio=[object()] * (extra - videos))
 
 
 def test_serialize_ref_blocks_is_fixed_size_with_a_valid_count():

@@ -95,7 +95,7 @@ use_fused_kernels: False
 fused_kernel_options:
 
   # the implementation backend for fused kernels
-  impl_backend: torch
+  impl_backend: auto
 
 # TiledMLP configuration for memory-efficient MLP computation
 tiled_mlp:

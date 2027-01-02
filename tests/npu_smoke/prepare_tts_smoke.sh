@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check optional audio prerequisites and cache the pinned tiny source.
+# Check optional audio prerequisites for Qwen3-TTS smoke tests offline.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -46,16 +46,3 @@ import soundfile
 import sox
 from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
 PY
-
-if [[ "${1:-}" != --check-only ]]; then
-    python3 - <<'PY'
-from huggingface_hub import snapshot_download
-
-# The smoke builder initializes fresh weights from these configs.
-snapshot_download(
-    "optimum-intel-internal-testing/tiny-random-qwen3-tts",
-    revision="6374d605b31381cac6f9577f5e742af2f76ba79c",
-    allow_patterns=["*.json", "merges.txt"],
-)
-PY
-fi
