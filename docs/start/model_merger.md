@@ -1,6 +1,6 @@
 # Offline diffusion model publishing
 
-Last updated: 12/30/2026
+Last updated: 12/31/2026
 
 `verl_omni.model_merger` converts an existing FSDP actor checkpoint into a local
 transformer or self-contained inference pipeline. It follows verl's
@@ -11,12 +11,11 @@ parses and dispatches operations; shared arguments and configuration live in
 publication and selects an `ExportPlan` per architecture: `fsdp_checkpoint.py`
 reads rank checkpoints, `diffusers_contract.py` validates the Diffusers base, and
 `models/` holds each architecture published in a native layout
-(`models/minimax_h3.py` for MiniMax H3).
+(`models/minimax_h3.py` and `models/magi2.py`).
 
 ## Supported architectures
 
-One exporter handles every Diffusers-style training architecture currently
-registered in the repository, independently of the training algorithm:
+The FSDP exporter supports the following layouts.
 
 | Architecture | Canonical transformer | `transformer` output | `pipeline` output |
 | --- | --- | --- | --- |
@@ -27,12 +26,14 @@ registered in the repository, independently of the training algorithm:
 | Wan / Wan2.2 | WanTransformer3DModel | Yes | Yes, preserving an optional base `transformer_2` |
 | LTX-2 | LTX2VideoTransformer3DModel | Yes | Yes, including audio VAE, connectors and vocoder |
 | MiniMax H3 | MiniMaxH3Transformer3DModel | Yes | Yes, converted to the native fused H3 package |
+| MAGI-2 482B | Magi2ForTraining | Native indexed DiT with fused LoRA | Native base and frozen audio, video and text assets |
 | Boogu-Image | BooguImageTransformer2DModel (`boogu-image`) | Yes | Yes, through the canonical external pipeline |
 
-`--output_format transformer` writes a standalone component loadable with its
-canonical class's `from_pretrained()`. `--output_format pipeline` (default)
-replaces the selected complete transformer and preserves all other base
-components and assets. Missing actor parameters are **never** filled from the base.
+For Diffusers models, `--output_format transformer` writes a component loadable
+with its canonical class's `from_pretrained()`. MAGI-2 uses the
+[native indexed layout](#magi-2-native-teacher). The default
+`--output_format pipeline` replaces the trained transformer and preserves the
+other base components. Full-state checkpoints must supply every actor parameter.
 
 For standalone MiniMax H3 output, the base is the canonical Diffusers actor
 transformer. For complete Pipeline output, the base is a native MiniMax H3
@@ -289,6 +290,44 @@ gives the same output, but further training from it also trains the excluded
 layers unless you add `exclude_modules` back to that file. A MiniMax H3 adapter
 trained with VeOmni keeps VeOmni's module names (`dit.blocks.0.attn.qkv_proj`,
 `mlp.fc1`), so only VeOmni can load it, not Diffusers or vLLM-Omni.
+
+## MAGI-2 native teacher
+
+Select the exact adapter evaluated for handoff. The example assumes the
+evaluated policy was `old`. Use `--adapter-name default` for the online actor.
+
+```bash
+python -m verl_omni.model_merger merge --backend fsdp \
+  --local_dir "$STEP/actor" --trust-checkpoint \
+  --base_model "$MAGI_ROOT/base" --target_dir "$OUT/teacher" \
+  --output_format transformer --fuse-lora --adapter-name old --dtype preserve
+
+python -m verl_omni.model_merger test --backend fsdp --test_hf_dir "$OUT/teacher"
+```
+
+Use a trusted LoRA-only FSDP2 checkpoint with the actor's `arch_config` and
+`base_identity` in `huggingface/config.json`. The native base needs the matching
+`config.json`, `model.safetensors.index.json` and all indexed shards. Keep the
+pinned Hub snapshot or download metadata. For an offline copy, record the
+original verified 40-character Hub commit in `base/revision.txt`. The revision
+and the SHA256 of the original index must both match the actor.
+
+The merger reconstructs 88 pairs of LoRA factors and computes each update in
+FP32 before rounding to the original projection dtype. It preserves the other
+768 tensors, including all routed experts, and always writes a new safetensors
+index. The original revision is recorded in the manifest only. Allow at least
+965 GB of additional disk for the DiT and room for the index, filesystem
+overhead and any copied assets. A single unsplit expert tensor can be 16 GiB
+even with a smaller `--max-shard-size`.
+
+For a complete native vLLM-Omni tree, set `--base_model "$MAGI_ROOT"` and
+`--output_format pipeline`. Supply the released `base/audio_latent_stats.safetensors`,
+`text_encoder/`, `turbo_vae/`, `vae/Wan2.2_VAE.pth` and
+`ear_vae/pretrained_weight/ear_vae_44k.pyt`. This puts the merged DiT under
+`base/`. Check the selected adapter and input fingerprints in
+`merge_manifest.json`, then reload the teacher without LoRA in a fresh process
+and compare the 16-step audio and video outputs against the evaluated policy
+before handing it off.
 
 ## Verification and failure semantics
 

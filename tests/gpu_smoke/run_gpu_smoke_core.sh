@@ -68,4 +68,8 @@ run_test 12 "MiniCPM-o 4.5 duplex streaming encoder" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
     python3 -m pytest -q -p no:cacheprovider --timeout=300 tests/models/test_minicpm_o_duplex_encoder.py
 
+run_test 13 "MAGI-2 FlashAttention sink and LoRA tests" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" \
+    python3 -m pytest -s tests/models/test_magi2_transformer_gpu.py
+
 gpu_smoke_summary

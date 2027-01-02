@@ -18,6 +18,7 @@ from pathlib import Path
 from safetensors import safe_open
 
 from .architectures import _PIPELINES, _TRANSFORMERS
+from .models import magi2
 from .utils import (
     MANIFEST_NAME,
     inventory,
@@ -29,23 +30,14 @@ from .utils import (
 )
 
 
-def validate_artifact(target: str | Path) -> dict:
-    """Check portable output hashes, indexes and tensor metadata without source checkpoints."""
-    root = Path(target)
-    manifest = read_json(root / MANIFEST_NAME)
+def _check_component(root: Path, manifest: dict) -> str | None:
     adapter = manifest.get("artifact_type") == "peft_adapter"
-    if (
-        type(manifest.get("schema_version")) is not int
-        or manifest["schema_version"] != 1
-        or manifest.get("artifact_type")
-        not in {
-            "diffusers_pipeline",
-            "diffusers_transformer",
-            "minimax_h3_pipeline",
-            "peft_adapter",
-        }
-        or (manifest.get("architecture") != "peft" if adapter else manifest.get("architecture") not in _TRANSFORMERS)
-    ):
+    if manifest.get("artifact_type") not in {
+        "diffusers_pipeline",
+        "diffusers_transformer",
+        "minimax_h3_pipeline",
+        "peft_adapter",
+    } or (manifest.get("architecture") != "peft" if adapter else manifest.get("architecture") not in _TRANSFORMERS):
         raise ValueError("Unsupported merge manifest")
     component = manifest.get("trained_components")
     directory = manifest.get("tensor_directory")
@@ -76,6 +68,18 @@ def validate_artifact(target: str | Path) -> dict:
             raise ValueError("Transformer config conflicts with manifest")
     if pipeline and read_json(root / "model_index.json").get("_class_name") != manifest["architecture"]:
         raise ValueError("Pipeline config conflicts with manifest")
+    return "adapter_model.safetensors" if adapter else ("model.safetensors" if native_h3 else None)
+
+
+def validate_artifact(target: str | Path) -> dict:
+    """Check portable output hashes, indexes and tensor metadata without source checkpoints."""
+    root = Path(target)
+    manifest = read_json(root / MANIFEST_NAME)
+    if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
+        raise ValueError("Unsupported merge manifest")
+    native_magi2 = manifest.get("artifact_type") in ("magi2_pipeline", "magi2_transformer")
+    if not native_magi2:
+        weights_name = _check_component(root, manifest)
     files = manifest.get("files")
     if not isinstance(files, dict) or not files or MANIFEST_NAME in files:
         raise ValueError("Invalid output inventory")
@@ -90,8 +94,10 @@ def validate_artifact(target: str | Path) -> dict:
         raise ValueError("Output file inventory mismatch or external symlink")
     if inventory(root, [root / name for name in files]) != files:
         raise ValueError("Output checksum mismatch")
-    weights_name = "adapter_model.safetensors" if adapter else ("model.safetensors" if native_h3 else None)
-    mapping = weight_files(root / directory, weights_name)
+    if native_magi2:
+        mapping = magi2.validate_native_export(root, manifest)
+    else:
+        mapping = weight_files(root / manifest["tensor_directory"], weights_name)
     if set(mapping) != set(manifest.get("tensors", {})):
         raise ValueError("Output tensor inventory mismatch")
     for path in set(mapping.values()):

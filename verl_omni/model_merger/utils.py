@@ -172,6 +172,7 @@ def write_weights(
     budget: int,
     *,
     weights_name: str | None = None,
+    require_index: bool = False,
 ) -> dict[str, dict]:
     """Write bounded safetensors shards and verify every reopened tensor against its source."""
     weights_name = weights_name or WEIGHTS_NAME
@@ -216,12 +217,13 @@ def write_weights(
     if not specs:
         raise ValueError("Cannot publish an empty transformer")
     weight_map = {}
+    indexed = require_index or len(shards) > 1
     for number, (path, keys) in enumerate(shards, 1):
         stem = weights_name.removesuffix(".safetensors")
-        name = weights_name if len(shards) == 1 else f"{stem}-{number:05d}-of-{len(shards):05d}.safetensors"
+        name = f"{stem}-{number:05d}-of-{len(shards):05d}.safetensors" if indexed else weights_name
         path.rename(root / name)
         weight_map.update(dict.fromkeys(keys, name))
-    if len(shards) > 1:
+    if indexed:
         write_json(
             root / f"{weights_name}.index.json",
             {"metadata": {"total_size": total_bytes}, "weight_map": weight_map},
@@ -229,12 +231,20 @@ def write_weights(
     return specs
 
 
-def weight_files(root: Path, weights_name: str | None = None) -> dict[str, Path]:
+def weight_files(
+    root: Path,
+    weights_name: str | None = None,
+    *,
+    require_index: bool = False,
+    sidecars: tuple[str, ...] = (),
+) -> dict[str, Path]:
     """Read and check an unambiguous safetensors index or single-file checkpoint."""
     weights_name = weights_name or WEIGHTS_NAME
     single, index = root / weights_name, root / (weights_name + ".index.json")
-    files = set(root.glob("*.safetensors"))
-    if single.is_file() and index.exists():
+    files = set(root.glob("*.safetensors")) - {root / name for name in sidecars}
+    if require_index and not index.is_file():
+        raise ValueError(f"Missing required safetensors index: {index.name}")
+    if single.is_file() and index.exists() and (not require_index or files != {single}):
         raise ValueError("Both single-file weights and a shard index are present")
     if index.is_file():
         mapping = read_json(index).get("weight_map")

@@ -36,7 +36,7 @@ from .diffusers_contract import (
 )
 from .fsdp_checkpoint import local_tensor, model_rank_files, read_weight, reconstruct_tensor
 from .lora import LORA_METADATA_NAME, LoRAPlan, fuse_lora, plan_lora_fusion
-from .models import minimax_h3
+from .models import magi2, minimax_h3
 from .output_validation import validate_artifact
 from .utils import (
     MANIFEST_NAME,
@@ -318,11 +318,27 @@ class FSDPModelMerger(BaseModelMerger):
         return base, source_config_path, target
 
     def _resolve_publish_target(
-        self, base: Path
+        self, base: Path, source_config_path: Path
     ) -> tuple[str, Path, dict | None, bool, Path, dict, str, _NativeExportPlanner | None]:
+        pipeline_output = self.config.output_format == "pipeline"
+        if read_json(source_config_path).get("_class_name") == "Magi2ForTraining":
+            model_root = base / "base" if pipeline_output else base
+            if model_root.is_symlink():
+                raise ValueError("Component directory symlinks are unsupported")
+            index_path = model_root / "model.safetensors.index.json"
+            return (
+                "base",
+                index_path,
+                read_json(index_path),
+                pipeline_output,
+                model_root,
+                read_json(model_root / "config.json"),
+                magi2.PIPELINE,
+                magi2.plan_native_export,
+            )
+
         index_path = base / "model_index.json"
         index = read_json(index_path) if index_path.is_file() else None
-        pipeline_output = self.config.output_format == "pipeline"
         if pipeline_output and index is None:
             raise ValueError("Pipeline export requires a complete base pipeline; use output_format=transformer")
         component = "transformer"
@@ -332,11 +348,13 @@ class FSDPModelMerger(BaseModelMerger):
         component_config = read_json(model_root / "config.json")
         architecture = resolve_architecture(index, component_config)
         native_plan = _NATIVE_EXPORTS.get(architecture)
-        if native_plan is not None and index is not None and not pipeline_output:
-            raise ValueError(
-                f"Standalone {architecture} export requires a canonical Diffusers transformer "
-                "base, not a native pipeline"
-            )
+        if native_plan is not None and not pipeline_output:
+            if index is not None:
+                raise ValueError(
+                    f"Standalone {architecture} export requires a canonical Diffusers transformer "
+                    "base, not a native pipeline"
+                )
+            native_plan = None
         return component, index_path, index, pipeline_output, model_root, component_config, architecture, native_plan
 
     def _collect_inventories(
@@ -349,21 +367,23 @@ class FSDPModelMerger(BaseModelMerger):
         index: dict | None,
         index_path: Path,
         pipeline_output: bool,
-    ) -> tuple[list[Path], dict, dict, dict]:
+        native_files: set[Path] | None,
+    ) -> tuple[list[Path], dict, dict]:
         if pipeline_output:
             base_files = tree_files(base)
             if any(path.suffix == ".py" for path in base_files) and not self.config.trust_remote_code:
                 raise ValueError(
                     "Pipeline contains Python assets; pass --trust-remote-code for this audited local base"
                 )
+        elif native_files is not None:
+            base_files = sorted(native_files | {model_root / "config.json"})
         else:
             base_files = sorted(set(weight_files(model_root).values()) | {model_root / "config.json"})
             if index is not None:
                 base_files.append(index_path)
         source_inventory = inventory(source, source_files)
         source_config_inventory = inventory(source_config_path.parent, [source_config_path])
-        base_inventory = inventory(base, base_files)
-        return base_files, source_inventory, source_config_inventory, base_inventory
+        return base_files, source_inventory, source_config_inventory
 
     def _casting_weights(self, plan: ExportPlan) -> Callable[[], Iterator[tuple[str, torch.Tensor]]]:
         dtype = None if self.config.dtype == "preserve" else getattr(torch, self.config.dtype)
@@ -516,18 +536,27 @@ class FSDPModelMerger(BaseModelMerger):
         if has_lora:
             source_files.append(lora_metadata_path)
         component, index_path, index, pipeline_output, model_root, component_config, architecture, native_plan = (
-            self._resolve_publish_target(base)
-        )
-        base_files, source_inventory, source_config_inventory, base_inventory = self._collect_inventories(
-            base, model_root, source, source_files, source_config_path, index, index_path, pipeline_output
+            self._resolve_publish_target(base, source_config_path)
         )
         plan = (
             native_plan(self, base, model_root, source_config_path, lora_metadata)
-            if native_plan is not None and pipeline_output
+            if native_plan is not None
             else self._plan_diffusers_export(
                 base, model_root, source_config_path, architecture, component, pipeline_output, lora_metadata
             )
         )
+        base_files, source_inventory, source_config_inventory = self._collect_inventories(
+            base,
+            model_root,
+            source,
+            source_files,
+            source_config_path,
+            index,
+            index_path,
+            pipeline_output,
+            plan.trained_weight_files if native_plan is not None else None,
+        )
+        base_inventory = inventory(base, base_files)
         weights = self._casting_weights(plan)
         with publication_directory(target) as staging:
             tensor_directory = component if pipeline_output else "."
@@ -536,6 +565,7 @@ class FSDPModelMerger(BaseModelMerger):
                 weights(),
                 self.config.max_shard_size,
                 weights_name=plan.weights_name,
+                require_index=plan.require_index,
             )
             rewritten, copied = self._copy_base_assets(
                 staging, plan, base, base_files, pipeline_output, model_root, base_inventory
