@@ -24,6 +24,7 @@ from . import (
     ltx2_dual_grpo,
     ltx2_flow_grpo,
     ltx2_omni_nft,
+    magi2_anyflow2,
     minicpm,
     minimax_h3_diffusion_nft,
     minimax_h3_flow_grpo,
@@ -98,6 +99,7 @@ __all__ += list(ltx2_dual_grpo.__all__)
 __all__ += list(ltx2_flow_grpo.__all__)
 __all__ += list(ltx2_omni_nft.__all__)
 __all__ += list(ltx2_diffusion_art.__all__)
+__all__ += ["magi2_anyflow2"]
 __all__ += list(minicpm.__all__)
 __all__ += list(minimax_h3_diffusion_nft.__all__)
 __all__ += list(minimax_h3_flow_grpo.__all__)
