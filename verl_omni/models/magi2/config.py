@@ -14,7 +14,10 @@
 
 """Architecture of the MAGI-2 482B checkpoint and its small test variants."""
 
+import hashlib
+import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 
@@ -81,6 +84,30 @@ def magi2_lora_targets() -> tuple[str, ...]:
         for layer in range(Magi2Architecture.layers)
         for name in (attention if layer in Magi2Architecture.expert_layers else attention + dense)
     )
+
+
+def magi2_checkpoint_identity(index: Path, *, required: bool = True) -> dict[str, str] | None:
+    """Record a pinned MAGI-2 revision together with its exact shard index digest."""
+    # Resolve the directory rather than the index, which may link into blobs/.
+    base = index.parent.resolve()
+    revisions = {p.name.lower() for p in (base, base.parent) if p.parent.name == "snapshots"}
+    metadata = Path(".cache/huggingface/download")
+    for source in (
+        base / metadata / f"{index.name}.metadata",
+        base.parent / metadata / base.name / f"{index.name}.metadata",
+        base / "revision.txt",
+    ):
+        if source.is_file():
+            with source.open(encoding="utf-8") as stream:
+                revisions.add(stream.readline().strip().lower())
+    if not revisions and not required:
+        return None
+    if len(revisions) != 1 or not re.fullmatch(r"[0-9a-f]{40}", revision := next(iter(revisions))):
+        raise ValueError(
+            f"Expected one MAGI-2 base revision for {index}. Use a pinned Hub download or record its "
+            f"40-character commit SHA in {base / 'revision.txt'}."
+        )
+    return {"revision": revision, "index_sha256": hashlib.sha256(index.read_bytes()).hexdigest()}
 
 
 def magi2_rope_bands(count: int) -> torch.Tensor:
