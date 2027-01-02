@@ -99,9 +99,7 @@ class Magi2OmniNFT(DiffusionModelBase):
 
             assert isinstance(module, Magi2ForTraining)
             load_magi2_actor_state(module, mesh, index, seed=seed, lora_rank=rank)
-            identity = magi2_checkpoint_identity(index, required=False)
-            if identity is not None:
-                module.config.base_identity = identity
+            module.config.base_identity = magi2_checkpoint_identity(index, required=False)
 
         return FSDP2LoadPlan(build, load)
 
