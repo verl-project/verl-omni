@@ -51,9 +51,10 @@ The test workflows start only after a maintainer applies a CI label such as
 `ready-for-ci`; see [CI/CD Layers](docs/contributing/ci_cd.md) for the rule.
 
 The `check_pr_format` workflow checks the PR title and description automatically
-on every open pull request on open, push, reopen or edit.
-Keep every section of the PR template and write `N/A` where a section does
-not apply.
+on every open pull request on open, push, reopen, edit, or draft-state change.
+Keep every section and checklist item of the PR template (write `N/A` where a
+non-checklist section does not apply), and check every box and fill in every
+`...` placeholder before marking the PR ready for review.
 
 ## Testing
 
@@ -147,7 +148,7 @@ Thanks for submitting a PR! To streamline reviews:
   current values.
 - Adhere to our pre-commit lint rules and ensure all checks pass.
 - Update docs for any user-facing changes.
-- Add or update tests in the CI workflows, or explain why tests aren't applicable.
+- Add or update CPU unit tests (`tests/<module>/test_*_on_cpu.py`, auto-collected without editing `.github/workflows/`), or explain why tests aren't applicable.
 
 ## AI-Assisted Contributions
 

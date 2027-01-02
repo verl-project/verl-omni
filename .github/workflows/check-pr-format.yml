@@ -4,7 +4,7 @@ name: check_pr_format
 # pull_request_target is safe: fork PRs get the verdict without the approval step.
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
