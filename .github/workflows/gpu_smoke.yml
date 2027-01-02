@@ -16,6 +16,7 @@ on:
       - "tests/pipelines/**"
       - "tests/special_e2e/**"
       - "tests/utils/**"
+      - "tests/smoke_rendezvous.py"
       - "tests/model_merger/**"
       - "pyproject.toml"
       - .github/workflows/gpu_smoke.yml
@@ -109,6 +110,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CHANGED_FILES_COUNT: ${{ steps.resolve-mode.outputs.changed-files }}
+          UV_HTTP_RETRIES: "5"
         run: |
           mode="${{ steps.resolve-mode.outputs.mode }}"
 

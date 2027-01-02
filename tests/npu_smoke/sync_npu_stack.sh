@@ -32,6 +32,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC_ROOT="${NPU_SYNC_SRC_ROOT:-/workspace/src}"
+RETRY_HELPER="${RETRY_HELPER:-${REPO_ROOT}/.github/actions/run-with-retry/run_with_retry.sh}"
 
 # Mirrors docker/Dockerfile.npu (test_pin_sync.py asserts the shared pins
 # stay in sync). The a2 variant matches this CI pool's 910B4 devices.
@@ -79,9 +80,31 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 set -u
 
 pip_install() {
-    python3 -m pip install "$@" \
+    bash "${RETRY_HELPER}" python3 -m pip install "$@" \
         --extra-index-url "${ASCEND_PIP_INDEX_URL}" \
         --extra-index-url "${PYTORCH_CPU_INDEX_URL}"
+}
+
+git_clone_fresh() {
+    local dest="$1"
+    local entries
+    shift
+    local rel="${dest#"${SRC_ROOT}/"}"
+    [[ -n "${SRC_ROOT}" && "${SRC_ROOT}" != "/" && -n "${dest}" && "${dest}" != "/" \
+        && "${dest}" == "${SRC_ROOT}/"* && -n "${rel}" && "${rel}" != "." && "${rel}" != "/"* \
+        && "${dest}" != *"/.."* && "${dest}" != "../"* ]] || {
+        echo "Refusing to clean unsafe clone destination: ${dest}" >&2
+        return 2
+    }
+    if [[ -e "${dest}" || -L "${dest}" ]] && {
+        [[ -L "${dest}" || ! -d "${dest}" ]] \
+            || ! entries="$(find "${dest}" -mindepth 1 -maxdepth 1 -printf x -quit)" \
+            || [[ -n "${entries}" ]]
+    }; then
+        echo "Refusing to replace existing clone destination: ${dest}" >&2
+        return 2
+    fi
+    bash "${RETRY_HELPER}" bash -c 'rm -rf -- "$1" && shift && git clone "$@"' _ "${dest}" "$@"
 }
 
 # 1. torch and torch-npu: the generation the pinned vllm-ascend requires; the base image may
@@ -92,9 +115,9 @@ pip_install "torch==${TORCH_PIN}" "torchvision==${TORCHVISION_PIN}" "torchaudio=
 
 # 2. vllm at the pyproject tag, empty target (no CUDA kernels on NPU).
 if [[ ! -d "${SRC_ROOT}/vllm/.git" ]]; then
-    git clone --depth 1 -b "${VLLM_TAG}" https://github.com/vllm-project/vllm.git "${SRC_ROOT}/vllm"
+    git_clone_fresh "${SRC_ROOT}/vllm" --depth 1 -b "${VLLM_TAG}" https://github.com/vllm-project/vllm.git "${SRC_ROOT}/vllm"
 else
-    git -C "${SRC_ROOT}/vllm" fetch --depth 1 origin "refs/tags/${VLLM_TAG}:refs/tags/${VLLM_TAG}"
+    bash "${RETRY_HELPER}" git -C "${SRC_ROOT}/vllm" fetch --depth 1 origin "refs/tags/${VLLM_TAG}:refs/tags/${VLLM_TAG}"
     git -C "${SRC_ROOT}/vllm" checkout --detach "${VLLM_TAG}"
 fi
 log "installing vllm ${VLLM_TAG} (empty target)"
@@ -106,13 +129,13 @@ log "installing vllm ${VLLM_TAG} (empty target)"
 
 # 3. vllm-ascend at the pin, pure-python.
 if [[ ! -d "${SRC_ROOT}/vllm-ascend/.git" ]]; then
-    git clone https://github.com/vllm-project/vllm-ascend.git "${SRC_ROOT}/vllm-ascend"
+    git_clone_fresh "${SRC_ROOT}/vllm-ascend" https://github.com/vllm-project/vllm-ascend.git "${SRC_ROOT}/vllm-ascend"
 fi
-git -C "${SRC_ROOT}/vllm-ascend" fetch origin "${VLLM_ASCEND_PIN}" --depth 1
+bash "${RETRY_HELPER}" git -C "${SRC_ROOT}/vllm-ascend" fetch origin "${VLLM_ASCEND_PIN}" --depth 1
 git -C "${SRC_ROOT}/vllm-ascend" checkout --detach "${VLLM_ASCEND_PIN}"
 # Drop op binaries built for the previous generation before the pure-python install.
 git -C "${SRC_ROOT}/vllm-ascend" clean -xffd
-git -C "${SRC_ROOT}/vllm-ascend" submodule update --init --recursive
+bash "${RETRY_HELPER}" git -C "${SRC_ROOT}/vllm-ascend" submodule update --init --recursive
 log "installing vllm-ascend ${VLLM_ASCEND_PIN} (pure-python)"
 (
     cd "${SRC_ROOT}/vllm-ascend"
@@ -171,9 +194,9 @@ log "installing vllm-ascend ${VLLM_ASCEND_PIN} (pure-python)"
 
 # 4. vllm-omni at the pin, npu target.
 if [[ ! -d "${SRC_ROOT}/vllm-omni/.git" ]]; then
-    git clone https://github.com/vllm-project/vllm-omni.git "${SRC_ROOT}/vllm-omni"
+    git_clone_fresh "${SRC_ROOT}/vllm-omni" https://github.com/vllm-project/vllm-omni.git "${SRC_ROOT}/vllm-omni"
 fi
-git -C "${SRC_ROOT}/vllm-omni" fetch origin "${VLLM_OMNI_PIN}" --depth 1
+bash "${RETRY_HELPER}" git -C "${SRC_ROOT}/vllm-omni" fetch origin "${VLLM_OMNI_PIN}" --depth 1
 git -C "${SRC_ROOT}/vllm-omni" checkout --detach "${VLLM_OMNI_PIN}"
 log "installing vllm-omni ${VLLM_OMNI_PIN} (npu target)"
 (
@@ -184,9 +207,9 @@ log "installing vllm-omni ${VLLM_OMNI_PIN} (npu target)"
 # 5. verl at the pin (the base image usually already carries it).
 if [[ ! -d "${SRC_ROOT}/verl/.git" ]] || [[ "$(git -C "${SRC_ROOT}/verl" rev-parse HEAD)" != "${VERL_PIN}" ]]; then
     if [[ ! -d "${SRC_ROOT}/verl/.git" ]]; then
-        git clone https://github.com/verl-project/verl.git "${SRC_ROOT}/verl"
+        git_clone_fresh "${SRC_ROOT}/verl" https://github.com/verl-project/verl.git "${SRC_ROOT}/verl"
     fi
-    git -C "${SRC_ROOT}/verl" fetch origin "${VERL_PIN}" --depth 1
+    bash "${RETRY_HELPER}" git -C "${SRC_ROOT}/verl" fetch origin "${VERL_PIN}" --depth 1
     git -C "${SRC_ROOT}/verl" checkout --detach "${VERL_PIN}"
     log "installing verl ${VERL_PIN}"
     (cd "${SRC_ROOT}/verl" && pip_install -e .)

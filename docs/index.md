@@ -1,6 +1,6 @@
 # Welcome to VeRL-Omni's documentation!
 
-Last updated: 12/30/2026
+Last updated: 12/31/2026
 
 [VeRL-Omni](https://github.com/verl-project/verl-omni) is a general RL training framework focused on multimodal generative models, built on top of [verl](https://github.com/verl-project/verl). It originated from the multi-modal generation RL effort in `verl`, and now has a dedicated home so it can evolve in a more focused way.
 
@@ -35,6 +35,7 @@ start/install_mlu.md
 start/models.md
 start/flowgrpo_quickstart.md
 start/diffusion_v1.md
+start/omni_v1.md
 start/multi_node_training.md
 start/model_merger.md
 start/metrics.md
@@ -87,6 +88,7 @@ algo/omni_opd.md
 algo/deterministic_post_training.md
 algo/true_on_policy.md
 algo/rl_kernel_zero_mismatch.md
+algo/duplex_grpo.md
 algo/performance.md
 ```
 
@@ -136,11 +138,13 @@ examples/boogu_image/diffusionnft_trainer_boogu_image.md
 examples/cosmos3/flowgrpo_trainer_cosmos3.md
 examples/bagel/flowgrpo_trainer_bagel.md
 examples/gspo_trainer.md
+examples/fish_realtime1/grpo_trainer_fish_realtime1.md
 examples/qwen3_omni/gspo_trainer_qwen3_omni.md
 examples/dapo_trainer.md
 examples/stage_skip.md
 examples/qwen3_tts/grpo_trainer_qwen3_tts.md
 examples/minicpm_o/opd_trainer_minicpm_o.md
+examples/minicpm_o/grpo_trainer_minicpm_o.md
 ```
 
 ```{toctree}
@@ -184,6 +188,7 @@ contributing/testing_guide.md
 contributing/testing_a_new_model.md
 contributing/integrating_prompt_embedding_cache.md
 contributing/integrating_an_omni_model.md
+contributing/integrating_a_duplex_model.md
 contributing/integrating_a_diffusion_model.md
 contributing/integrating_an_i2i_diffusion_model.md
 contributing/integrating_a_non_diffusers_model.md
@@ -201,6 +206,7 @@ contributing/common_pitfalls.md
 :caption: Community
 
 community/governance.md
+community/ai-collaboration.md
 ```
 
 ## Contribution

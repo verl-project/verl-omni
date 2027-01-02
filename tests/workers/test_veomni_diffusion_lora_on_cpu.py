@@ -85,7 +85,7 @@ def test_lora_config_maps_verl_omni_fields_to_veomni_names():
     assert "lora_adapter" not in config
 
 
-def test_lora_config_requires_pinned_veomni_lora(monkeypatch):
+def test_lora_config_reports_missing_veomni_lora(monkeypatch):
     engine = make_veomni_engine(lora_rank=64, target_modules=["to_q"])
     real_import = builtins.__import__
 
@@ -95,7 +95,7 @@ def test_lora_config_requires_pinned_veomni_lora(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", import_without_veomni_lora)
-    with pytest.raises(RuntimeError, match=r"veomni==0\.1\.14"):
+    with pytest.raises(RuntimeError, match=r"requires the veomni\.lora module.*\[veomni\]"):
         engine._build_veomni_lora_config()
 
 

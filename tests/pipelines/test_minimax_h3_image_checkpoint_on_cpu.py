@@ -21,7 +21,7 @@ from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Transf
 from safetensors.torch import load_file, save_file
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
 
-from verl_omni.model_merger.fsdp_model_merger import _h3_conversion_plan
+from verl_omni.model_merger.models.minimax_h3 import conversion_plan
 from verl_omni.pipelines.minimax_h3_image_diffusion_nft import checkpoint as ckpt
 
 _HEADS, _HEAD_DIM, _HIDDEN, _FFN = 2, 16, 32, 48
@@ -104,7 +104,7 @@ def _native_config(actor: MiniMaxH3Transformer3DModel) -> dict:
 def _native_state(actor: MiniMaxH3Transformer3DModel) -> dict[str, torch.Tensor]:
     """Audio-free native state built with the model merger's independent Diffusers -> native rules."""
     state = {name: value for name, value in actor.state_dict().items() if not name.startswith("audio_proj_")}
-    plan = _h3_conversion_plan({name: tuple(value.shape) for name, value in state.items()})
+    plan = conversion_plan({name: tuple(value.shape) for name, value in state.items()})
     native = {}
     for target, (kind, names) in plan.items():
         values = [state[name] for name in names]
@@ -231,7 +231,7 @@ class TestStateDictRoundTrip:
             for name, tensor in actor.state_dict().items()
             if not name.startswith("audio_proj_")
         }
-        plan = _h3_conversion_plan(shapes)
+        plan = conversion_plan(shapes)
         for native_name, (kind, diffusers_names) in plan.items():
             assert ckpt.native_sources(native_name) == diffusers_names
             if kind == "identity":

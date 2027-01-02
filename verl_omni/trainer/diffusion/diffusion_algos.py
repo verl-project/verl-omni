@@ -152,7 +152,9 @@ class DiffusionLossFn(ABC):
         the batch unchanged because offline preference data plus reference
         predictions provide the loss inputs directly. Forward-process online
         losses such as DiffusionNFT, and online DPO override this hook to turn final-latent
-        rollouts and rewards into loss-specific actor tensors.
+        rollouts and rewards into loss-specific actor tensors. Hooks that draw
+        random values on the V1 driver can opt into deterministic replay by
+        declaring an optional keyword-only ``actor_batch_generator``.
         """
         return batch
 
@@ -1704,6 +1706,8 @@ class DGPOLoss(DiffusionLossFn):
         batch: DataProto,
         reward_tensor: torch.Tensor,
         config: Any,
+        *,
+        actor_batch_generator: torch.Generator | None = None,
     ) -> DataProto:
         """Turn ODE rollouts into DGPO actor tensors: advantages, groups, shared timesteps and noise."""
         algorithm_cfg = config.algorithm
@@ -1733,10 +1737,13 @@ class DGPOLoss(DiffusionLossFn):
             timestep_range=getattr(algorithm_cfg, "train_timestep_range", None),
             count=getattr(algorithm_cfg, "train_timestep_count", None),
             timestep_fraction=algorithm_cfg.timestep_fraction,
+            generator=actor_batch_generator,
         ).long()
         latents = batch.batch["latents_clean"]
         num_steps = train_timesteps.shape[1]
-        group_noise = torch.randn(int(counts.size), num_steps, *latents.shape[1:], dtype=torch.float32)
+        group_noise = torch.randn(
+            int(counts.size), num_steps, *latents.shape[1:], dtype=torch.float32, generator=actor_batch_generator
+        )
         forward_noise = group_noise[group_index]
 
         batch.batch["train_timesteps"] = train_timesteps
@@ -1892,6 +1899,8 @@ class AWMLoss(DiffusionLossFn):
         batch: DataProto,
         reward_tensor: torch.Tensor,
         config: Any,
+        *,
+        actor_batch_generator: torch.Generator | None = None,
     ) -> DataProto:
         """Turn ODE rollouts into AWM actor tensors: GRPO group advantages and shared training timesteps."""
         algorithm_cfg = config.algorithm
@@ -1913,6 +1922,7 @@ class AWMLoss(DiffusionLossFn):
             timestep_range=getattr(algorithm_cfg, "train_timestep_range", None),
             count=getattr(algorithm_cfg, "train_timestep_count", None),
             timestep_fraction=algorithm_cfg.timestep_fraction,
+            generator=actor_batch_generator,
         ).long()
         num_steps = train_timesteps.shape[1]
         batch.batch["train_timesteps"] = train_timesteps
@@ -2078,7 +2088,13 @@ class CRDLoss(DiffusionLossFn):
             raise ValueError("CRD config is not supported: " + "; ".join(problems) + ".")
 
     @staticmethod
-    def prepare_actor_batch(batch: DataProto, reward_tensor: torch.Tensor, config: Any) -> DataProto:
+    def prepare_actor_batch(
+        batch: DataProto,
+        reward_tensor: torch.Tensor,
+        config: Any,
+        *,
+        actor_batch_generator: torch.Generator | None = None,
+    ) -> DataProto:
         """Keep complete prompt groups and draw independent forward noise per sample."""
         algorithm_cfg = config.algorithm
         if "uid" not in batch.non_tensor_batch:
@@ -2107,12 +2123,15 @@ class CRDLoss(DiffusionLossFn):
             timestep_range=getattr(algorithm_cfg, "train_timestep_range", None),
             count=getattr(algorithm_cfg, "train_timestep_count", None),
             timestep_fraction=algorithm_cfg.timestep_fraction,
+            generator=actor_batch_generator,
             min_timestep=0,
             loss_name="CRD",
         )
         latents = batch.batch["latents_clean"]
         num_steps = train_timesteps.shape[1]
-        forward_noise = torch.randn(len(latents), num_steps, *latents.shape[1:], dtype=torch.float32)
+        forward_noise = torch.randn(
+            len(latents), num_steps, *latents.shape[1:], dtype=torch.float32, generator=actor_batch_generator
+        )
 
         batch.batch["train_timesteps"] = train_timesteps
         batch.batch["forward_noise"] = forward_noise

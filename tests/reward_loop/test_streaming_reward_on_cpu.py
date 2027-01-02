@@ -21,7 +21,7 @@ import torch
 from omegaconf import OmegaConf
 from verl.protocol import DataProto
 
-from verl_omni.pipelines.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
+from verl_omni.protocol.rollout_media import ArtifactContractError, MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_manager.multi import MultiVisualRewardManager
 from verl_omni.reward_loop.streaming import create_async_reward_client, merge_reward_outputs
 from verl_omni.utils.misc.config import validate_config
@@ -155,17 +155,16 @@ def test_legacy_streaming_ignores_named_switch(separate, enabled):
     ("launcher", "backend", "message"),
     [
         ("v1", "unknown", "native or engine"),
-        ("v0", "native", "V1 synchronous"),
         ("omni", "native", "Omni entrypoint"),
     ],
 )
 def test_launchers_reject_before_ray(monkeypatch, launcher, backend, message):
-    from verl_omni.trainer import main_diffusion, main_diffusion_v1, main_omni
+    from verl_omni.trainer import main_diffusion_v1, main_omni
 
     config = _config(enabled=True)
     config.reward.models.quality.backend = backend
     monkeypatch.setattr(main_diffusion_v1.ray, "is_initialized", lambda: pytest.fail("Ray must not start"))
-    launch = {"v0": main_diffusion.run_diffusion, "v1": main_diffusion_v1.run_diffusion_v1, "omni": main_omni.run_omni}
+    launch = {"v1": main_diffusion_v1.run_diffusion_v1, "omni": main_omni.run_omni}
     with pytest.raises(ValueError, match=message):
         launch[launcher](config)
 

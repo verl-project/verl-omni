@@ -1,6 +1,6 @@
 # Installation (Intel GPU)
 
-Last updated: 12/06/2026
+Last updated: 12/30/2026
 
 For NVIDIA GPU, see the {doc}`GPU installation guide <install>`. For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -193,13 +193,12 @@ FSDP2 with CPU offload on Arc Pro B60: verl's parameter and optimizer offload an
 own `CPUOffloadPolicy` (`fsdp_config.offload_policy=True`), for FlowGRPO with LoRA and
 full fine-tuning, DiffusionNFT and online DPO.
 
-FlowGRPO with the trainer and rollout on separate GPUs, synchronous and fully
-async (`run_flowgrpo_qwen_image_separate.sh` and
-`run_flowgrpo_qwen_image_v1_separate_async.sh`), also runs on Arc Pro B60 and
+FlowGRPO with the trainer and rollout on separate GPUs, fully async
+(`run_flowgrpo_qwen_image_v1_separate_async.sh`), also runs on Arc Pro B60 and
 B70. Weights sync through the XCCL checkpoint engine from verl-hardware-plugin,
 which registers under both `nccl` and `xccl`, so recipes keep the default
-`checkpoint_engine.backend=nccl`. The two smoke scripts pre-check `nccl` by
-importing the CUDA engine, so on Intel GPU run them with `CKPT_BACKEND=xccl`,
+`checkpoint_engine.backend=nccl`. The smoke script pre-checks `nccl` by
+importing the CUDA engine, so on Intel GPU run it with `CKPT_BACKEND=xccl`,
 which selects the XCCL engine and pre-checks it instead.
 
 Omni-modality training (`main_omni`) on Arc Pro B70, with

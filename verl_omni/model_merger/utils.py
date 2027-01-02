@@ -18,7 +18,9 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
+import traceback
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -166,6 +168,28 @@ def publication_directory(target: Path) -> Iterator[Path]:
 def tensor_spec(tensor: torch.Tensor) -> dict:
     """Describe a tensor without embedding its values in JSON."""
     return {"shape": list(tensor.shape), "dtype": str(tensor.dtype).removeprefix("torch.")}
+
+
+@contextmanager
+def release_mapped_tensors_on_error() -> Iterator[None]:
+    """Release writer and verifier traceback locals before NFS removes mapped files."""
+    caller_error = sys.exception()
+    try:
+        yield
+    except BaseException as error:
+        # A wrapper may retain the actual I/O failure. Stop at any enclosing caller's handler.
+        pending = [error]
+        seen = {id(caller_error)}
+        while pending:
+            current = pending.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            pending.extend(exc for exc in (current.__cause__, current.__context__) if exc is not None)
+            if isinstance(current, BaseExceptionGroup):
+                pending.extend(current.exceptions)
+        raise
 
 
 def verify_and_release_weights(path: Path, state: dict[str, torch.Tensor]) -> dict[str, dict]:

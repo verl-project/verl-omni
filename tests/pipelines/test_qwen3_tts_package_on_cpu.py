@@ -238,3 +238,119 @@ def test_packed_actor_logits_match_per_sample_forwards(tmp_path, num_samples):
         torch.testing.assert_close(packed[0, offsets[index] : offsets[index] + response_len], single[0, :response_len])
     assert packed.shape == (1, offsets[-1] + 1, 64)
     assert packed[0, offsets[-1]].count_nonzero() == 0
+
+
+def test_offline_qwen3_tts_builder_produces_loadable_16_codebook_checkpoint(tmp_path, monkeypatch):
+    """Offline builder must satisfy qwen_tts, verl_omni, and vllm_omni contracts with zero Hub traffic."""
+    import huggingface_hub
+    import transformers.utils.hub as transformers_hub
+    from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSForConditionalGeneration
+    from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Model
+    from transformers import AutoFeatureExtractor, AutoTokenizer
+    from vllm_omni.model_executor.models.qwen3_tts.configuration_qwen3_tts import (
+        Qwen3TTSConfig as VllmOmniQwen3TTSConfig,
+    )
+    from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
+        Qwen3TTSTokenizerV2Config as VllmOmniTokenizerV2Config,
+    )
+
+    from verl_omni.pipelines.qwen3_tts.talker_forward import (
+        TEXT_PROMPT_TRAILER_TOKENS,
+        TalkerTokens,
+        build_assistant_text,
+        build_talker_batch,
+        codec0_input_embeddings,
+        codec0_logits,
+        mask_codec0_logits,
+    )
+    from verl_omni.pipelines.qwen3_tts.talker_training_adapter import Qwen3TTSTalkerAdapter
+
+    def _forbid_hub(*args, **kwargs):
+        raise AssertionError("Offline Qwen3-TTS builder must not contact Hugging Face Hub.")
+
+    for target, attr in (
+        (huggingface_hub, "snapshot_download"),
+        (huggingface_hub, "hf_hub_download"),
+        (huggingface_hub.HfApi, "snapshot_download"),
+        (huggingface_hub.HfApi, "hf_hub_download"),
+        (transformers_hub, "snapshot_download"),
+        (transformers_hub, "hf_hub_download"),
+    ):
+        monkeypatch.setattr(target, attr, _forbid_hub)
+
+    builder = _load_smoke_helper("build_qwen3_tts_tiny_random")
+    data_helper = _load_smoke_helper("create_dummy_qwen3_tts_grpo_data")
+    output_dir = tmp_path / "tiny-random-qwen3-tts-16-codebooks"
+
+    built_dir = builder.build(output_dir, seed=42)
+    assert built_dir == output_dir
+
+    raw_config = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert raw_config["architectures"] == ["Qwen3TTSForConditionalGeneration"]
+    assert raw_config["talker_config"]["codec_eos_token_id"] == 2150
+    assert raw_config["talker_config"]["spk_id"] == {}
+    assert data_helper._speaker_dimension(output_dir / "config.json") == 128
+
+    tokenizer = AutoTokenizer.from_pretrained(output_dir, trust_remote_code=True, use_fast=True)
+    assert len(tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)) == 3
+    assert len(tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n", add_special_tokens=False)) == (
+        TEXT_PROMPT_TRAILER_TOKENS
+    )
+    sample_prompt = build_assistant_text("Please read this sentence at a calm and steady pace.")
+    encoded = tokenizer.encode(sample_prompt, add_special_tokens=False)
+    assert len(encoded) > 3 + TEXT_PROMPT_TRAILER_TOKENS
+
+    vllm_model_cfg = VllmOmniQwen3TTSConfig.from_pretrained(output_dir, local_files_only=True)
+    assert vllm_model_cfg.talker_config.codec_eos_token_id == 2150
+    vllm_tok_cfg = VllmOmniTokenizerV2Config.from_pretrained(
+        output_dir, subfolder="speech_tokenizer", local_files_only=True
+    )
+    assert vllm_tok_cfg.decoder_config.num_quantizers == 16
+    assert vllm_tok_cfg.decoder_config.codebook_dim == 32
+
+    feature_extractor = AutoFeatureExtractor.from_pretrained(
+        output_dir, subfolder="speech_tokenizer", local_files_only=True
+    )
+    assert feature_extractor.sampling_rate == 24000
+
+    model = Qwen3TTSForConditionalGeneration.from_pretrained(output_dir, local_files_only=True)
+    speech_tokenizer = Qwen3TTSTokenizerV2Model.from_pretrained(
+        output_dir, subfolder="speech_tokenizer", local_files_only=True
+    )
+    assert speech_tokenizer.config.encoder_valid_num_quantizers == 16
+
+    tokens = TalkerTokens.from_config(model.config)
+    sub_vocab = model.config.talker_config.code_predictor_config.vocab_size
+    codes = torch.randint(1, sub_vocab, (3, 16), dtype=torch.long)
+    batch = build_talker_batch(
+        [torch.tensor(encoded[:-TEXT_PROMPT_TRAILER_TOKENS], dtype=torch.long)],
+        [codes],
+        tokens,
+        sub_codebook_vocab=sub_vocab,
+    )
+    speaker = torch.zeros(1, 128)
+    embeddings = codec0_input_embeddings(model.talker, batch, speaker)
+    assert embeddings.shape == (*batch.input_ids.shape[:2], 128)
+    assert torch.isfinite(embeddings).all()
+    logits = mask_codec0_logits(codec0_logits(model.talker, batch, speaker), sub_vocab, tokens.codec_eos)
+    assert torch.isfinite(logits[0, :, tokens.codec_eos]).all()
+    decoded = speech_tokenizer.decode(codes.unsqueeze(0))
+    assert len(decoded.audio_values) == 1 and decoded.audio_values[0].numel() > 0
+    assert torch.isfinite(decoded.audio_values[0]).all()
+
+    speaker_path = tmp_path / "speaker.json"
+    speaker_path.write_text(json.dumps([0.0] * 128), encoding="utf-8")
+    configured = Qwen3TTSTalkerAdapter.configure_model(
+        model,
+        SimpleNamespace(
+            use_remove_padding=True,
+            override_config={"tts_spk_embed_path": str(speaker_path), "tts_language": "Auto"},
+        ),
+    )
+    assert configured.config.talker_config.num_code_groups == 16
+    configured_tok = Qwen3TTSTalkerAdapter.configure_tokenizer(
+        str(output_dir),
+        SimpleNamespace(trust_remote_code=True, hf_config=model.config),
+    )
+    assert configured_tok.chat_template is not None
+    assert configured_tok.pad_token_id is not None

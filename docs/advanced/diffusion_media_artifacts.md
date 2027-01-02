@@ -9,7 +9,7 @@ The public `generate(**kwargs)` RPC is unchanged.
 
 ## Contract
 
-`pipelines/rollout_media.py` holds both the declaration and the runtime artifact:
+`protocol/rollout_media.py` holds both the declaration and the runtime artifact:
 
 - `MediaSpec(modality, representation, layout, sample_rate=None, fps=None)`.
   Modality is `image`, `video` or `audio`; representation is `latent` or
@@ -37,7 +37,7 @@ packed layout are distinct facts.
 Each adapter declares available names next to its implementation:
 
 ```python
-from verl_omni.pipelines.rollout_media import DiffusionIOSpec, MediaSpec
+from verl_omni.protocol.rollout_media import DiffusionIOSpec, MediaSpec
 
 class MyPipeline(...):
     diffusion_io_spec = DiffusionIOSpec(artifacts={

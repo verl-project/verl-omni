@@ -28,7 +28,7 @@ from transfer_queue import KVBatchMeta
 from verl.utils.tensor import tensordict_utils as tu
 
 from verl_omni.agent_loop.diffusion_agent_loop_tq import DiffusionAgentLoopWorkerTQ
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec, artifact_fields
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec, artifact_fields
 from verl_omni.reward_loop.reward_manager.visual import _reward_extra_info
 from verl_omni.trainer.diffusion.v1 import tq_utils
 from verl_omni.trainer.diffusion.v1.streaming_dataloader import DiffusionStreamingDataloaderAsync
@@ -163,6 +163,8 @@ def test_transfer_queue_checkpoint_roundtrip_and_reissue(initialized_tq, tmp_pat
         )
 
     worker = object.__new__(DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class)
+    worker.model_config = SimpleNamespace(condition_row_fields=[])
+    worker.max_prompt_embed_length = 8
     outputs = []
     for session, value in enumerate((41, 179)):
         latent = MediaArtifact(

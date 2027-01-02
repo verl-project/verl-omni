@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for ``BaseRayDiffusionTrainer._dump_generations`` media handling.
+"""CPU tests for ``PolicyGradientDiffusionTrainerV1._dump_generations`` media handling.
 
 The dump branches on tensor rank: 5-D video batches ``[N, T, C, H, W]`` are
 written as ``{i}.mp4`` and 4-D image batches ``[N, C, H, W]`` as ``{i}.jpg``,
@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,7 +32,7 @@ import pytest
 import torch
 
 import verl_omni.trainer.diffusion.ray_diffusion_trainer as ray_diffusion_trainer
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import BaseRayDiffusionTrainer
+from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
 
 def _dump(
@@ -50,19 +51,25 @@ def _dump(
     kwargs = {}
     if audios is not None:
         kwargs = {"audios": audios, "audio_sample_rates": audio_sample_rates}
-    BaseRayDiffusionTrainer._dump_generations(
-        stub,
-        inputs,
-        outputs,
-        gts,
-        scores,
-        reward_extra_infos_dict,
-        str(dump_path),
-        max_samples=max_samples,
-        fps=8,
-        media_kind=media_kind,
-        **kwargs,
-    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        stub._dump_executor = executor
+        stub._dump_futures = []
+        stub._drain_dump_futures = lambda: None
+        PolicyGradientDiffusionTrainerV1._dump_generations(
+            stub,
+            inputs,
+            outputs,
+            gts,
+            scores,
+            reward_extra_infos_dict,
+            str(dump_path),
+            max_samples=max_samples,
+            fps=8,
+            media_kind=media_kind,
+            **kwargs,
+        )
+        for future, _ in stub._dump_futures:
+            future.result()
 
 
 def _read_jsonl(dump_path, global_steps=0):

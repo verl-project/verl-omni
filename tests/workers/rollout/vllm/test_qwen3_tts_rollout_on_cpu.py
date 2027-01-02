@@ -34,8 +34,8 @@ from verl_omni.pipelines.qwen3_tts.omni_rollout_adapter import (
 from verl_omni.pipelines.qwen3_tts.rollout_utils import QWEN3_TTS_REPLAY_KEY
 from verl_omni.pipelines.qwen3_tts.talker_training_adapter import Qwen3TTSTalkerAdapter
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest
-from verl_omni.workers.rollout.vllm.vllm_omni_ar_strategy import ARStrategy
-from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniHttpServer
+from verl_omni.workers.rollout.vllm.ar_strategy import ARStrategy
+from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
 
 
 class _Tokenizer:

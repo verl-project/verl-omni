@@ -18,12 +18,13 @@ from pathlib import Path
 from safetensors import safe_open
 
 from .architectures import _PIPELINES, _TRANSFORMERS
-from .bagel import bagel_weight_files
+from .models.bagel import bagel_weight_files
 from .utils import (
     MANIFEST_NAME,
     inventory,
     read_json,
     relative_path,
+    release_mapped_tensors_on_error,
     tensor_spec,
     tree_files,
     weight_files,
@@ -113,7 +114,7 @@ def validate_artifact(target: str | Path) -> dict:
     if set(mapping) != set(manifest.get("tensors", {})):
         raise ValueError("Output tensor inventory mismatch")
     for path in set(mapping.values()):
-        with safe_open(path, framework="pt", device="cpu") as archive:
+        with safe_open(path, framework="pt", device="cpu") as archive, release_mapped_tensors_on_error():
             for key in archive.keys():
                 if tensor_spec(archive.get_tensor(key)) != manifest["tensors"][key]:
                     raise ValueError(f"Output tensor metadata mismatch: {key}")

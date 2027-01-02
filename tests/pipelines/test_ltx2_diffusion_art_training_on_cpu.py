@@ -40,9 +40,9 @@ from verl_omni.pipelines.ltx2_diffusion_art.diffusers_training_adapter import LT
 from verl_omni.pipelines.ltx2_flow_grpo.common import apply_x0_cfg
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import LTX23FlowGRPO
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.pipelines.utils import prepare_model_inputs
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
 from verl_omni.workers.engine.fsdp import diffusers_impl
+from verl_omni.workers.utils.diffusion import prepare_model_inputs
 from verl_omni.workers.utils.losses import diffusion_loss
 
 B, T, VIDEO_TOKENS, AUDIO_TOKENS, C = 4, 2, 4, 3, 8
@@ -55,6 +55,7 @@ MODEL_CONFIG = SimpleNamespace(
     external_lib=None,
     lora_rank=0,
     pipeline=SimpleNamespace(num_frames=1, height=64, width=64, frame_rate=24.0, guidance_scale=None),
+    condition_row_fields=[],
 )
 
 

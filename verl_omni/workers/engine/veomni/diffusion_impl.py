@@ -48,7 +48,6 @@ from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointMana
 from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelBase
-from verl_omni.pipelines.utils import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
 from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import (
     DiffusionModelConfig,
@@ -57,6 +56,7 @@ from verl_omni.workers.config import (
 )
 from verl_omni.workers.engine.diffusion_loss_inputs import prepare_ppo_loss_data
 from verl_omni.workers.engine.veomni.lora_utils import _reject_veomni_moe_expert_lora, _validate_veomni_lora_support
+from verl_omni.workers.utils.diffusion import build_scheduler, forward_and_sample_previous_step, prepare_model_inputs
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -220,7 +220,9 @@ class VeOmniDiffusionEngine(BaseEngine):
         except ModuleNotFoundError as e:
             if e.name != "veomni.lora":
                 raise
-            raise RuntimeError("VeOmni diffusion LoRA requires the pinned VeOmni wheel (veomni==0.1.14).") from e
+            raise RuntimeError(
+                "VeOmni diffusion LoRA requires the veomni.lora module. Install the [veomni] extra."
+            ) from e
 
         if self._local_lora_adapter_path is not None:
             return {"lora_adapter": self._local_lora_adapter_path}
@@ -470,7 +472,7 @@ class VeOmniDiffusionEngine(BaseEngine):
         by ``embeds_padding_2_no_padding`` does not support.
         """
         restored = {}
-        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
+        for key in self.model_config.condition_row_fields:
             values = micro_batch.get(key, None)
             if not isinstance(values, torch.Tensor):
                 continue

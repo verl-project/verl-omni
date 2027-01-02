@@ -109,7 +109,7 @@ def diffusion_engine_module(monkeypatch, diffusion_actor_module):
     )
     monkeypatch.setitem(
         sys.modules,
-        "verl_omni.pipelines.utils",
+        "verl_omni.workers.utils.diffusion",
         SimpleNamespace(
             build_scheduler=MagicMock(),
             forward_and_sample_previous_step=MagicMock(),
@@ -596,7 +596,9 @@ def test_veomni_diffusion_registers_both_devices(diffusion_engine_cls):
 def input_engine(diffusion_engine_cls):
     engine = object.__new__(diffusion_engine_cls)
     engine.module = object()
-    engine.model_config = object()
+    engine.model_config = SimpleNamespace(
+        condition_row_fields=["condition_video_rows", "condition_audio_rows", "condition_image_rows"]
+    )
     engine.use_ulysses_sp = False
     return engine
 
@@ -622,7 +624,7 @@ def test_optional_negative_embeddings_reach_adapter(input_engine, negative):
         input_engine.prepare_model_inputs(batch, step=0)
     finally:
         set_get_defaults_to_none(previous)
-    args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
+    args = sys.modules["verl_omni.workers.utils.diffusion"].prepare_model_inputs.call_args.kwargs
     assert args["negative_prompt_embeds"] is batch.get("negative_prompt_embeds", None)
     assert args["negative_prompt_embeds_mask"] is batch.get("negative_prompt_embeds_mask", None)
 
@@ -638,7 +640,7 @@ def test_prompt_lookup_preserves_non_tensor_values_after_slicing(input_engine):
 
     input_engine.prepare_model_inputs(micro_batch, step=0)
 
-    args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
+    args = sys.modules["verl_omni.workers.utils.diffusion"].prepare_model_inputs.call_args.kwargs
     assert len(args["prompt_embeds"]) == 1
     assert args["prompt_embeds"][0] is prompts[1]
     assert args["negative_prompt_embeds"][0] is prompts[0]
@@ -664,7 +666,7 @@ def test_condition_rows_reach_adapter_without_prompts(input_engine, modality):
 
     input_engine.prepare_model_inputs(batch, step=0)
 
-    args = sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.call_args.kwargs
+    args = sys.modules["verl_omni.workers.utils.diffusion"].prepare_model_inputs.call_args.kwargs
     assert args["prompt_embeds"] is args["prompt_embeds_mask"] is None
     restored = args["micro_batch"]
     torch.testing.assert_close(restored[key], torch.nn.utils.rnn.pad_sequence(rows, batch_first=True))
@@ -692,4 +694,4 @@ def test_invalid_condition_rows_fail_before_adapter_dispatch(input_engine):
     batch["condition_audio_row_count"] = torch.tensor([2])
     with pytest.raises(ValueError, match="do not match condition_audio_row_count"):
         input_engine.prepare_model_inputs(batch, step=0)
-    sys.modules["verl_omni.pipelines.utils"].prepare_model_inputs.assert_not_called()
+    sys.modules["verl_omni.workers.utils.diffusion"].prepare_model_inputs.assert_not_called()

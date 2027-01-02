@@ -11,9 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for online DPO on the v1 diffusion trainer.
+"""CPU tests for direct preference on the v1 diffusion trainer.
 
-Necessity: the v1 PG loop recomputes ``old_log_probs`` via ``infer_actor_batch``.
+The v1 PG loop recomputes ``old_log_probs`` via ``infer_actor_batch``.
 DPO engines return ``noise_pred`` (log_probs=None), which crashed
 ``run_qwen_image_online_dpo_lora_v1.sh``. These tests lock the direct-preference
 branch that pairs rewards and uses ref noise preds instead.
@@ -194,3 +194,77 @@ def test_compute_old_log_prob_fails_closed_when_log_probs_missing():
 
     with pytest.raises(RuntimeError, match="log_probs=None"):
         PolicyGradientDiffusionTrainerV1._compute_old_log_prob(trainer, batch)
+
+
+def _batch_trainer(config, loss_fn):
+    from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
+
+    trainer = object.__new__(PolicyGradientDiffusionTrainerV1Sync)
+    trainer.config = config
+    trainer._loss_fn = loss_fn
+    trainer.parameter_sync_step = 2
+    return trainer
+
+
+@pytest.mark.parametrize("mode", ["dgpo", "awm", "crd"])
+def test_actor_batch_rng_replays_each_local_update(mode):
+    """Restarting the driver must not change the next batch or reuse the previous update's draws."""
+    from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
+
+    config = compose_cfg(
+        ["trainer.determinism.enable=true", "trainer.determinism.seed=0", "actor_rollout_ref.rollout.n=2"]
+    )
+    loss_fn = get_diffusion_loss_fn(mode)
+
+    def prepare(trainer, step, local_step):
+        trainer.global_steps, trainer.local_trigger_step = step, local_step
+        batch = DataProto.from_dict(
+            tensors={
+                "latents_clean": torch.zeros(4, 2, 3),
+                "all_timesteps": torch.arange(960, 0, -30).repeat(4, 1),
+            },
+            non_tensors={"uid": np.array(["a", "b", "a", "b"])},
+        )
+        rewards = torch.tensor([0.1, 0.4, 0.9, 0.2])
+        return trainer._prepare_actor_batch(batch, rewards).batch
+
+    with torch.random.fork_rng(devices=[]):
+        trainer = _batch_trainer(config, loss_fn)
+        first, second = prepare(trainer, 1, 0), prepare(trainer, 1, 1)
+        next_step = prepare(trainer, 2, 0)
+        torch.rand(17)
+        before = torch.get_rng_state()
+        replay = prepare(_batch_trainer(config, loss_fn), 2, 0)
+        assert torch.equal(before, torch.get_rng_state())
+
+        config.trainer.determinism.seed = 1
+        other_run = prepare(_batch_trainer(config, loss_fn), 1, 0)
+        keys = ("train_timesteps",) if mode == "awm" else ("train_timesteps", "forward_noise")
+        for key in keys:
+            torch.testing.assert_close(next_step[key], replay[key], rtol=0, atol=0)
+            draws = torch.stack([batch[key] for batch in (first, second, next_step, other_run)])
+            assert torch.unique(draws, dim=0).size(0) == 4
+
+        config.trainer.determinism.enable = False
+        before = torch.get_rng_state()
+        prepare(_batch_trainer(config, loss_fn), 2, 0)
+        assert not torch.equal(before, torch.get_rng_state())
+
+
+def test_actor_batch_rng_preserves_legacy_override():
+    """A wrapper can copy the original hook's attributes without accepting new keywords."""
+    from functools import wraps
+
+    from verl_omni.trainer.diffusion.diffusion_algos import DGPOLoss
+
+    class CustomLoss(DGPOLoss):
+        @staticmethod
+        @wraps(DGPOLoss.prepare_actor_batch)
+        def prepare_actor_batch(batch, reward_tensor, config):
+            return batch
+
+    config = compose_cfg(["trainer.determinism.enable=true", "trainer.determinism.seed=42"])
+    trainer = _batch_trainer(config, CustomLoss())
+    trainer.global_steps, trainer.local_trigger_step = 1, 0
+    batch = DataProto.from_dict(tensors={"latents_clean": torch.zeros(2, 3)})
+    assert trainer._prepare_actor_batch(batch, torch.ones(2)) is batch

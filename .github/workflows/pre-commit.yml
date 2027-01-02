@@ -40,11 +40,11 @@ jobs:
             .github/verl_pin.txt
       - name: Install the current repository
         run: |
-          pip install pre-commit hydra-core
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install "ray" "tensordict" "transformers" "codetiming" "orjson"
-          pip install --no-deps "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
-          pip install --no-deps -e .
+          bash .github/actions/run-with-retry/run_with_retry.sh pip install pre-commit hydra-core
+          bash .github/actions/run-with-retry/run_with_retry.sh pip install torch --index-url https://download.pytorch.org/whl/cpu
+          bash .github/actions/run-with-retry/run_with_retry.sh pip install "ray" "tensordict" "transformers" "codetiming" "orjson"
+          bash .github/actions/run-with-retry/run_with_retry.sh pip install --no-deps "verl @ git+https://github.com/verl-project/verl.git@$(cat .github/verl_pin.txt)"
+          bash .github/actions/run-with-retry/run_with_retry.sh pip install --no-deps -e .
       - name: Set ruff --output-format=github
         run: |
           sed -i 's/--output-format=full/--output-format=github/' .pre-commit-config.yaml

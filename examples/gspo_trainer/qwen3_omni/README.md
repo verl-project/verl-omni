@@ -1,6 +1,6 @@
 # Qwen3-Omni Thinker GSPO recipes
 
-Last updated: 12/22/2026
+Last updated: 12/28/2026
 
 This directory contains both FSDP2 and Megatron recipes. For non-Megatron
 setup, data preparation and training instructions, see the
@@ -35,9 +35,10 @@ their dependency prerequisites and validation limits. For model-adapter developm
 trains all Thinker parameters with the VeOmni backend using the existing NExT-QA
 dataset (`NextQARLHFDataset`) and reward scorer (`choice_reward.py`).
 
-Install the [NPU training stack](../../../docs/start/install_npu.md), then
-VeOmni 0.1.14 following its
-[Ascend guide](https://github.com/ByteDance-Seed/VeOmni/blob/v0.1.14/docs/hardware_support/get_started_npu.md).
+Install the [NPU training stack](../../../docs/start/install_npu.md)
+and VeOmni in the same environment. See the upstream
+[Ascend guide](https://github.com/ByteDance-Seed/VeOmni/blob/v0.1.15/docs/hardware_support/ascend_npu.md)
+for hardware-specific requirements.
 Source CANN/ATB on every Ray node before launching:
 
 ```bash

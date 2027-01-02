@@ -21,7 +21,8 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from verl_omni.model_merger import ModelMergerConfig, bagel, merge_model, validate_artifact
+from verl_omni.model_merger import ModelMergerConfig, merge_model, output_validation, utils, validate_artifact
+from verl_omni.model_merger.models import bagel
 from verl_omni.model_merger.utils import read_json, write_json
 from verl_omni.pipelines.bagel_flow_grpo.bagel_model import BagelForTraining, BagelTrainingConfig
 from verl_omni.pipelines.bagel_flow_grpo.bagel_sft_model import BagelSFTConfig
@@ -133,19 +134,27 @@ def test_native_generation_export(case, index_fields):
         torch.testing.assert_close(reloaded.eval()(*inputs), reference.eval()(*inputs), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fail_write", [False, True])
-def test_release_mapped_shards_before_cleanup(case, monkeypatch, fail_write):
+@pytest.mark.parametrize("failure", [None, OSError, KeyboardInterrupt, SystemExit, RuntimeError])
+def test_release_mapped_shards_before_cleanup(case, monkeypatch, failure):
     config, _ = case
     refs = []
     live = []
 
-    def save(state, *args, **kwargs):
+    def write(state, *args, **kwargs):
         # Like safetensors, keep independent references in the writer frame during I/O.
         buffers = list(state.values())
         refs.extend(weakref.ref(t) for t in buffers)
-        if fail_write:
-            raise OSError("injected write failure")
+        if failure:
+            raise (OSError if failure is RuntimeError else failure)("injected write failure")
         save_file(state, *args, **kwargs)
+
+    def save(*args, **kwargs):
+        try:
+            write(*args, **kwargs)
+        except OSError as error:
+            if failure is RuntimeError:
+                raise RuntimeError("wrapped write failure") from error
+            raise
 
     class Scratch(TemporaryDirectory):
         def cleanup(self):
@@ -154,12 +163,39 @@ def test_release_mapped_shards_before_cleanup(case, monkeypatch, fail_write):
 
     monkeypatch.setattr(bagel, "TemporaryDirectory", Scratch)
     monkeypatch.setattr(bagel, "save_file", save)
-    if fail_write:
-        with pytest.raises(OSError, match="injected write failure"):
+    if failure:
+        with pytest.raises(failure, match="write failure"):
             merge_model(config)
     else:
         merge_model(config)
     assert refs and live == [0]
+
+
+@pytest.mark.parametrize("final_check", [False, True])
+def test_interrupt_while_verifying_mapped_weights(case, monkeypatch, final_check):
+    config, _ = case
+    refs = []
+
+    load = torch.load
+    inputs = []
+
+    def track_input(*args, **kwargs):
+        state = load(*args, **kwargs)
+        inputs.extend(weakref.ref(t) for t in state.values())
+        return state
+
+    def interrupt(tensor):
+        refs.append(weakref.ref(tensor))
+        raise KeyboardInterrupt("interrupted shard verification")
+
+    monkeypatch.setattr(torch, "load", track_input)
+    monkeypatch.setattr(output_validation if final_check else utils, "tensor_spec", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="interrupted shard verification") as caught:
+        merge_model(config)
+    assert caught.value.__traceback__ is not None
+    assert inputs and all(ref() is None for ref in inputs)
+    assert refs and all(ref() is None for ref in refs)
+    assert not Path(config.target_dir).exists()
 
 
 @pytest.mark.parametrize("fault", ["dtype", "extra"])
@@ -268,6 +304,37 @@ def test_reject_incomplete_or_incompatible_generation_export(case, fault):
         (base / "changed.safetensors").replace(base / "ema.safetensors")
     torch.save(trained, actor / "model_world_size_1_rank_0.pt")
     with pytest.raises(ValueError, match="BAGEL|BagelForTraining|Incomplete transformer state"):
+        merge_model(config)
+    assert not Path(config.target_dir).exists()
+
+
+@pytest.mark.parametrize("mode", ["transformer", "mixed", "fuse"])
+def test_native_bagel_requires_full_pipeline_weights(case, mode):
+    config, trained = case
+    if mode == "transformer":
+        config.output_format = "transformer"
+    else:
+        actor = Path(config.local_dir)
+        trained["layers.0.self_attn.q_proj.lora_A.weight"] = torch.ones(1, 16)
+        torch.save(trained, actor / "model_world_size_1_rank_0.pt")
+        write_json(actor / "lora_train_meta.json", {})
+        config.fuse_lora = mode == "fuse"
+    with pytest.raises(ValueError, match="Native BAGEL"):
+        merge_model(config)
+    assert not Path(config.target_dir).exists()
+
+
+def test_reject_adapter_on_later_rank(case):
+    config, trained = case
+    actor = Path(config.local_dir)
+    write_json(actor / "fsdp_config.json", {"FSDP_version": 2, "world_size": 2})
+    (actor / "model_world_size_1_rank_0.pt").rename(actor / "model_world_size_2_rank_0.pt")
+    prefix = "layers.0.self_attn.q_proj"
+    out_features, in_features = trained[f"{prefix}.weight"].shape
+    trained[f"{prefix}.lora_A.weight"] = torch.ones(1, in_features)
+    trained[f"{prefix}.lora_B.weight"] = torch.ones(out_features, 1)
+    torch.save(trained, actor / "model_world_size_2_rank_1.pt")
+    with pytest.raises(ValueError, match=r"LoRA.*rank_1"):
         merge_model(config)
     assert not Path(config.target_dir).exists()
 

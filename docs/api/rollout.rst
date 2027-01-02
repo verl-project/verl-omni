@@ -32,12 +32,14 @@ Diffusion Agent Loop
 Variable-Length Reference Rows
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Diffusion pipelines may return per-sample ``condition_video_rows`` and
-``condition_audio_rows`` with different lengths. The Agent Loop validates each
-``condition_*_row_count``, pads both fields to ``max_prompt_embed_length``, and
-emits ``condition_*_rows_mask`` tensors. This fixed transport shape lets the
-standard :class:`verl.experimental.agent_loop.AgentLoopManager` concatenate
-outputs from multiple rollout workers without model-specific manager logic.
+Diffusion pipelines may return per-sample condition-row fields such as
+``condition_video_rows``, ``condition_audio_rows`` and ``condition_image_rows``
+with different lengths. A pipeline declares the fields it emits in
+``actor_rollout_ref.model.condition_row_fields``. For each declared ``<name>_rows``
+field, the Agent Loop validates ``<name>_row_count``, pads the rows to
+``max_prompt_embed_length``, and emits ``<name>_rows_mask``. This fixed transport
+shape lets the standard :class:`verl.experimental.agent_loop.AgentLoopManager`
+concatenate outputs from multiple rollout workers without model-specific manager logic.
 
 Before Actor training,
 :func:`verl_omni.workers.utils.padding.embeds_padding_2_no_padding` removes the
@@ -61,27 +63,27 @@ The async server adapters wire the
 :class:`verl.workers.rollout.vllm.vllm_async_server.vLLMReplica`
 classes to vLLM-Omni's diffusion-aware backend:
 
-* ``verl_omni.workers.rollout.vllm.vllm_omni_async_server.vLLMOmniHttpServer``:
+* ``verl_omni.workers.rollout.vllm.async_server.vLLMOmniHttpServer``:
   subclass of vLLM's HTTP server that swaps the model config for
   :class:`~verl_omni.workers.config.DiffusionModelConfig`, skips LLM-only
   validation, and exposes a PIL → tensor converter for image responses.
-* ``verl_omni.workers.rollout.vllm.vllm_omni_async_server.vLLMOmniReplica``:
+* ``verl_omni.workers.rollout.vllm.async_server.vLLMOmniReplica``:
   Ray actor wrapper that boots a vLLM-Omni engine per replica and forwards
   generation / weight-update / sleep & resume RPCs from the trainer.
 
 These classes are heavy-weight wrappers that depend on running vLLM-Omni at
 import time, so they are not introspected by autodoc. See
-``verl_omni/workers/rollout/vllm/vllm_omni_async_server.py`` for full
+``verl_omni/workers/rollout/vllm/async_server.py`` for full
 source.
 
 vLLM-Omni Utilities
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. autoclass:: verl_omni.workers.rollout.vllm.omni_utils.OmniTensorLoRARequest
+.. autoclass:: verl_omni.workers.rollout.vllm.utils.omni.OmniTensorLoRARequest
    :members:
 
-.. autoclass:: verl_omni.workers.rollout.vllm.omni_utils.VLLMOmniHijack
+.. autoclass:: verl_omni.workers.rollout.vllm.utils.omni.VLLMOmniHijack
    :members:
 
-.. autoclass:: verl_omni.workers.rollout.vllm.utils.vLLMOmniColocateWorkerExtension
+.. autoclass:: verl_omni.workers.rollout.vllm.utils.colocate.vLLMOmniColocateWorkerExtension
    :members: update_weights_from_ipc

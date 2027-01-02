@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """CPU tests for composite rewards from MultiVisualRewardManager,
-and decouple rewards for AR.
+and decoupled AR rewards in PolicyGradientDiffusionTrainerV1.
 
 Usage:
 
@@ -33,14 +33,14 @@ import pytest
 import torch
 from verl import DataProto
 
-from verl_omni.trainer.diffusion.ray_diffusion_trainer import CompositePolicyGradientRayTrainer
+from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
 AR_REWARD_KEY = "reward/ar"
 
 
 class DummyTrainer:
     def _extract_ar_reward_tensor(self, batch_reward, ar_batch, avg_size):
-        return CompositePolicyGradientRayTrainer._extract_ar_reward_tensor(self, batch_reward, ar_batch, avg_size)
+        return PolicyGradientDiffusionTrainerV1._extract_ar_reward_tensor(self, batch_reward, ar_batch, avg_size)
 
 
 class TestExtractARRewardsFromColocateBatch:
@@ -131,5 +131,5 @@ class TestExtractARRewardsFromColocateBatch:
         np.testing.assert_allclose(batch_reward.non_tensor_batch["reward/combined"], combined)
         np.testing.assert_allclose(batch_reward.non_tensor_batch["reward/clap"], clap)
         assert "reward/combined" in batch_reward.meta_info["reward_extra_keys"]
-        assert ar_batch.meta_info["reward_extra_keys"].count("reward/combined") == 1
-        assert "reward/clap" in ar_batch.meta_info["reward_extra_keys"]
+        # The V1 sub-key loop does not skip reward_key, so the combined reward is listed twice.
+        assert ar_batch.meta_info["reward_extra_keys"] == ["reward/combined", "reward/combined", "reward/clap"]

@@ -26,6 +26,7 @@ versions restated in Dockerfiles, docs and launcher headers equal pyproject's.
 
 import re
 import runpy
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -39,6 +40,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PIN_FILES = {
     "vllm-omni": ".github/vllm_omni_pin.txt",
     "verl": ".github/verl_pin.txt",
+    "veomni": ".github/veomni_pin.txt",
 }
 # A PEP 440 release or pre-release version, without epoch or local segment; a dot only counts
 # when more of the version follows, so a sentence period never joins the token.
@@ -79,7 +81,6 @@ DIFFUSERS_FLOOR_LAUNCHERS = (
     "run_dual_grpo_qwen_image_async_reward.sh",
     "run_flowgrpo_qwen_image.sh",
     "run_flowgrpo_qwen_image_edit.sh",
-    "run_flowgrpo_qwen_image_separate.sh",
     "run_flowgrpo_qwen_image_v1_separate_async.sh",
     "run_online_dpo_qwen_image.sh",
 )
@@ -122,6 +123,66 @@ def test_vllm_cpu_install_uses_project_pin(version: str, tmp_path: Path, monkeyp
     (args,) = install.call_args.args
     assert f"vllm=={version}+cpu" in args
     assert args[args.index("--find-links") + 1] == f"https://wheels.vllm.ai/{version}/cpu/vllm/"
+
+
+def test_vllm_cpu_install_retries_transient_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\ndependencies = ["vllm==0.35.0"]\n')
+    monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("RETRY_DELAY_SECONDS", "0")
+
+    attempts = 0
+
+    def flaky_run(cmd, check=False):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 2:
+            raise subprocess.CalledProcessError(1, cmd)
+
+    with patch("subprocess.run", side_effect=flaky_run), patch("time.sleep") as sleep:
+        runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
+    assert attempts == 2
+    assert [call.args for call in sleep.call_args_list] == [(0,)]
+    assert "::warning::" in capsys.readouterr().err
+
+    persistent_attempts = 0
+
+    def always_fail(cmd, check=False):
+        nonlocal persistent_attempts
+        persistent_attempts += 1
+        raise subprocess.CalledProcessError(2, cmd)
+
+    monkeypatch.setenv("RETRY_DELAY_SECONDS", "5")
+    with (
+        patch("subprocess.run", side_effect=always_fail),
+        patch("time.sleep") as sleep,
+        pytest.raises(subprocess.CalledProcessError),
+    ):
+        runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
+    assert persistent_attempts == 3
+    assert [call.args for call in sleep.call_args_list] == [(5,), (10,)]
+    assert capsys.readouterr().err.count("::warning::") == 2
+
+    monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "")
+    monkeypatch.setenv("RETRY_DELAY_SECONDS", "0")
+    with (
+        patch("subprocess.run", side_effect=always_fail),
+        patch("time.sleep") as sleep,
+        pytest.raises(subprocess.CalledProcessError),
+    ):
+        runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
+    assert persistent_attempts == 6
+    assert [call.args for call in sleep.call_args_list] == [(0,), (0,)]
+    assert capsys.readouterr().err.count("::warning::") == 2
+
+    for bad_key, bad_val in (("RETRY_MAX_ATTEMPTS", "0"), ("RETRY_DELAY_SECONDS", "08")):
+        monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "3")
+        monkeypatch.setenv("RETRY_DELAY_SECONDS", "0")
+        monkeypatch.setenv(bad_key, bad_val)
+        with pytest.raises(SystemExit, match=bad_key):
+            runpy.run_path(str(REPO_ROOT / ".github/install_vllm_cpu.py"), run_name="__main__")
 
 
 def test_ci_and_rtd_use_vllm_cpu_installer() -> None:

@@ -17,6 +17,7 @@ import unicodedata
 from typing import Any
 
 _ANSWER_PATTERN = re.compile(r"<answer\s*>(.*?)</answer\s*>", flags=re.IGNORECASE | re.DOTALL)
+_FISH_ANSWER_TAG = re.compile(r"<\s*/?\s*answer\b", re.IGNORECASE)
 
 
 def _normalize_answer(value: Any) -> str:
@@ -78,4 +79,37 @@ def compute_score(solution_str: str, ground_truth: Any, **kwargs) -> dict[str, f
         "score": float(content_correct),
         "content_correct": float(content_correct),
         "format_valid": float(format_valid),
+    }
+
+
+def compute_score_fish_thinking(solution_str: str, ground_truth: Any, **kwargs: Any) -> dict[str, float]:
+    """Score the completion after the Fish chat template has opened the thinking block."""
+    reasoning, end, final = solution_str.partition("</think>")
+    if not end:
+        final = solution_str
+    think_valid = bool(end and reasoning.strip() and "<think>" not in solution_str and "</think>" not in final)
+    if isinstance(ground_truth, str):
+        answer, indices = ground_truth, []
+    else:
+        answer, _, indices = _ground_truth_fields(ground_truth)
+    tags = _FISH_ANSWER_TAG.findall(final)
+    match = _ANSWER_PATTERN.search(final) if len(tags) == 2 else None
+    predicted = _normalize_answer(match.group(1) if match else final)
+    format_valid = match is not None and bool(predicted)
+    expected = _normalize_answer(answer)
+    labels = {chr(ord("a") + index) for index in indices}
+    if isinstance(ground_truth, str) and re.fullmatch("[a-z]", expected):
+        labels.add(expected)
+    labeled = re.fullmatch(r"\(?([a-z])[.):]\s*(.*)", predicted)
+    correct = predicted == expected or predicted in labels
+    if labeled and not correct:
+        label, text = labeled.groups()
+        correct = label in labels and (not text or _normalize_answer(text) == expected)
+    if tags and not format_valid:
+        correct = False
+    return {
+        "score": 0.8 * correct + 0.15 * format_valid + 0.05 * think_valid,
+        "acc": float(correct),
+        "format_valid": float(format_valid),
+        "think_valid": float(think_valid),
     }

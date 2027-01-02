@@ -45,7 +45,7 @@ from tests.workers.rollout.vllm.test_vllm_omni_generate import (
     _assert_valid_diffusion_output,
 )
 from verl_omni.workers.rollout.replica import DiffusionOutput
-from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniHttpServer
+from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
 
 MODEL_PATH = Path(os.path.expanduser(os.getenv("MODEL_PATH", "~/.cache/modelscope/hub/models/tiny-random/Qwen-Image")))
 

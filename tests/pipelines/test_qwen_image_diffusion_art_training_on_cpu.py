@@ -128,7 +128,9 @@ def test_nft_engine_runs_art_at_cached_states_without_a_reference_forward(monkey
     monkeypatch.setitem(DiffusionModelBase._registry, ("_ARTTest", "diffusion_art"), Adapter)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
     monkeypatch.setattr(diffusers_impl.DiffusersFSDPEngine, "_init_device_mesh", lambda self: None)
-    model_config = SimpleNamespace(architecture="_ARTTest", algorithm="diffusion_art", external_lib=None, lora_rank=0)
+    model_config = SimpleNamespace(
+        architecture="_ARTTest", algorithm="diffusion_art", external_lib=None, lora_rank=0, condition_row_fields=[]
+    )
     engine_config = SimpleNamespace(
         strategy=backend, full_determinism=False, param_offload=False, optimizer_offload=False, forward_only=False
     )

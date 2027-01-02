@@ -379,8 +379,7 @@ def test_public_trainer_override_reaches_actor_worker(enabled):
     assert received == [(enabled, 3 if enabled else 1)]
 
 
-@pytest.mark.parametrize("entrypoint", ["main_diffusion", "main_diffusion_v1"])
-def test_public_config_rejects_staging_with_sequence_parallel(monkeypatch, entrypoint):
+def test_public_config_rejects_staging_with_sequence_parallel(monkeypatch):
     import importlib
 
     config_dir = Path(verl_omni.__file__).parent / "trainer/config"
@@ -394,7 +393,7 @@ def test_public_config_rejects_staging_with_sequence_parallel(monkeypatch, entry
         )
     with pytest.raises(ValueError, match="sequence_parallel_size=1"):
         validate_config(cfg)
-    module = importlib.import_module(f"verl_omni.trainer.{entrypoint}")
+    module = importlib.import_module("verl_omni.trainer.main_diffusion_v1")
     monkeypatch.setattr(module, "auto_set_device", lambda config: None)
     with pytest.raises(ValueError, match="sequence_parallel_size=1"):
         module.main.__wrapped__(cfg)
@@ -472,6 +471,7 @@ def test_real_qwen_adapter_and_scheduler_contract(transfer_spy, algorithm, noise
             external_lib=None,
             pipeline=SimpleNamespace(guidance_scale=1.0, true_cfg_scale=2.0),
             algo=SimpleNamespace(noise_level=0.8, sde_type="sde"),
+            condition_row_fields=[],
         )
         engine.module.config = SimpleNamespace(guidance_embeds=False)
         projection = engine.module.forward

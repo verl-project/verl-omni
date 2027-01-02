@@ -23,7 +23,7 @@ import swanlab
 import torch
 from PIL import Image
 
-from verl_omni.pipelines.rollout_media import MediaArtifact, MediaSpec
+from verl_omni.protocol.rollout_media import MediaArtifact, MediaSpec
 from verl_omni.utils.logger.tracking import log_swanlab_media, wrap_val_samples_for_swanlab
 
 WARM = (191, 89, 38)

@@ -352,6 +352,7 @@ def test_dgpo_batch_through_the_nft_engine_step():
         algorithm="dgpo",
         external_lib=None,
         pipeline=SimpleNamespace(guidance_scale=4.5),
+        condition_row_fields=[],
     )
     weight = torch.nn.Parameter(torch.tensor(0.5))
     calls = []
@@ -394,16 +395,12 @@ def test_dgpo_batch_through_the_nft_engine_step():
     "loss_mode,whole_groups,expected_shuffle",
     [("dgpo", None, False), ("diffusion_nft", None, True), ("diffusion_nft", True, False)],
 )
-@pytest.mark.parametrize("trainer_version", ["v0", "v1"])
-def test_actor_update_keeps_dgpo_groups_unshuffled(
-    loss_mode, whole_groups, expected_shuffle, trainer_version, monkeypatch
-):
+def test_actor_update_keeps_dgpo_groups_unshuffled(loss_mode, whole_groups, expected_shuffle, monkeypatch):
     """Shuffle follows the loss's ``requires_whole_groups`` attribute, not its name."""
     from unittest.mock import MagicMock
 
     from omegaconf import OmegaConf
 
-    from verl_omni.trainer.diffusion.ray_diffusion_trainer import DirectPreferenceRayTrainer
     from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
     if whole_groups is not None:
@@ -427,13 +424,8 @@ def test_actor_update_keeps_dgpo_groups_unshuffled(
     actor = MagicMock()
     actor.update_actor.return_value = tu.get_tensordict({}, non_tensor_dict={"metrics": {}})
     batch = DataProto.from_dict(tensors={"latents_clean": torch.zeros(2, C, H, W)})
-    if trainer_version == "v0":
-        trainer = DirectPreferenceRayTrainer.__new__(DirectPreferenceRayTrainer)
-        trainer.config, trainer.actor_rollout_wg = config, actor
-        trainer._update_actor(batch)
-    else:
-        trainer = SimpleNamespace(config=config, actor_rollout_wg=actor, _is_direct_preference=True)
-        PolicyGradientDiffusionTrainerV1._update_actor(trainer, batch)
+    trainer = SimpleNamespace(config=config, actor_rollout_wg=actor, _is_direct_preference=True)
+    PolicyGradientDiffusionTrainerV1._update_actor(trainer, batch)
 
     sent = actor.update_actor.call_args.args[0]
     assert tu.get_non_tensor_data(sent, "dataloader_kwargs", default=None) == {"shuffle": expected_shuffle}
@@ -449,12 +441,10 @@ def test_actor_update_keeps_dgpo_groups_unshuffled(
         ("dpo", True, True),
     ],
 )
-@pytest.mark.parametrize("trainer_version", ["v0", "v1"])
-def test_old_adapter_requires_a_loss_that_uses_it(loss_mode, uses_old_adapter, accepted, trainer_version, monkeypatch):
+def test_old_adapter_requires_a_loss_that_uses_it(loss_mode, uses_old_adapter, accepted, monkeypatch):
     """The old-adapter check follows the loss's ``uses_old_adapter`` attribute, not its name."""
     from omegaconf import OmegaConf
 
-    from verl_omni.trainer.diffusion.ray_diffusion_trainer import DirectPreferenceRayTrainer
     from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
     config = OmegaConf.create(
@@ -467,13 +457,12 @@ def test_old_adapter_requires_a_loss_that_uses_it(loss_mode, uses_old_adapter, a
     )
     if uses_old_adapter is not None:
         monkeypatch.setattr(type(get_diffusion_loss_fn(loss_mode)), "uses_old_adapter", uses_old_adapter)
-    trainer_cls = DirectPreferenceRayTrainer if trainer_version == "v0" else PolicyGradientDiffusionTrainerV1
     trainer = SimpleNamespace(config=config)
     if accepted:
-        trainer_cls._validate_old_adapter_config(trainer)
+        PolicyGradientDiffusionTrainerV1._validate_old_adapter_config(trainer)
     else:
         with pytest.raises(ValueError, match=f"trains against the old adapter, got {loss_mode}"):
-            trainer_cls._validate_old_adapter_config(trainer)
+            PolicyGradientDiffusionTrainerV1._validate_old_adapter_config(trainer)
 
 
 def test_prepare_dgpo_actor_batch_keeps_contiguous_groups_in_place():

@@ -146,13 +146,11 @@ def test_optional_terms_are_rejected_before_resource_allocation():
         validate_reward_model_terms(cfg)
 
 
-@pytest.mark.parametrize("invalid", ["legacy", "executor", "kwargs"])
+@pytest.mark.parametrize("invalid", ["executor", "kwargs"])
 def test_entrypoint_rejects_fsdp_before_trainer_selection(monkeypatch, invalid):
     cfg = config()
     cfg.reward.reward_model.n_gpus_per_node = 2
-    if invalid == "legacy":
-        cfg.trainer.use_v1 = False
-    elif invalid == "executor":
+    if invalid == "executor":
         cfg.reward.models.pickscore.executor.model = "unsupported.Adapter"
     else:
         cfg.reward.models.pickscore.executor.kwargs = {"dtype": "float16"}

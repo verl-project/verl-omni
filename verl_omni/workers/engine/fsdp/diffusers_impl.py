@@ -22,7 +22,7 @@ import shutil
 import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Iterator, Optional
 
 import torch
@@ -67,13 +67,7 @@ from verl.workers.engine.spec import ShardSpec
 from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.pipelines.model_base import DiffusionModelARBase, DiffusionModelBase
-from verl_omni.pipelines.utils import (
-    build_scheduler,
-    forward,
-    forward_and_sample_previous_step,
-    prepare_model_inputs,
-    prepare_noisy_latents,
-)
+from verl_omni.tools.fsdp2_shard_loading import FSDP2LoadPlan, fsdp2_load_step
 from verl_omni.utils.misc.config import resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.engine.diffusion_loss_inputs import PPO_LOSS_STEP_FIELDS, prepare_ppo_loss_data
@@ -81,11 +75,42 @@ from verl_omni.workers.engine.fsdp.diffusion_compile import _maybe_compile_repea
 from verl_omni.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin, set_lora_input_casting
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
+from verl_omni.workers.utils.diffusion import (
+    build_scheduler,
+    forward,
+    forward_and_sample_previous_step,
+    prepare_model_inputs,
+    prepare_noisy_latents,
+)
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
+
+
+@contextmanager
+def _require_named_lora_state(module: torch.nn.Module) -> Iterator[None]:
+    """Allow missing frozen weights on resume, but never leave a policy at its initial values."""
+    if len(getattr(module, "peft_config", {}) or {}) < 2:
+        yield
+        return
+
+    missing = None
+
+    def record_missing(_module, incompatible_keys):
+        nonlocal missing
+        missing = next((key for key in incompatible_keys.missing_keys if "lora_" in key), None)
+
+    # The checkpoint manager loads adapter-only shards with strict=False.
+    # Wait for its barrier before reporting an incomplete shard to all ranks.
+    with module.register_load_state_dict_post_hook(record_missing):
+        yield
+    missing_by_rank = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(missing_by_rank, missing)
+    for rank, key in enumerate(missing_by_rank):
+        if key is not None:
+            raise ValueError(f"Cannot resume named LoRA policies: rank {rank} is missing {key}")
 
 
 def _cast_loaded_diffusers_module(
@@ -306,8 +331,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
     def _configure_gradient_checkpointing(self, module):
         module.enable_gradient_checkpointing()
 
-    def _build_module(self):
-        from diffusers import AutoModel
+    def _model_dtype(self) -> torch.dtype:
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
@@ -316,8 +340,12 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             # if it is training, we force torch_dtype to fp32
             torch_dtype = torch.float32 if not self.engine_config.forward_only else torch.bfloat16
 
-        torch_dtype = PrecisionType.to_dtype(torch_dtype)
+        return PrecisionType.to_dtype(torch_dtype)
 
+    def _build_module(self):
+        from diffusers import AutoModel
+
+        torch_dtype = self._model_dtype()
         module = self._build_module_from_registry(torch_dtype)
         if module is not None:
             return module
@@ -376,23 +404,16 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
         return module
 
-    def _build_fsdp_module(self, module):
+    def _build_fsdp_module(self, module, load_plan: FSDP2LoadPlan | None = None):
         # TODO(ziheng): need to improve
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
-        mixed_precision_config = self.engine_config.mixed_precision
-        if mixed_precision_config is not None:
-            param_dtype = PrecisionType.to_dtype(mixed_precision_config.get("param_dtype", "bf16"))
-            reduce_dtype = PrecisionType.to_dtype(mixed_precision_config.get("reduce_dtype", "fp32"))
-            buffer_dtype = PrecisionType.to_dtype(mixed_precision_config.get("buffer_dtype", "fp32"))
-        else:
-            param_dtype = torch.bfloat16
-            reduce_dtype = torch.float32
-            buffer_dtype = torch.float32
-
+        mixed_precision_config = self.engine_config.mixed_precision or {}
+        reduce_dtype = PrecisionType.to_dtype(mixed_precision_config.get("reduce_dtype", "fp32"))
+        buffer_dtype = PrecisionType.to_dtype(mixed_precision_config.get("buffer_dtype", "fp32"))
         model_cls = DiffusionModelBase.get_class(self.model_config)
-        preserve_fp32_modules = model_cls.preserve_fp32_modules()
+        cast_forward_inputs = bool(model_cls.fsdp_cast_forward_inputs())
 
         # Adapters may declare frozen subtrees to keep unsharded (fsdp2 only).
         ignored_names = list(model_cls.get_fsdp_ignored_module_names(self.model_config))
@@ -402,19 +423,23 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 f"got {self.engine_config.strategy!r}."
             )
 
-        # None preserves declared fp32 islands; a real dtype lets FSDP cast
-        # forward inputs and flatten parameters using the configured dtype.
-        param_dtype = _fsdp_param_dtype(
-            module,
-            param_dtype,
-            preserve_fp32_modules=preserve_fp32_modules,
-        )
-        # ``apply_lora_dtype`` disables PEFT input casting assuming FSDP casts
-        # fp32 LoRA weights down to ``param_dtype``. Re-enable it when declared
-        # fp32 islands force ``param_dtype=None``.
+        # A load plan already built every parameter in its checkpoint dtype.
+        param_dtype = None
+        if load_plan is None:
+            param_dtype = _fsdp_param_dtype(
+                module,
+                PrecisionType.to_dtype(mixed_precision_config.get("param_dtype", "bf16")),
+                preserve_fp32_modules=model_cls.preserve_fp32_modules(),
+            )
+        # PEFT must cast inputs when FSDP leaves FP32 LoRA weights in place.
         if param_dtype is None and getattr(self.model_config, "lora_dtype", None) is not None:
             set_lora_input_casting(module, enabled=True)
-        mixed_precision = MixedPrecision(param_dtype=param_dtype, reduce_dtype=reduce_dtype, buffer_dtype=buffer_dtype)
+        mixed_precision = MixedPrecision(
+            param_dtype=param_dtype,
+            reduce_dtype=reduce_dtype,
+            buffer_dtype=buffer_dtype,
+            cast_root_forward_inputs=cast_forward_inputs,
+        )
 
         auto_wrap_policy = get_fsdp_wrap_policy(
             module=module,
@@ -459,7 +484,9 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             # - ref: CPUOffloadPolicy(pin_memory=True)
             assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
             mp_policy = MixedPrecisionPolicy(
-                param_dtype=param_dtype, reduce_dtype=reduce_dtype, cast_forward_inputs=True
+                param_dtype=param_dtype,
+                reduce_dtype=reduce_dtype,
+                cast_forward_inputs=cast_forward_inputs,
             )
             offload_policy = None
             if self.engine_config.offload_policy or self.engine_config.forward_only:
@@ -474,11 +501,19 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 "offload_policy": offload_policy,
                 "reshard_after_forward": self.engine_config.reshard_after_forward,
             }
-            full_state = module.state_dict()
+            full_state = module.state_dict() if load_plan is None else None
             apply_fsdp2(module, fsdp_kwargs, self.engine_config, ignored_names=ignored_names)
-            fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
+            if load_plan is None:
+                fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
+            else:
+                with fsdp2_load_step(fsdp_mesh), torch.no_grad():
+                    module.to_empty(device=torch.device(fsdp_mesh.device_type))
+                    load_plan.load_local_state(module, fsdp_mesh, self.engine_config.seed)
         else:
             raise NotImplementedError(f"Unknown strategy {self.engine_config.strategy}")
+
+        if param_dtype is not None:
+            module._verl_fsdp_param_dtype = param_dtype
 
         if torch.distributed.get_world_size() == 1 and fsdp_version(module) == 1:
             FSDP.set_state_dict_type(
@@ -567,17 +602,39 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         if state.get("lr_scheduler") is not None:
             self.aux_lr_schedulers[name].load_state_dict(state["lr_scheduler"])
 
-    def _build_model_optimizer(self):
-        from diffusers import ContextParallelConfig
-        from verl.utils.tensor.model import print_model_size
+    def _prepare_sharded_load_module(self, load_plan: FSDP2LoadPlan) -> torch.nn.Module:
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
-        # Load base model with specified configuration and dtype
-        module = self._build_module()
-        # Apply LoRA adapters if low-rank adaptation is enabled
+        if (
+            self.engine_config.strategy != "fsdp2"
+            or self.engine_config.offload_policy
+            or self.engine_config.forward_only
+        ):
+            raise ValueError(
+                "The FSDP2 load plan requires strategy=fsdp2 with forward_only=false and offload_policy=false"
+            )
+        if self._is_lora and resolve_lora_config(self.model_config).adapter_path is not None:
+            raise ValueError("The FSDP2 load plan expects new adapters. Restore adapter weights from a checkpoint.")
+        model_dtype = self._model_dtype()
+        param_dtype = (self.engine_config.mixed_precision or {}).get("param_dtype")
+        if param_dtype is not None and PrecisionType.to_dtype(param_dtype) != model_dtype:
+            raise ValueError(
+                f"FSDP2 load plan requires mixed_precision.param_dtype={param_dtype!r} to match "
+                f"model_dtype={model_dtype}. Set them to the same dtype or omit mixed_precision.param_dtype."
+            )
+        with torch.device("meta"):
+            module = load_plan.build_module(model_dtype)
+        if self.model_config.enable_gradient_checkpointing:
+            self._configure_gradient_checkpointing(module)
+        module.can_generate = lambda: False
+        return module
+
+    def _prepare_training_module(self, module: torch.nn.Module) -> torch.nn.Module:
+        from diffusers import ContextParallelConfig
+
         if self._is_lora:
             module = self._build_lora_module(module)
         else:
-            # configure trainable parameters for non-lora training
             DiffusionModelBase.get_class(self.model_config).configure_trainable_params(module, self.model_config)
 
         if self.use_ulysses_sp:
@@ -586,14 +643,27 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 config=ContextParallelConfig(ulysses_degree=sp_size, mesh=self.ulysses_device_mesh)
             )
 
-        # Compile only after all structural/trainability mutations and before
-        # FSDP2 registers its per-block sharding hooks. Diffusers activation
-        # checkpointing calls block.__call__, so recomputation also uses the
-        # compiled regional forward/backward.
+        # Compile after adapter injection and before FSDP2 installs its sharding hooks.
         _maybe_compile_repeated_blocks(module, self.model_config, self.engine_config)
+        return module
 
-        # Load diffusion scheduler
-        scheduler = self._build_scheduler()
+    def _build_model_optimizer(self):
+        from verl.utils.tensor.model import print_model_size
+
+        model_cls = DiffusionModelBase.get_class(self.model_config)
+        load_plan = model_cls.fsdp2_load_plan(self.model_config)
+        if load_plan is None:
+            module = self._prepare_training_module(self._build_module())
+            scheduler = self._build_scheduler()
+        else:
+            if self.device_mesh.ndim != 1:
+                raise ValueError("The FSDP2 load plan requires a 1D mesh")
+            with fsdp2_load_step(self.device_mesh):
+                module = self._prepare_training_module(self._prepare_sharded_load_module(load_plan))
+                for name, tensor in (*module.named_parameters(), *module.named_buffers()):
+                    if not tensor.is_meta:
+                        raise ValueError(f"FSDP2 load plan must build all parameters and buffers on meta: {name}")
+                scheduler = self._build_scheduler()
 
         # Synchronize all distributed processes before proceeding
         torch.distributed.barrier()
@@ -603,7 +673,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
         # Wrap model with FSDP for distributed training (sharding, mixed precision, etc.)
         log_gpu_memory_usage("Before FSDP", logger=None)
-        module = self._build_fsdp_module(module)
+        if load_plan is None:
+            module = self._build_fsdp_module(module)
+        else:
+            module = self._build_fsdp_module(module, load_plan=load_plan)
         log_gpu_memory_usage("After FSDP", logger=None)
 
         if not self.engine_config.forward_only:
@@ -775,7 +848,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         by ``embeds_padding_2_no_padding`` does not support.
         """
         restored = {}
-        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
+        for key in self.model_config.condition_row_fields:
             values = micro_batch.get(key, None)
             if not isinstance(values, torch.Tensor):
                 continue
@@ -1010,9 +1083,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.module)
 
-        self.checkpoint_manager.load_checkpoint(
-            local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
-        )
+        with _require_named_lora_state(self.module):
+            self.checkpoint_manager.load_checkpoint(
+                local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+            )
 
         self._pending_aux_optimizer_state = None
         if state is not None:
@@ -1608,6 +1682,10 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             raise ValueError("Full-weight policy snapshots require FSDP2 without sequence parallelism.")
         if self.engine_config.param_offload and not self.engine_config.offload_policy:
             raise ValueError("Use FSDP2 offload_policy for full-weight policy snapshots.")
+        if adapter_class.fsdp2_load_plan(self.model_config) is not None:
+            raise ValueError(
+                "Full-weight policy snapshots do not support FSDP2 load plans. Use LoRA or the standard loader."
+            )
 
         super().initialize()
         # The trainer copies current into old before restoring any saved policy state.
@@ -1950,6 +2028,7 @@ class CompositeFSDPEngine(BaseEngine):
             trust_remote_code=diffusion_model_config.trust_remote_code,
             use_shm=diffusion_model_config.use_shm,
             enable_gradient_checkpointing=diffusion_model_config.enable_gradient_checkpointing,
+            use_fused_kernels=bool(getattr(diffusion_model_config, "use_fused_kernels", False)),
             lora_rank=diffusion_model_config.lora_rank,
             lora_alpha=diffusion_model_config.lora_alpha,
             target_modules=ar_target_modules,

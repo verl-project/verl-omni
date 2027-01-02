@@ -1,6 +1,6 @@
 # NPU Smoke Tests
 
-Last updated: 12/29/2026.
+Last updated: 12/30/2026.
 
 This guide explains how to add CI test cases for Huawei Ascend devices in verl-omni.
 
@@ -32,8 +32,6 @@ into these runners:
 | 17 | core | Omni tool-agent image generation | tests/agent_loop/test_omni_agent_loop_worker_npu.py | 8 |
 | 28 | core | FSDP2 LoRA adapter switch and EMA | tests/workers/test_diffusers_fsdp_lora_adapter.py | 8 |
 | 30 | core | Image previews and H3 offload placeholders | tests/trainer/diffusion/test_artifact_preview_dump_npu.py; tests/pipelines/test_minimax_h3_meta_output_npu.py | 8 |
-| 1 | e2e | Qwen-Image FlowGRPO trainer | tests/special_e2e/run_flowgrpo_qwen_image_npu.sh | 8 |
-| 2 | e2e | Wan2.2 DanceGRPO trainer with Qwen2.5-VL reward | tests/special_e2e/run_dancegrpo_wan22_npu.sh | 8 |
 | 18 | e2e | Qwen-Image FlowGRPO V1 sync | tests/special_e2e/run_flowgrpo_qwen_image_v1_npu.sh | 8 |
 | 19 | e2e | Qwen-Image-Edit FlowGRPO V1 sync | tests/special_e2e/run_flowgrpo_qwen_image_edit_npu.sh | 8 |
 | 20 | e2e | Qwen-Image online DPO V1 sync | tests/special_e2e/run_online_dpo_qwen_image_npu.sh | 8 |
@@ -112,14 +110,6 @@ NUM_NPUS=8 python3 -m pytest -v -s tests/reward_loop/test_reward_engine_npu.py
 
 All nonzero exits, including native abort 134, fail the smoke group.
 
-### Wan2.2 trainer with a reward model
-
-With eight NPUs, test 2 runs one DanceGRPO training step with six actor NPUs
-and a dedicated TP=2 Qwen2.5-VL reward engine on two NPUs. Prepare the
-Qwen2.5-VL-3B-Instruct checkpoint before an offline run; set
-`REWARD_MODEL_PATH` to its local directory
-when needed. The test must complete training and exit 0.
-
 ### Qwen-Image V1 trainer variants
 
 Entry 19 requires `qwen-vl-utils==0.0.14`; the e2e workflow installs it.
@@ -147,16 +137,17 @@ in `tests/npu_smoke/requirements_tts_smoke.txt`. Only E2E and shard 1 prepare
 these dependencies. Remove the workflow installation fallback once the CI
 image includes and verifies SoX, the same SDK revision, and the audio pins.
 
-After installing the prerequisites, cache the tiny source configs and
-tokenizer files before an offline run:
+After installing the prerequisites, verify SoX, imports, installed audio
+versions, and project bounds offline:
 
 ```bash
 bash tests/npu_smoke/prepare_tts_smoke.sh
 ```
 
-Use `--check-only` to check SoX, imports, installed audio versions, and project
-bounds without downloading the source. The workflow checks the SDK source
-against the pinned archive separately.
+`--check-only` is accepted as an alias. The workflow checks the SDK source
+against the pinned archive separately, and
+`tests/special_e2e/build_qwen3_tts_tiny_random.py` builds the tiny 16-codebook
+checkpoint offline at launcher time.
 The launcher runs two full-parameter updates with the existing duration reward.
 
 ## Add a New NPU Smoke Test
@@ -210,18 +201,17 @@ only when every selected job passes.
 If the new test lives outside current path filters, add its path. Current
 filters include verl_omni/**, tests/npu_smoke/**, tests/agent_loop/**,
 tests/reward_loop/**, tests/workers/**, tests/trainer/**, tests/pipelines/**,
-tests/special_e2e/**, pyproject.toml,
-.github/workflows/npu_smoke.yml,
-.github/vllm_omni_pin.txt, and .github/vllm_ascend_pin.txt.
+tests/special_e2e/**, tests/utils/**, tests/smoke_rendezvous.py,
+pyproject.toml, .github/workflows/npu_smoke.yml,
+.github/actions/run-with-retry/**, .github/vllm_omni_pin.txt,
+.github/vllm_ascend_pin.txt, .github/verl_pin.txt, and
+.github/qwen_tts_pin.txt.
 
 ### 5. Handle models and datasets
 
 Prefer tiny checkpoints that can be generated and validated offline. Prepare
 shared checkpoints in the workflow, model-specific core checkpoints in pytest
 fixtures, and trainer checkpoints in their end-to-end launchers.
-The Wan2.2 launcher prepares and validates its checkpoint
-before training, so selecting only the core group does not prepare Wan2.2
-weights.
 Builders should reuse a valid cached checkpoint, rebuild missing or stale
 components, and reload saved assets when file-presence checks are not
 sufficient. Keep checkpoint paths overridable and do not overwrite shared
@@ -337,8 +327,8 @@ its tag directly and the sync step is dropped.
 The workflow prints CANN details, npu-smi output, relevant Ascend variables,
 and the synced vLLM component versions.
 
-The FlowGRPO and DanceGRPO end-to-end launchers source CANN and ATB before
-starting the workload:
+The FlowGRPO end-to-end launchers source CANN and ATB before starting the
+workload:
 
 ```bash
 source "${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/set_env.sh"

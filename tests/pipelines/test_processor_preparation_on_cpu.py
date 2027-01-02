@@ -109,11 +109,6 @@ class TestProcessorPreparationHook:
         import_external_mock.assert_called_once_with("external_adapter")
 
     def test_driver_prepares_processor_before_loading_alternate_path(self, tmp_path):
-        from verl_omni.trainer.main_diffusion import TaskRunner
-
-        class _StopAfterProcessor(Exception):
-            pass
-
         model_dir = tmp_path / "model"
         model_dir.mkdir()
         alternate_processor = tmp_path / "prepared-processor"
@@ -164,18 +159,13 @@ class TestProcessorPreparationHook:
             events.append(("processor", path))
             return "processor"
 
-        runner = TaskRunner()
+        trainer = SimpleNamespace(config=config)
         with (
-            patch.object(runner, "add_actor_rollout_worker", return_value=(object(), object())),
-            patch.object(runner, "add_reward_model_resource_pool"),
-            patch.object(runner, "add_ref_policy_worker"),
-            patch.object(runner, "init_resource_pool_mgr", side_effect=_StopAfterProcessor),
             patch("verl_omni.utils.misc.fs.resolve_model_local_dir", return_value=str(model_dir)),
             patch("verl.utils.hf_tokenizer", return_value="tokenizer"),
             patch("verl.utils.hf_processor", side_effect=_fake_hf_processor),
-            pytest.raises(_StopAfterProcessor),
         ):
-            runner.run(config)
+            PolicyGradientDiffusionTrainerV1._init_tokenizer(trainer)
 
         assert events == [
             ("hook", str(model_dir)),

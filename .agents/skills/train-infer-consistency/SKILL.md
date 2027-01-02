@@ -1,33 +1,36 @@
 ---
 name: train-infer-consistency
-description: Route verl-omni training/inference consistency checks through MindStudio's MSProbe collection and root-cause analysis skills. Use when collecting paired rollout/actor dumps, investigating numerical differences in diffusion or omni models, or screening stale unmerged LoRA weights on a V1 diffusion rollout.
+description: Route verl-omni training/inference consistency checks and stale-LoRA screening. Use when collecting paired rollout/actor MSProbe dumps, investigating numerical differences, or checking whether updated LoRA weights took effect in Diffusion V1 or Omni V1 rollouts.
 ---
 
 # Training/Inference Consistency
 
-The MindStudio skills below own collection and analysis. Read them in order;
-this skill connects their inputs and outputs without repeating their procedures.
+For paired dumps, use the MindStudio skills below in order. The stale-LoRA
+weight check runs independently of MSProbe and these two skills.
 
 | Stage | Skill |
 | --- | --- |
 | Collect dumps | [verl-omni-msprobe-dump](https://github.com/Ascend/msagent/tree/master/skills/accuracy/verl-omni-msprobe-dump) |
 | Analyze differences | [rl-consistency-analysis](https://github.com/Ascend/msagent/tree/master/skills/accuracy/rl-consistency-analysis) |
 
-## Screen stale diffusion LoRA weights
+## Screen stale LoRA weights
 
-For a V1 diffusion rollout that syncs an unmerged PEFT adapter, start with the
-[V1 stale-LoRA procedure](../../../docs/start/diffusion_v1.md#troubleshooting) before capturing
-full MSProbe dumps. Compare the same LoRA A tensor from the actor, each
-sender, and the receiver on one rank, for a fresh request tied to the same
-update and transfer. The guide covers request-level and step execution, the
-colocated sender and a checkpoint-engine hop, and when the active A slot
-matches the post-map tensor or that rank's slice. Report the first
-mismatch between adjacent readings. Mark the screen inconclusive when a
-reading is missing or cannot be tied to that transfer. If the readings agree
-and a numerical difference persists, continue with paired MSProbe collection
-below.
+If rollout may be using old LoRA weights, check the resolved sync mode
+and follow the matching guide before collecting full MSProbe dumps.
+Trace a known update to a fresh request.
 
-## Prerequisite — MSProbe
+- **Diffusion V1, unmerged PEFT** — [compare LoRA A](../../../docs/start/diffusion_v1.md#troubleshooting)
+  on one rank through to the active adapter slot, accounting for mapping and slicing.
+- **Omni V1, colocated FSDP2, `omni_sync`, merged LoRA** — [trace requested or active projections](../../../docs/start/omni_v1.md#troubleshooting)
+  from the expected merged value to the request's forward pass. Report coverage,
+  unresolved targets and findings by layer and TP rank.
+
+Report the first mismatch between comparable adjacent readings. Missing
+or ambiguous evidence cannot establish freshness. Flag modes outside the
+guide's scope. If the readings agree and numerical differences persist,
+continue with paired MSProbe collection below.
+
+## Paired dumps — MSProbe prerequisite
 
 MSProbe (`mindstudio-probe`) is required for data collection. If missing, identify
 the Python environment used for the user's verl-omni task and install it using
@@ -39,7 +42,7 @@ If the user provides an experiment directory or logs, check the saved config for
 `calculate_log_probs=true` and inspect that run's `rollout_corr/*` metrics for
 initial evidence of differences. Record the source and affected steps/timesteps.
 Missing metrics or bypassed actor log-prob recomputation is inconclusive.
-Without previous artifacts, proceed directly to collection.
+For paired dumps without prior artifacts, proceed to collection.
 
 ## Step 1 — Load the skills
 
@@ -76,7 +79,7 @@ next steps. If execution is unavailable, complete the feasible integration work
 and identify unverified steps without claiming collection or analysis succeeded.
 
 <!--
-MAINTAINER GUIDE — Keep this skill a router. Collection and analysis procedures
-belong to the linked MindStudio skills. Recheck links and artifact handoff when
-their directory layout or output contract changes.
+MAINTAINER GUIDE — Keep this skill a router. Screening procedures belong in
+the linked guides. Recheck links and the MindStudio artifact handoff when
+sync modes, skill paths or output contracts change.
 -->

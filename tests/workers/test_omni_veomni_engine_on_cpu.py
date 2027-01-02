@@ -132,9 +132,15 @@ OmniVeOmniEngine = _engine_module.OmniVeOmniEngine
 
 @pytest.fixture
 def backend_setup():
+    class QwenRoot(torch.nn.Module):
+        pass
+
     handlers = {}
     with _patch_modules(
         {
+            "veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe": SimpleNamespace(
+                Qwen3OmniMoeForConditionalGeneration=QwenRoot
+            ),
             "verl.workers.engine.veomni.utils.veomni_utils": SimpleNamespace(MOE_PARAM_HANDERS=handlers),
             _QWEN_BACKEND: qwen_backend,
         }
@@ -182,6 +188,18 @@ def test_resolves_existing_adapter_and_sets_up_before_loading(backend_setup):
     assert engine._get_model_config_path() == "checkpoint"
     assert engine.model_adapter_cls is Qwen3OmniThinkerAdapter
     assert backend_setup["qwen3_omni_moe"] is qwen_backend.map_qwen3_omni_moe_param
+
+
+def test_veomni_root_exposes_thinker_embeddings(backend_setup):
+    from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+        Qwen3OmniMoeForConditionalGeneration,
+    )
+
+    _engine()._get_model_config_path()
+    module = Qwen3OmniMoeForConditionalGeneration()
+    module.thinker = MagicMock()
+    assert module.get_input_embeddings() is module.thinker.get_input_embeddings()
+    assert module.get_output_embeddings() is module.thinker.get_output_embeddings()
 
 
 def test_engine_masks_the_prompt_image_and_preserves_response_ids(backend_setup):

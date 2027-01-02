@@ -25,3 +25,7 @@ _TRANSFORMERS = {
     "BooguImagePipeline": "BooguImageTransformer2DModel",
 }
 _PIPELINES = frozenset(_TRANSFORMERS)
+# Pipelines published from a native, fused transformer base, keyed by pipeline class name.
+NATIVE_TRANSFORMERS = {
+    "MiniMaxH3Pipeline": "MiniMaxH3DiTModel",
+}

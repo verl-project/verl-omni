@@ -24,10 +24,10 @@ from verl.workers.rollout.replica import RolloutMode
 from verl_omni.utils.logger.rl_insight import enable_rl_insight
 from verl_omni.utils.misc.config import LoRASettings
 from verl_omni.workers import engine_workers
-from verl_omni.workers.rollout.vllm import vllm_omni_async_server, vllm_omni_strategy_base
+from verl_omni.workers.rollout.vllm import async_server, strategy_base
 
 
-class _TraceStrategy(vllm_omni_strategy_base.OmniStrategyBase):
+class _TraceStrategy(strategy_base.OmniStrategyBase):
     rollout_config_cls = object
     model_config_cls = object
 
@@ -103,7 +103,7 @@ def test_generation_trace_uses_replica_lane(monkeypatch):
         return None
 
     monkeypatch.setattr(
-        vllm_omni_strategy_base.RLInsightLogger,
+        strategy_base.RLInsightLogger,
         "trace_state",
         lambda *args, **kwargs: _record_trace(events, *args, **kwargs),
     )
@@ -133,11 +133,11 @@ def test_run_server_forwards_log_stats_to_async_omni(monkeypatch, disable_log_st
         captured.update(kwargs)
         raise StopAfterEngineArgs
 
-    monkeypatch.setattr(vllm_omni_async_server.OmniEngineArgs, "from_cli_args", lambda args: EngineArgs())
-    monkeypatch.setattr(vllm_omni_async_server, "orchestrator_field_names", lambda: set())
-    monkeypatch.setattr(vllm_omni_async_server, "get_non_ephemeral_free_port", lambda *args, **kwargs: 12345)
-    monkeypatch.setattr(vllm_omni_async_server, "_RolloutAsyncOmni", capture_engine_args)
-    server = object.__new__(vllm_omni_async_server.vLLMOmniHttpServer)
+    monkeypatch.setattr(async_server.OmniEngineArgs, "from_cli_args", lambda args: EngineArgs())
+    monkeypatch.setattr(async_server, "orchestrator_field_names", lambda: set())
+    monkeypatch.setattr(async_server, "get_non_ephemeral_free_port", lambda *args, **kwargs: 12345)
+    monkeypatch.setattr(async_server, "_RolloutAsyncOmni", capture_engine_args)
+    server = object.__new__(async_server.vLLMOmniHttpServer)
     server.config = SimpleNamespace(
         disable_log_stats=disable_log_stats,
         step_execution=False,
@@ -179,7 +179,7 @@ def test_lifecycle_trace_uses_replica_lane(monkeypatch, method_name, state_prefi
         is_sleeping=is_sleeping,
         renderer=SimpleNamespace(clear_mm_cache_async=clear_cache),
     )
-    server = object.__new__(vllm_omni_async_server.vLLMOmniHttpServer)
+    server = object.__new__(async_server.vLLMOmniHttpServer)
     server.engine = engine
     server.replica_rank = 3
     server.node_rank = 0
@@ -191,7 +191,7 @@ def test_lifecycle_trace_uses_replica_lane(monkeypatch, method_name, state_prefi
     server._resume_event = asyncio.Event()
     server._resume_event.set()
     monkeypatch.setattr(
-        vllm_omni_async_server.RLInsightLogger,
+        async_server.RLInsightLogger,
         "trace_state",
         lambda *args, **kwargs: _record_trace(events, *args, **kwargs),
     )

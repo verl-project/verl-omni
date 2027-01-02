@@ -18,7 +18,13 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from PIL import Image
 from tensordict import TensorDict
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 from verl_omni.pipelines import QwenImage21DiffusionNFT, QwenImage21DiffusionNFTPipeline
 from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineBase
@@ -31,6 +37,8 @@ from verl_omni.pipelines.qwen_image_21_diffusion_nft.common import (
 from verl_omni.pipelines.qwen_image_21_diffusion_nft.diffusers_training_adapter import (
     QwenImage21DiffusionNFT as Adapter,
 )
+
+_NFT_REFERENCE_SLOTS = 4
 
 
 def batch(nrefs, condition_shape=(2, 2), target_shape=(2, 2)):
@@ -182,50 +190,48 @@ def test_unsupported_engine_or_sequence_parallel_fails_early(strategy, sp):
     Adapter.validate_engine_config(SimpleNamespace(strategy="fsdp2", ulysses_sequence_parallel_size=1))
 
 
-def test_upstream_preprocessor_rejects_more_than_the_max_images(tmp_path):
-    from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
-        MAX_QWEN_IMAGE_21_INPUT_IMAGES,
-        get_qwen_image_21_pre_process_func,
-    )
-
+@pytest.fixture
+def prepare_request(tmp_path, monkeypatch):
     (tmp_path / "vae").mkdir()
     (tmp_path / "vae" / "config.json").write_text("{}")
-    preprocess = get_qwen_image_21_pre_process_func(SimpleNamespace(model=str(tmp_path)))
-    request = SimpleNamespace(
-        prompt={"multi_modal_data": {"image": [object()] * (MAX_QWEN_IMAGE_21_INPUT_IMAGES + 1)}},
-        sampling_params=SimpleNamespace(true_cfg_scale=1.0, sigmas=None, extra_args={}),
-    )
-    with pytest.raises(ValueError, match=f"At most {MAX_QWEN_IMAGE_21_INPUT_IMAGES}"):
-        preprocess(request)
+    monkeypatch.setattr(pipeline_qwen_image_21, "OUTPUT_RESOLUTION", 32)
+    preprocess = pipeline_qwen_image_21.get_qwen_image_21_pre_process_func(SimpleNamespace(model=str(tmp_path)))
+
+    def prepare(nrefs, name="first", negative="", *, raw=False, **options):
+        prompt = {
+            "prompt_ids": [1],
+            "extra_args": {"prompt_text": name, "negative_prompt_text": negative},
+            "multi_modal_data": {"image": [Image.new("RGB", (32, 32))] * nrefs},
+        }
+        sampling = OmniDiffusionSamplingParams(
+            seed=1, height=32, width=32, num_inference_steps=1, max_sequence_length=8, output_type="latent", **options
+        )
+        request = OmniDiffusionRequest(prompt=prompt, sampling_params=sampling, request_id=name)
+        return request if raw else preprocess(request)
+
+    return prepare
 
 
-def test_rollout_rejects_more_than_four_reference_images_before_denoising():
-    """The vLLM-Omni preprocessor passes up to ten images; the four-slot NFT layout must refuse them first."""
-    from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter import (
-        QwenImage21DiffusionNFTPipeline,
-    )
+def test_rollout_rejects_excess_reference_images_before_denoising(prepare_request):
+    """vllm-omni raised the cap from four to ten while NFT replay still had four slots."""
+    cap = get_diffusion_model_metadata("QwenImage21Pipeline").max_multimodal_image_inputs
+    assert cap is not None and cap >= _NFT_REFERENCE_SLOTS
+    with pytest.raises(ValueError, match=f"At most {cap}"):
+        prepare_request(cap + 1)
 
     pipeline = object.__new__(QwenImage21DiffusionNFTPipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline._prepare_generation_context = Mock()
-    pipeline.diffuse = Mock()
-    sample = SimpleNamespace(
-        true_cfg_scale=1.0, height=32, width=32, num_outputs_per_prompt=1, num_inference_steps=1, sigmas=None
-    )
-    req = SimpleNamespace(
-        prompts=[
-            {"prompt_ids": [1], "multi_modal_data": {"image": [object()] * 5}, "extra_args": {"prompt_text": "x"}}
-        ],
-        requests=[SimpleNamespace(request_id="first", sampling_params=sample)],
-        sampling_params_list=[sample],
-        num_reqs=1,
-        request_ids=["first"],
-        is_dummy_run=lambda: False,
-    )
-    with pytest.raises(ValueError, match="at most four reference images"):
-        pipeline.forward(req)
-    pipeline._prepare_generation_context.assert_not_called()
-    pipeline.diffuse.assert_not_called()
+    pipeline.vae_scale_factor = 16
+    pipeline._prepare_generation_context = Mock(side_effect=AssertionError("Unexpected context preparation"))
+    pipeline.diffuse = Mock(side_effect=AssertionError("Unexpected denoising"))
+    overflow = _NFT_REFERENCE_SLOTS + 1
+    for nrefs in [overflow, cap] if cap > overflow else [overflow]:
+        # Exercise forward directly if the preprocessor already rejects the fifth image.
+        request = prepare_request(nrefs, raw=nrefs > cap)
+        if nrefs <= cap:
+            assert len(request.prompt["additional_information"]["vae_images"]) == nrefs
+        with pytest.raises(ValueError, match="at most four reference images"):
+            pipeline.forward(DiffusionRequestBatch(requests=[request]))
 
 
 def test_missing_slots_and_padding_slots_are_rejected():
@@ -273,16 +279,12 @@ def test_condition_rows_survive_padding_and_nested_transport(rows):
     assert mask.shape == (1, rows) and mask.all()
 
 
-@pytest.mark.parametrize("nrefs", [0, 1, 4])
+@pytest.mark.parametrize("nrefs", [0, 1, _NFT_REFERENCE_SLOTS])
 @pytest.mark.parametrize("cfg_scale", [1.0, 3.0])
 @pytest.mark.parametrize("preview_request", [None, "first", "second"])
-def test_rollout_splits_training_metadata_with_its_request(nrefs, cfg_scale, preview_request):
+def test_rollout_splits_training_metadata_with_its_request(prepare_request, nrefs, cfg_scale, preview_request):
     """Keep each request's latents, embeddings, and conditions together across samples."""
     from vllm_omni.diffusion.data import DiffusionOutput
-
-    from verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter import (
-        QwenImage21DiffusionNFTPipeline,
-    )
 
     pipeline = object.__new__(QwenImage21DiffusionNFTPipeline)
     torch.nn.Module.__init__(pipeline)
@@ -313,42 +315,25 @@ def test_rollout_splits_training_metadata_with_its_request(nrefs, cfg_scale, pre
             output=decoded if output_type == "pil" else latents
         )
     )
-    request_ids = ["first", "second"]
-    samples = [
-        SimpleNamespace(
-            true_cfg_scale=cfg_scale,
-            height=32,
-            width=32,
-            num_outputs_per_prompt=2,
-            num_inference_steps=1,
-            sigmas=None,
-            max_sequence_length=8,
-            output_type="latent",
-            extra_args={"requested_outputs": ["image_preview"]} if request_id == preview_request else {},
-        )
-        for request_id in request_ids
-    ]
-    req = SimpleNamespace(
-        prompts=[
-            {"prompt_ids": [1], "extra_args": {"prompt_text": "first", "negative_prompt_text": "blur"}},
-            {"prompt_ids": [2], "extra_args": {"prompt_text": "second", "negative_prompt_text": ""}},
-        ],
+    req = DiffusionRequestBatch(
         requests=[
-            SimpleNamespace(request_id=request_id, sampling_params=sampling)
-            for request_id, sampling in zip(request_ids, samples, strict=True)
-        ],
-        sampling_params_list=samples,
-        num_reqs=2,
-        request_ids=request_ids,
-        is_dummy_run=lambda: False,
-        collate_request_generators=lambda *args: None,
-        collate_request_tensors=lambda *args: None,
+            prepare_request(
+                nrefs,
+                name,
+                negative,
+                true_cfg_scale=cfg_scale,
+                num_outputs_per_prompt=2,
+                extra_args={"requested_outputs": ["image_preview"]} if name == preview_request else {},
+            )
+            for name, negative in (("first", "blur"), ("second", ""))
+        ]
     )
     outputs = pipeline.forward(req)
     assert len(outputs) == 2
     pipeline._decode_latents.assert_called_once_with(latents, 32, 32, "pil" if preview_request else "latent")
     prepared = pipeline._prepare_generation_context.call_args.kwargs
     assert prepared["prompt"] == ["first", "second"]
+    assert [len(item["vae_images"] or []) for item in prepared["per_request_images"]] == [nrefs, nrefs]
     assert prepared["negative_prompt"] == (["blur", ""] if cfg_scale > 1 else None)
     assert pipeline.diffuse.call_args.kwargs["additional_transformer_kwargs"]["kv_cache"] is None
     for index, output in enumerate(outputs):
@@ -358,6 +343,7 @@ def test_rollout_splits_training_metadata_with_its_request(nrefs, cfg_scale, pre
         torch.testing.assert_close(metadata["prompt_embeddings"]["prompt_embeds"], context["prompt_embeds"][rows])
         assert metadata["rl"]["condition_image_rows"].shape == (2, nrefs * 4, 64)
         assert metadata["rl"]["condition_image_row_count"].tolist() == [[nrefs * 4], [nrefs * 4]]
+        assert metadata["rl"]["condition_image_shapes"].shape == (2, _NFT_REFERENCE_SLOTS, 3)
         assert metadata["rl"]["condition_image_shapes"][:, :nrefs].tolist() == [[[1, 2, 2]] * nrefs] * 2
         for sample_index, artifacts in enumerate(output.output["payload"]["image"]):
             assert ("image_preview" in artifacts) == (preview_request is not None)

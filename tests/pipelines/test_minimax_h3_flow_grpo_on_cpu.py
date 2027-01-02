@@ -38,8 +38,8 @@ from verl_omni.pipelines.minimax_h3_flow_grpo.diffusers_training_adapter import 
 from verl_omni.pipelines.minimax_h3_flow_grpo.vllm_omni_rollout_adapter import MiniMaxH3PipelineWithLogProb
 from verl_omni.pipelines.minimax_h3_flow_grpo.weight_sync import MiniMaxH3WeightSyncMixin
 from verl_omni.pipelines.model_base import DiffusionModelBase, VllmOmniPipelineBase
-from verl_omni.workers.rollout.vllm.vllm_omni_async_server import vLLMOmniHttpServer
-from verl_omni.workers.rollout.vllm.vllm_omni_diffusion_strategy import DiffusionStrategy
+from verl_omni.workers.rollout.vllm.async_server import vLLMOmniHttpServer
+from verl_omni.workers.rollout.vllm.diffusion_strategy import DiffusionStrategy
 
 
 def _trajectory() -> dict[str, torch.Tensor]:
@@ -866,7 +866,12 @@ def test_veomni_restores_dense_h3_prompts_before_packed_forward() -> None:
 
     module = MagicMock()
     engine = make_veomni_engine(module)
-    engine.model_config = SimpleNamespace(architecture="MiniMaxH3Pipeline", algorithm="flow_grpo", external_lib=None)
+    engine.model_config = SimpleNamespace(
+        architecture="MiniMaxH3Pipeline",
+        algorithm="flow_grpo",
+        external_lib=None,
+        condition_row_fields=["condition_video_rows", "condition_audio_rows", "condition_image_rows"],
+    )
     engine.use_ulysses_sp = False
     inputs, _ = engine.prepare_model_inputs(batch, step=0)
     torch.testing.assert_close(inputs["encoder_hidden_states"], text)
