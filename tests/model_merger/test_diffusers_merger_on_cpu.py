@@ -16,6 +16,7 @@
 import os
 import subprocess
 import sys
+import weakref
 from dataclasses import replace
 from pathlib import Path
 
@@ -157,6 +158,14 @@ def _forward(model):
     )[0]
 
 
+def test_missing_pipeline_and_component_config(case, tmp_path):
+    config, _, _ = case
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="Pipeline export requires a complete base pipeline"):
+        merge_model(replace(config, base_model=str(empty)))
+
+
 @pytest.mark.parametrize("budget", [1024**2, 512])
 def test_full_pipeline_round_trip_and_forward(case, budget):
     config, state, original = case
@@ -260,6 +269,25 @@ def test_explicit_cast(case, dtype):
         loaded.update(load_file(path))
     for key in state:
         torch.testing.assert_close(loaded[key], state[key].to(getattr(torch, dtype)), rtol=0, atol=0)
+
+
+def test_failed_shard_check_does_not_pin_its_mapping(tmp_path, monkeypatch):
+    refs = []
+
+    def mismatch(actual, expected):
+        refs.append(weakref.ref(actual))
+        return False
+
+    monkeypatch.setattr(torch, "equal", mismatch)
+    with pytest.raises(ValueError, match="round-trip") as error:
+        utils.write_weights(tmp_path, [("key", torch.ones(1))], 1024)
+    assert error.traceback and refs and refs[0]() is None
+
+
+@pytest.mark.parametrize("budget", [1, 1024])
+def test_duplicate_tensor_in_same_or_previous_shard(tmp_path, budget):
+    with pytest.raises(ValueError, match="Duplicate output tensor"):
+        utils.write_weights(tmp_path, [("key", torch.ones(1)), ("key", torch.zeros(1))], budget)
 
 
 def test_preserves_mixed_dtypes_and_integer_buffers(tmp_path):

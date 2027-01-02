@@ -18,7 +18,9 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
+import traceback
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -156,14 +158,58 @@ def publication_directory(target: Path) -> Iterator[Path]:
                 error = ctypes.get_errno()
                 raise OSError(error, os.strerror(error), str(target))
         finally:
-            if staging is not None and staging.exists():
-                shutil.rmtree(staging)
-            lock.unlink()
+            try:
+                if staging is not None and staging.exists():
+                    shutil.rmtree(staging)
+            finally:
+                lock.unlink()
 
 
 def tensor_spec(tensor: torch.Tensor) -> dict:
     """Describe a tensor without embedding its values in JSON."""
     return {"shape": list(tensor.shape), "dtype": str(tensor.dtype).removeprefix("torch.")}
+
+
+@contextmanager
+def release_mapped_tensors_on_error() -> Iterator[None]:
+    """Release writer and verifier traceback locals before NFS removes mapped files."""
+    caller_error = sys.exception()
+    try:
+        yield
+    except BaseException as error:
+        # A wrapper may retain the actual I/O failure. Stop at any enclosing caller's handler.
+        pending = [error]
+        seen = {id(caller_error)}
+        while pending:
+            current = pending.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            pending.extend(exc for exc in (current.__cause__, current.__context__) if exc is not None)
+            if isinstance(current, BaseExceptionGroup):
+                pending.extend(current.exceptions)
+        raise
+
+
+def verify_and_release_weights(path: Path, state: dict[str, torch.Tensor]) -> dict[str, dict]:
+    """Verify the file against a private tensor buffer, consuming it as each tensor is checked."""
+    specs = {}
+    try:
+        with safe_open(path, framework="pt", device="cpu") as archive:
+            if set(archive.keys()) != state.keys():
+                raise ValueError("Written tensor inventory differs from the planned shard")
+            for key in list(state):
+                value = state.pop(key)
+                actual = archive.get_tensor(key)
+                specs[key] = tensor_spec(actual)
+                if specs[key] != tensor_spec(value) or not torch.equal(actual, value):
+                    raise ValueError(f"Written artifact round-trip failed for {key}")
+    finally:
+        # Even a traceback must not keep files mapped when NFS removes the staging directory.
+        actual = value = None
+        state.clear()
+    return specs
 
 
 def write_weights(
@@ -180,7 +226,7 @@ def write_weights(
         raise FileExistsError("Weight output directory must be empty")
     shards: list[tuple[Path, list[str]]] = []
     pending: dict[str, torch.Tensor] = {}
-    specs = {}
+    specs: dict[str, dict] = {}
     pending_bytes = total_bytes = 0
 
     def flush():
@@ -188,25 +234,17 @@ def write_weights(
             return
         path = root / f"part-{len(shards) + 1:05d}.safetensors"
         save_file(pending, str(path), metadata={"format": "pt"})
-        with safe_open(path, framework="pt", device="cpu") as archive:
-            if set(archive.keys()) != set(pending):
-                raise ValueError("Written tensor inventory differs from the planned shard")
-            for key, value in pending.items():
-                actual = archive.get_tensor(key)
-                if tensor_spec(actual) != tensor_spec(value) or not torch.equal(actual, value):
-                    raise ValueError(f"Written artifact round-trip failed for {key}")
         shards.append((path, list(pending)))
-        pending.clear()
+        specs.update(verify_and_release_weights(path, pending))
 
     for key, tensor in weights:
-        if key in specs:
+        if key in specs or key in pending:
             raise ValueError(f"Duplicate output tensor: {key}")
         size = tensor.numel() * tensor.element_size()
         if pending and pending_bytes + size > budget:
             flush()
             pending_bytes = 0
         pending[key] = tensor
-        specs[key] = tensor_spec(tensor)
         pending_bytes += size
         total_bytes += size
         if pending_bytes >= budget:

@@ -17,6 +17,7 @@ import os
 import shutil
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -36,7 +37,7 @@ from .diffusers_contract import (
 )
 from .fsdp_checkpoint import local_tensor, model_rank_files, read_weight, reconstruct_tensor
 from .lora import LORA_METADATA_NAME, LoRAPlan, fuse_lora, plan_lora_fusion
-from .models import minimax_h3
+from .models import bagel, minimax_h3
 from .output_validation import validate_artifact
 from .utils import (
     MANIFEST_NAME,
@@ -55,7 +56,10 @@ from .utils import (
 
 # Architectures published in a native layout, keyed by pipeline class name.
 _NativeExportPlanner = Callable[["FSDPModelMerger", Path, Path, Path, Mapping | None], ExportPlan]
-_NATIVE_EXPORTS: dict[str, _NativeExportPlanner] = {"MiniMaxH3Pipeline": minimax_h3.plan_native_export}
+_NATIVE_EXPORTS: dict[str, _NativeExportPlanner] = {
+    "BagelPipeline": bagel.plan_native_export,
+    "MiniMaxH3Pipeline": minimax_h3.plan_native_export,
+}
 
 _DIFFUSION_CONFIG_MARKERS = frozenset(
     {
@@ -118,7 +122,13 @@ class FSDPModelMerger(BaseModelMerger):
     lora_fusion: dict | None = None
 
     @contextmanager
-    def _rank_states(self, expected_shapes: Mapping[str, tuple[int, ...]], lora_metadata: Mapping | None = None):
+    def _rank_states(
+        self,
+        expected_shapes: Mapping[str, tuple[int, ...]],
+        lora_metadata: Mapping | None = None,
+        *,
+        allow_lora: bool = True,
+    ):
         states = []
         try:
             for path in model_rank_files(Path(self.config.local_dir)):
@@ -127,6 +137,9 @@ class FSDPModelMerger(BaseModelMerger):
                 state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
                 if not isinstance(state, Mapping) or not all(isinstance(key, str) for key in state):
                     raise ValueError("Expected a flat state dict in each model rank file")
+                has_lora = lora_metadata is not None or any("lora_" in key for key in state)
+                if has_lora and not allow_lora:
+                    raise ValueError(f"Unexpected LoRA weights in {path.name}")
                 if lora_metadata is not None:
                     normalized = {}
                     for key, value in state.items():
@@ -135,7 +148,7 @@ class FSDPModelMerger(BaseModelMerger):
                             raise ValueError(f"Ambiguous LoRA checkpoint tensor: {name}")
                         normalized[name] = value
                     state = normalized
-                elif any("lora_" in key for key in state):
+                elif has_lora:
                     state = extract_base_state_dict(state)
                 state = _strip_dit_prefix(state)
                 if states and set(state) != set(states[0]):
@@ -192,9 +205,11 @@ class FSDPModelMerger(BaseModelMerger):
         expected_shapes: Mapping[str, tuple[int, ...]],
         lora_metadata: Mapping | None = None,
         base_mapping: Mapping[str, Path] | None = None,
+        *,
+        allow_lora: bool = True,
     ) -> Iterator[tuple[Callable[[str], torch.Tensor], LoRAPlan | None]]:
         """Yield ``(tensor_for, lora_plan)`` while the rank files stay mmapped."""
-        with self._rank_states(expected_shapes, lora_metadata) as (states, plan):
+        with self._rank_states(expected_shapes, lora_metadata, allow_lora=allow_lora) as (states, plan):
             yield (lambda name: self._schema_tensor(states, plan, name, expected_shapes[name], base_mapping)), plan
 
     def iter_merged_weights(
@@ -202,9 +217,14 @@ class FSDPModelMerger(BaseModelMerger):
         expected_shapes: Mapping[str, tuple[int, ...]],
         lora_metadata: Mapping | None = None,
         base_mapping: Mapping[str, Path] | None = None,
+        *,
+        allow_lora: bool = True,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Mmap rank files and yield complete schema-checked weights without initializing distributed."""
-        with self.schema_tensors(expected_shapes, lora_metadata, base_mapping) as (tensor_for, _):
+        with self.schema_tensors(expected_shapes, lora_metadata, base_mapping, allow_lora=allow_lora) as (
+            tensor_for,
+            _,
+        ):
             for key in sorted(expected_shapes):
                 yield key, tensor_for(key)
 
@@ -318,19 +338,28 @@ class FSDPModelMerger(BaseModelMerger):
         return base, source_config_path, target
 
     def _resolve_publish_target(
-        self, base: Path
+        self, base: Path, has_lora: bool
     ) -> tuple[str, Path, dict | None, bool, Path, dict, str, _NativeExportPlanner | None]:
         index_path = base / "model_index.json"
         index = read_json(index_path) if index_path.is_file() else None
         pipeline_output = self.config.output_format == "pipeline"
-        if pipeline_output and index is None:
-            raise ValueError("Pipeline export requires a complete base pipeline; use output_format=transformer")
         component = "transformer"
         model_root = base / component if index is not None else base
         if model_root.is_symlink():
             raise ValueError("Component directory symlinks are unsupported")
-        component_config = read_json(model_root / "config.json")
-        architecture = resolve_architecture(index, component_config)
+        config_path = model_root / "config.json"
+        if pipeline_output and index is None:
+            component_config = read_json(config_path) if config_path.is_file() else {}
+        else:
+            component_config = read_json(config_path)
+        if index is None and component_config.get("model_type") == "bagel":
+            if not pipeline_output or has_lora:
+                raise ValueError("Native BAGEL publishing requires a full generation actor and pipeline output")
+            component, architecture = "BagelForTraining", "BagelPipeline"
+        else:
+            if pipeline_output and index is None:
+                raise ValueError("Pipeline export requires a complete base pipeline; use output_format=transformer")
+            architecture = resolve_architecture(index, component_config)
         native_plan = _NATIVE_EXPORTS.get(architecture)
         if native_plan is not None and index is not None and not pipeline_output:
             raise ValueError(
@@ -516,7 +545,7 @@ class FSDPModelMerger(BaseModelMerger):
         if has_lora:
             source_files.append(lora_metadata_path)
         component, index_path, index, pipeline_output, model_root, component_config, architecture, native_plan = (
-            self._resolve_publish_target(base)
+            self._resolve_publish_target(base, has_lora)
         )
         base_files, source_inventory, source_config_inventory, base_inventory = self._collect_inventories(
             base, model_root, source, source_files, source_config_path, index, index_path, pipeline_output
@@ -530,13 +559,10 @@ class FSDPModelMerger(BaseModelMerger):
         )
         weights = self._casting_weights(plan)
         with publication_directory(target) as staging:
-            tensor_directory = component if pipeline_output else "."
-            specs = write_weights(
-                staging / tensor_directory,
-                weights(),
-                self.config.max_shard_size,
-                weights_name=plan.weights_name,
-            )
+            tensor_directory = component if pipeline_output and index is not None else "."
+            writer = plan.writer or partial(write_weights, weights_name=plan.weights_name)
+            with closing(weights()) as tensors:
+                specs = writer(staging / tensor_directory, tensors, self.config.max_shard_size)
             rewritten, copied = self._copy_base_assets(
                 staging, plan, base, base_files, pipeline_output, model_root, base_inventory
             )

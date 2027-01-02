@@ -15,7 +15,7 @@
 
 import argparse
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -121,6 +121,8 @@ class ExportPlan:
     fp32_keys: frozenset[str]
     # Closeable iterator over complete schema-checked tensors, read lazily while the checkpoint stays mmapped.
     weights: Iterator[tuple[str, torch.Tensor]]
+    # Native layouts may pack frozen base tensors together with the merged weights.
+    writer: Callable[[Path, Iterable[tuple[str, torch.Tensor]], int], dict[str, dict]] | None = None
 
 
 class BaseModelMerger(ABC):

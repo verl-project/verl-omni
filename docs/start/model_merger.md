@@ -43,8 +43,16 @@ installed canonical external classes. Both native H3 releases and some Boogu
 releases carry Python assets, so copying those local assets requires
 `--trust-remote-code`.
 
-BAGEL is deliberately excluded: its training class derives from
-`NonDiffusersModelBase` and needs a different native publishing contract.
+For BAGEL generation, use the default `pipeline` output with a full
+`BagelForTraining` actor and the original native BAGEL directory. The merger
+detects `model_type: bagel` in `config.json`, checks the saved actor config
+against the native model and restores unfused generation weights to
+`ema.safetensors`. The filename follows the native loader convention and does
+not establish EMA provenance. The vision tower, connector, LM head,
+`ae.safetensors`, native configs, tokenizer and processor come from the base.
+A combined weight index is updated if present. Standalone transformer output,
+LoRA checkpoints and `BagelForSFT` checkpoints are unsupported for this layout.
+
 MiniMax-H3-Image (`MiniMaxH3ImagePipeline`) is also excluded from complete
 pipeline publishing here because its native PDD release uses an audio-free
 `MiniMaxH3DiTModel` plus `pdd_fused_heads.safetensors` / `MiniMaxH3ImageVAE`
@@ -63,7 +71,7 @@ Supported checkpoint representations:
 LoRA checkpoints can export an adapter or fuse it into complete model weights;
 see [LoRA checkpoints](#lora-checkpoints). Not supported yet: FSDP1 `ShardedTensor`,
 HSDP/FSDP+TP, quantized weights, unaudited custom pipelines, architectures
-outside the audited table, BAGEL and Omni publishing. Standard Transformers can
+outside the supported layouts and stage-split Omni publishing. Standard Transformers can
 continue using `python -m verl.model_merger`; delegation through this entrypoint
 is a follow-up. A training engine named `diffusers` does not establish that its
 custom model uses a Diffusers publishing layout.
@@ -138,7 +146,7 @@ Component output may also select a component from a full base pipeline. The
 output contains `config.json`, standard Diffusers safetensors and the manifest,
 not a misleading `model_index.json`.
 
-Architecture selection is automatic and fail-closed. Complete pipelines use
+Architecture selection is automatic and fail-closed. Diffusers pipelines use
 `model_index.json['_class_name']`; standalone components use
 `config.json['_class_name']`. The actor config must match the selected canonical
 training class. Qwen-Image and Qwen-Image-Edit share one standalone transformer,
@@ -199,7 +207,10 @@ Non-finite source values and overflow during casting fail export.
 are mmap-loaded on CPU and tensors are reconstructed one at a time; this avoids
 retaining a complete merged transformer, but it is **not a hard RSS limit**.
 Mapped-page residency, reconstruction, serializer/verification copies and source
-metadata consume additional memory. MiniMax H3 QKV conversion temporarily holds
+metadata consume additional memory. BAGEL uses this budget for temporary actor
+shards, then packs their memory-mapped tensors into the single native file.
+Allow additional temporary disk space for one copy of the exported actor.
+MiniMax H3 QKV conversion temporarily holds
 three source projections plus the fused output tensor. No fallback to eager
 loading is performed for unsupported serialization.
 
