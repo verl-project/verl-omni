@@ -19,12 +19,14 @@ import math
 import sys
 import threading
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from types import MethodType
 from typing import Any
 
 import torch
 import torch.nn.functional as F
+from verl.utils.distributed.device import get_device_name, is_cuda_available
 
 from .reward_utils import audio_info_from_batch, get_audio, load_torch_state_dict, resample_audio, video_reward_tensor
 
@@ -33,6 +35,36 @@ _VIDEO_FRAMES = 200
 _CLASS_GRID = torch.linspace(-2.0, 2.0, 21)
 _MHA_FASTPATH_LOCK = threading.Lock()
 _SOURCE_IMPORT_LOCK = threading.Lock()
+
+
+def _supports_padding_reuse(source_root: str) -> bool:
+    """Check the Synchformer implementation whose encoders handle segments independently."""
+    source = Path(source_root).expanduser() / "flow_grpo/audio_video_align/synchformer"
+    digest = sha256()
+    for path in sorted(source.rglob("*")):
+        if path.suffix in (".py", ".yaml") and path.is_file():
+            digest.update(path.relative_to(source).as_posix().encode() + b"\0")
+            digest.update(sha256(path.read_bytes()).digest())
+    # OmniNFT fb9237f6e74edf0d0f2a683f4d975b79fde588fe.
+    return digest.hexdigest() == "fd3e0e0c38e477831c833ee33ec84bc7fafd74dd69476bab3ac2476b88a059d6"
+
+
+def _segment_prefix(sequence: torch.Tensor, step: int, segments: int, pad: float) -> int:
+    """Keep all content-bearing segments and at most one trailing padding segment."""
+    trailing = sequence[(segments - 2) * step :]
+    nonpadding = (trailing != pad).reshape(trailing.shape[0], -1).any(dim=1)
+    if nonpadding.any():
+        return segments
+    nonpadding = (sequence[: (segments - 2) * step] != pad).reshape((segments - 2) * step, -1).any(dim=1)
+    indices = nonpadding.nonzero(as_tuple=True)[0]
+    return int(indices[-1]) // step + 2 if indices.numel() else 1
+
+
+def _expand_tail(features: torch.Tensor, segments: int) -> torch.Tensor:
+    missing = segments - features.shape[1]
+    if not missing:
+        return features
+    return torch.cat((features, features[:, -1:].expand(-1, missing, *features.shape[2:])), dim=1)
 
 
 @contextmanager
@@ -246,12 +278,19 @@ async def compute_score(
 class DeSyncModel:
     """Raw Synchformer inference adapter owned by a native reward executor."""
 
-    def __init__(self, model_path: str, device, source_root: str) -> None:
+    def __init__(self, model_path: str, device, source_root: str, *, reuse_padding: bool = False) -> None:
         self.model, self.mel = _load_components(model_path, source_root)
         self.device = torch.device(device)
         self.model.to(self.device).eval()
         self.mel.to(self.device)
         self._infer_lock = threading.Lock()
+        self._reuse_padding = (
+            reuse_padding
+            and is_cuda_available
+            and torch.version.hip is None
+            and self.device.type == get_device_name()
+            and _supports_padding_reuse(source_root)
+        )
 
     def close(self) -> None:
         """Drop model/mel references; reuse requires constructing a new adapter."""
@@ -276,16 +315,29 @@ class DeSyncModel:
         if video_segments.shape[1] != segments or audio_segments.shape[1] != segments:
             raise ValueError("DeSync preprocessing must produce exactly 24 AV segments.")
 
+        if (
+            self._reuse_padding
+            and batch_size == 1
+            and audio.shape[0] == 1
+            and video.device.type == audio.device.type == "cpu"
+            and video.dtype == audio.dtype == torch.float32
+            and not self.model.training
+            and not torch.is_autocast_enabled(self.device.type)
+        ):
+            video_segments = video_segments[:, : _segment_prefix(video[0], video_step, segments, -1.0)]
+            audio_segments = audio_segments[:, : _segment_prefix(audio[0], audio_step, segments, 0.0)]
+
         visual = video_segments.reshape(-1, video_segment, *video.shape[2:]).unsqueeze(1).to(self.device)
         visual = self.model.extract_vfeats(visual)
-        visual = visual.reshape(batch_size, segments, *visual.shape[2:])
+        visual = visual.reshape(batch_size, video_segments.shape[1], *visual.shape[2:])
+        visual = _expand_tail(visual, segments)
 
         audio_segments = audio_segments.to(self.device)
         mel = _pad_mel_time(torch.log(self.mel(audio_segments) + 1e-6))
         # Match OmniNFT's Synchformer preprocessing:
         # https://github.com/zghhui/OmniNFT/blob/fb9237f6e74edf0d0f2a683f4d975b79fde588fe/flow_grpo/audio_video_align/av_desync.py
         mel = (mel - (-4.2677393)) / (2 * 4.5689974)
-        auditory = self.model.extract_afeats(mel.unsqueeze(2))
+        auditory = _expand_tail(self.model.extract_afeats(mel.unsqueeze(2)), segments)
 
         logits_batches = []
         for start in (0, segments - compare_segments):

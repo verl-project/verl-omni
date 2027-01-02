@@ -356,6 +356,41 @@ def test_desync_temporal_sampling_uses_frame_centers():
     assert sampled[:, 0, 0, 0].tolist() == [0, 2, 4, 6]
 
 
+@pytest.mark.parametrize(
+    ("video_content", "audio_content", "expected"),
+    [(0, 0, (1, 1)), (102, 65_390, (14, 14)), (177, 128_000, (24, 24)), (200, 44_000, (24, 10))],
+)
+def test_desync_padding_reuse_preserves_partial_windows(monkeypatch, video_content, audio_content, expected):
+    seen = []
+
+    class SegmentModel(torch.nn.Module):
+        def extract_vfeats(self, clips):
+            seen.append(clips.shape[0])
+            return clips.sum(dim=(3, 4, 5)).unsqueeze(-1)
+
+        def extract_afeats(self, mel):
+            seen.append(mel.shape[1])
+            return mel.sum(dim=2).unsqueeze(-1)
+
+        def compare_v_a(self, video, audio):
+            values = video.sum(dim=(2, 3)) + audio.sum(dim=(2, 3))
+            return torch.cat((values, values[:, :7]), dim=1)
+
+    monkeypatch.setattr(desync, "_load_components", lambda *args: (SegmentModel(), torch.nn.Identity()))
+    scorer = desync.DeSyncModel("unused", "cpu", "unused", reuse_padding=True)
+    assert not scorer._reuse_padding
+    video = torch.full((1, 200, 3, 2, 2), -1.0)
+    video[:, :video_content] = torch.arange(video_content).view(1, -1, 1, 1, 1)
+    audio = torch.zeros((1, 128_000))
+    audio[:, :audio_content] = 1
+    baseline = scorer.infer(video, audio)
+    assert seen == [24, 24]
+    seen.clear()
+    scorer._reuse_padding = True
+    torch.testing.assert_close(scorer.infer(video, audio), baseline, rtol=0, atol=0)
+    assert tuple(seen) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("named", [False, True])
 async def test_desync_native_preparation_and_offset_score(named):

@@ -634,6 +634,14 @@ local modifications separately. Path checks do not authenticate source contents.
 The existing loader and AST compatibility lookup use the upstream package
 namespace; replacing only the entry-file import would not isolate that package.
 
+Set `reuse_padding: true` in the DeSync model's `executor.kwargs` to reuse
+features from fully padded trailing segments within a single CUDA FP32 inference.
+DeSync uses this path only with the reference Synchformer source and config.
+It keeps segments that contain both media and padding, then reconstructs the
+original segment sequence before comparing audio and video. Changing the encoder
+batch size can produce small floating-point differences in logits. Leave the
+option disabled when you need the original numerical path.
+
 ## Use native on CPU
 
 Small native reward executors can run as ordinary Ray CPU actors without
