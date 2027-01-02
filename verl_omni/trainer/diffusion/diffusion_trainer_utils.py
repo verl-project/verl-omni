@@ -68,6 +68,19 @@ def extract_reward(batch: DataProto) -> tuple[torch.Tensor, dict[str, np.ndarray
     return batch.batch["rm_scores"], {key: batch.non_tensor_batch[key] for key in keys}
 
 
+def _is_rollout_media_field(key: str) -> bool:
+    return key == "responses" or key.startswith(MEDIA_ARTIFACT_FIELD_PREFIX) or key in MEDIA_ARTIFACT_METADATA_FIELDS
+
+
+def release_training_batch_media(batch: DataProto) -> None:
+    """Drop the driver's reward and dump media copies after scoring."""
+    for fields in (batch.batch, batch.non_tensor_batch):
+        if fields is not None:
+            for key in tuple(fields.keys()):
+                if _is_rollout_media_field(key):
+                    fields.pop(key)
+
+
 def _to_diffusion_worker_tensordict(batch: DataProto):
     """Project a driver batch for actor/ref workers without copying tensor storage.
 
@@ -76,12 +89,8 @@ def _to_diffusion_worker_tensordict(batch: DataProto):
     serialize decoded previews and per-sample non-tensor stacks on every worker hop.
     """
     worker_batch = batch.to_tensordict()
-    worker_batch.pop("responses", None)
-    for key in [
-        key
-        for key in worker_batch.keys()
-        if key.startswith(MEDIA_ARTIFACT_FIELD_PREFIX) or key in MEDIA_ARTIFACT_METADATA_FIELDS
-    ]:
+    release = [key for key in worker_batch.keys() if _is_rollout_media_field(key)]
+    for key in release:
         worker_batch.pop(key)
     return worker_batch
 

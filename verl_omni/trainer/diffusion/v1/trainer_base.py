@@ -78,6 +78,7 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     extract_reward,
     old_policy_decay,
+    release_training_batch_media,
     reuse_proximal_anchor,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
@@ -839,6 +840,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 # wakes and weight-syncs them.
                 data = data.union(self._compute_reward_colocate(data))
 
+        if not self._is_composite:
+            release_training_batch_media(data)
         if self._is_direct_preference:
             return self._train_direct_preference_batch(metrics, timing_raw, batch_meta, data)
         if self._is_composite:
