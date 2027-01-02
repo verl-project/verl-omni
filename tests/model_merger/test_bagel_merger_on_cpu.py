@@ -134,6 +134,25 @@ def test_native_generation_export(case, index_fields):
         torch.testing.assert_close(reloaded.eval()(*inputs), reference.eval()(*inputs), rtol=0, atol=0)
 
 
+def test_reexport_bagel_replaces_manifest(case, tmp_path):
+    config, trained = case
+    first = merge_model(config).output_dir
+    previous = utils.sha256_file(first / utils.MANIFEST_NAME)
+
+    trained["embed_tokens.weight"].add_(1)
+    torch.save(trained, Path(config.local_dir) / "model_world_size_1_rank_0.pt")
+    config.base_model = str(first)
+    config.target_dir = str(tmp_path / "second")
+    second = merge_model(config).output_dir
+
+    manifest = validate_artifact(second)
+    assert utils.MANIFEST_NAME not in manifest["files"]
+    assert manifest["base_files"][utils.MANIFEST_NAME] == previous
+    assert utils.sha256_file(first / utils.MANIFEST_NAME) == previous
+    weights = load_file(second / "ema.safetensors")
+    assert torch.equal(weights["language_model.model.embed_tokens.weight"], trained["embed_tokens.weight"])
+
+
 @pytest.mark.parametrize("failure", [None, OSError, KeyboardInterrupt, SystemExit, RuntimeError])
 def test_release_mapped_shards_before_cleanup(case, monkeypatch, failure):
     config, _ = case

@@ -27,6 +27,7 @@ from safetensors.torch import load_file, save_file
 
 from ..base_model_merger import ExportPlan
 from ..utils import (
+    MANIFEST_NAME,
     read_json,
     release_mapped_tensors_on_error,
     verify_and_release_weights,
@@ -204,7 +205,7 @@ def plan_native_export(
     return ExportPlan(
         artifact_type="bagel_pipeline",
         weights_name=None,
-        trained_weight_files={base / EMA, base / INDEX},
+        trained_weight_files={base / EMA, base / INDEX, base / MANIFEST_NAME},
         fp32_keys=frozenset(),
         weights=merger.iter_merged_weights(shapes, allow_lora=False),
         writer=partial(write_bagel_weights, base=base, names=names),
