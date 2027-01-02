@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, call
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
-from tensordict import NonTensorStack, TensorDict, get_defaults_to_none, set_get_defaults_to_none
+from tensordict import NonTensorStack, TensorDict
 from verl.utils.misc.config import omega_conf_to_dataclass
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -618,12 +618,7 @@ def test_optional_negative_embeddings_reach_adapter(input_engine, negative):
         batch["negative_prompt_embeds"] = torch.ones_like(batch["prompt_embeds"])
     if negative in ("both", "mask"):
         batch["negative_prompt_embeds_mask"] = torch.zeros_like(batch["prompt_embeds_mask"])
-    previous = get_defaults_to_none()
-    try:
-        set_get_defaults_to_none(False)
-        input_engine.prepare_model_inputs(batch, step=0)
-    finally:
-        set_get_defaults_to_none(previous)
+    input_engine.prepare_model_inputs(batch, step=0)
     args = sys.modules["verl_omni.workers.utils.diffusion"].prepare_model_inputs.call_args.kwargs
     assert args["negative_prompt_embeds"] is batch.get("negative_prompt_embeds", None)
     assert args["negative_prompt_embeds_mask"] is batch.get("negative_prompt_embeds_mask", None)
