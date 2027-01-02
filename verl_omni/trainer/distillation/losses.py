@@ -16,15 +16,19 @@
 import logging
 import math
 import os
+from collections.abc import Callable
+from functools import partial
+from typing import Any
 
 import torch
-from tensordict import NonTensorData, NonTensorStack
+from tensordict import NonTensorData, NonTensorStack, TensorDictBase
 from verl.trainer.distillation import (
     distillation_loss,
     distillation_ppo_loss,
     register_distillation_loss,
 )
 from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.utils.losses import ppo_loss
 
@@ -215,14 +219,57 @@ def _differentiable_zero(model_output: dict, fallback_device: torch.device) -> t
     return torch.zeros((), dtype=torch.float32, device=fallback_device)
 
 
-def _clone_data_with_response_mask(data, new_mask: torch.Tensor):
-    """Return a shallow dict/TensorDict view of ``data`` with ``response_mask`` replaced."""
-    if hasattr(data, "clone"):
-        cloned = data.clone(recurse=False)
-        cloned["response_mask"] = new_mask
-        return cloned
-    cloned = dict(data)
+def _self_distillation_masks(
+    raw_response_mask: torch.Tensor, sample_mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    response_mask = raw_response_mask.bool()
+    if response_mask.is_nested:
+        response_mask = response_mask.to_padded_tensor(False)
+
+    sample_mask = sample_mask.bool()
+    if sample_mask.is_nested:
+        sample_mask = sample_mask.to_padded_tensor(False)
+    sample_mask = sample_mask.to(device=response_mask.device)
+    if sample_mask.ndim == 1:
+        sample_mask = sample_mask.unsqueeze(1).expand_as(response_mask)
+    return response_mask, sample_mask
+
+
+def count_self_distillation_targets(raw_response_mask: torch.Tensor, sample_mask: torch.Tensor) -> tuple[int, int]:
+    """Count distilled response tokens and sequences containing at least one distilled token."""
+    response_mask, sample_mask_2d = _self_distillation_masks(raw_response_mask, sample_mask)
+    distill_mask = response_mask & sample_mask_2d
+    return int(distill_mask.sum().item()), int(distill_mask.any(dim=-1).sum().item())
+
+
+def prepare_self_distillation_batch_info(
+    data: TensorDictBase, *, dp_group: torch.distributed.ProcessGroup | None = None, dp_size: int = 1
+) -> dict[str, int]:
+    """Recompute global distilled token and sequence counts for the current batch."""
+    if "self_distill_mask" not in data.keys() or "response_mask" not in data.keys():
+        return {}
+    tokens, seqs = count_self_distillation_targets(data["response_mask"], data["self_distill_mask"])
+    if dp_group is not None and dp_size > 1 and torch.distributed.is_initialized():
+        counts = torch.tensor([tokens, seqs], dtype=torch.long, device=data["response_mask"].device)
+        torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+        tokens, seqs = int(counts[0].item()), int(counts[1].item())
+    return {"self_distill_batch_num_tokens": tokens, "self_distill_global_batch_size": seqs}
+
+
+def _clone_data_with_response_mask(
+    data: TensorDictBase | dict[str, Any],
+    new_mask: torch.Tensor,
+    *,
+    batch_num_tokens: int | None = None,
+    global_batch_size: int | None = None,
+) -> TensorDictBase | dict[str, Any]:
+    """Shallow-copy data with a new response mask and optional loss denominators."""
+    is_tensordict = isinstance(data, TensorDictBase)
+    cloned = data.clone(recurse=False) if is_tensordict else dict(data)
     cloned["response_mask"] = new_mask
+    for key, value in (("batch_num_tokens", batch_num_tokens), ("global_batch_size", global_batch_size)):
+        if value is not None:
+            cloned[key] = NonTensorData(value) if is_tensordict else value
     return cloned
 
 
@@ -235,21 +282,7 @@ def _compute_self_distillation_ppo_loss(
 ):
     """Combine per-sample self-distillation with optional GSPO/GRPO fallback on groups lacking context."""
     raw_response_mask = data["response_mask"]
-    if raw_response_mask.is_nested:
-        response_mask = raw_response_mask.bool().to_padded_tensor(False)
-    else:
-        response_mask = raw_response_mask.bool()
-
-    sample_mask = data["self_distill_mask"]
-    if sample_mask.is_nested:
-        sample_mask = sample_mask.bool().to_padded_tensor(False)
-    else:
-        sample_mask = sample_mask.bool()
-    sample_mask = sample_mask.to(device=response_mask.device)
-    if sample_mask.ndim == 1:
-        sample_mask_2d = sample_mask.unsqueeze(1).expand_as(response_mask)
-    else:
-        sample_mask_2d = sample_mask
+    response_mask, sample_mask_2d = _self_distillation_masks(raw_response_mask, data["self_distill_mask"])
 
     distill_mask = response_mask & sample_mask_2d
     loss_cfg = distillation_config.distillation_loss
@@ -265,8 +298,30 @@ def _compute_self_distillation_ppo_loss(
     zero_metric = torch.zeros((), dtype=torch.float32, device=response_mask.device)
 
     metrics: dict = {}
+    batch_info = tu.get_non_tensor_data(data, "loss_batch_info", default=None) or {}
     if distill_mask.any():
-        distill_data = _clone_data_with_response_mask(data, _mask_like_response_mask(raw_response_mask, distill_mask))
+        subset_tokens = subset_seqs = None
+        if loss_cfg.use_task_rewards or not fallback_to_pg:
+            if tu.get_non_tensor_data(data, "batch_num_tokens", default=None) is not None:
+                subset_tokens = batch_info.get("self_distill_batch_num_tokens")
+                if subset_tokens is None:
+                    raise ValueError(
+                        "self_distill_batch_num_tokens is required in loss_batch_info for subset normalization. "
+                        "Set prepare_batch_fn to prepare_self_distillation_batch_info."
+                    )
+            if tu.get_non_tensor_data(data, "global_batch_size", default=None) is not None:
+                subset_seqs = batch_info.get("self_distill_global_batch_size")
+                if subset_seqs is None:
+                    raise ValueError(
+                        "self_distill_global_batch_size is required in loss_batch_info for subset normalization. "
+                        "Set prepare_batch_fn to prepare_self_distillation_batch_info."
+                    )
+        distill_data = _clone_data_with_response_mask(
+            data,
+            _mask_like_response_mask(raw_response_mask, distill_mask),
+            batch_num_tokens=subset_tokens,
+            global_batch_size=subset_seqs,
+        )
         distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, distill_data)
         metrics.update(distill_metrics)
     else:
@@ -281,15 +336,27 @@ def _compute_self_distillation_ppo_loss(
 
     distill_coef = loss_cfg.distillation_loss_coef if loss_cfg.use_task_rewards else 1.0
     total_loss = policy_loss + distill_loss * distill_coef
+    dp_size = int(tu.get_non_tensor_data(data, "dp_size", default=1))
     metrics["distillation/loss"] = Metric(value=distill_loss.detach(), aggregation=AggregationType.SUM)
     metrics["self_distillation/distilled_tokens"] = Metric(
-        value=distill_mask.sum().to(dtype=torch.float32), aggregation=AggregationType.SUM
+        value=distill_mask.sum().to(dtype=torch.float32) * dp_size, aggregation=AggregationType.SUM
     )
     metrics["self_distillation/fallback_tokens"] = Metric(
-        value=(response_mask & ~sample_mask_2d).sum().to(dtype=torch.float32) if fallback_to_pg else zero_metric,
+        value=(response_mask & ~sample_mask_2d).sum().to(dtype=torch.float32) * dp_size
+        if fallback_to_pg and not loss_cfg.use_task_rewards
+        else zero_metric,
         aggregation=AggregationType.SUM,
     )
     return total_loss, metrics
+
+
+def build_omni_loss(config: Any, distillation_config: Any) -> tuple[Callable, Callable | None]:
+    """Bind the actor loss and select its mini-batch preparation callback."""
+    loss_fn = partial(omni_distillation_ppo_loss, config=config, distillation_config=distillation_config)
+    prepare_batch_fn = (
+        prepare_self_distillation_batch_info if is_self_distillation_enabled(distillation_config) else None
+    )
+    return loss_fn, prepare_batch_fn
 
 
 def omni_distillation_ppo_loss(

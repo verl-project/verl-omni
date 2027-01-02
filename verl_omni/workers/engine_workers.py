@@ -889,6 +889,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     assert self.config.rollout.get("log_prob_micro_batch_size_per_gpu") is not None
                     assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
             actor_model_type = actor_config.model_config.get("model_type", "language_model")
+            prepare_batch_fn = None
             # Diffusion distillation lives inside diffusion_loss; distillation_ppo_loss is token-level only.
             if is_diffusion:
                 self.loss_fn = partial(diffusion_loss, config=actor_config)
@@ -899,13 +900,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(omni_loss, config=actor_config)
             elif self.distillation_enabled:
                 if self._uses_omni_distillation_loss(distillation_config):
-                    from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
+                    from verl_omni.trainer.distillation.losses import build_omni_loss
 
-                    self.loss_fn = partial(
-                        omni_distillation_ppo_loss,
-                        config=actor_config,
-                        distillation_config=distillation_config,
-                    )
+                    self.loss_fn, prepare_batch_fn = build_omni_loss(actor_config, distillation_config)
                 else:
                     self.loss_fn = partial(
                         distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
@@ -914,7 +911,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = TrainingWorker(config=actor_training_config)
             self.actor.reset()
-            self.actor.set_loss_fn(self.loss_fn)
+            self.actor.set_loss_fn(self.loss_fn, prepare_batch_fn=prepare_batch_fn)
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
         # 2.5 build frozen teachers for diffusion on-policy distillation
