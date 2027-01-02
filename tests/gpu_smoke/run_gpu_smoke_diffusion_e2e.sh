@@ -94,4 +94,8 @@ run_test 18 "DualGRPO v1 sync trainer e2e" \
     env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
     bash tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh "${diffusion_trainer_args[@]}"
 
+run_test 19 "MiniMax-H3 DiffusionART T2VA v1 sync trainer e2e" \
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" NUM_GPUS="${NUM_GPUS}" \
+    bash tests/special_e2e/run_diffusionart_minimax_h3.sh "${diffusion_trainer_args[@]}"
+
 gpu_smoke_summary

@@ -2170,13 +2170,14 @@ class DiffusionARTLoss(DiffusionLossFn):
     Audio-video adapters keep one unified token sequence ``[video | audio]`` and publish its split position
     as ``video_seq_len``. Guidance, mask and loss are then computed per modality, each from its own routed
     reward (``reward.reward_functions.*.routing_weights``) and with its own unit RMS, and the two modality
-    losses are averaged.
+    losses are averaged. An adapter whose modalities are denoised on different sigma grids also publishes
+    ``all_segment_timesteps``; each modality's loss weight, drift score and mask then use its own flow time.
     """
 
     uses_old_adapter = True
     required_model_output_keys = ("forward_prediction", "old_prediction", "t_expanded")
     required_data_keys = ("art_guidance", "sigma_next")
-    optional_data_keys = ("art_anchor", "video_seq_len")
+    optional_data_keys = ("art_anchor", "video_seq_len", "art_segment_times")
 
     @staticmethod
     def _segments(width: int, video_seq_len: Optional[torch.Tensor]) -> list[tuple[str, slice]]:
@@ -2509,12 +2510,15 @@ class DiffusionARTLoss(DiffusionLossFn):
         config: DiffusionActorConfig,
         art_anchor: Optional[torch.Tensor] = None,
         video_seq_len: Optional[torch.Tensor] = None,
+        art_segment_times: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Masked frozen-target MSE averaged over the micro batch (paper Algorithm 1, step 5).
 
         Masked and inactive items contribute zero but stay in the denominator, as in the paper's
         ``1/|B|`` average. With ``video_seq_len`` the loss is the mean of the video and the audio loss, each
         with its own mask, its own ``art_anchor`` column and its metrics under ``actor/video/`` / ``actor/audio/``.
+        ``art_segment_times`` ``(B, 2, 2)`` holds ``[flow time, next flow time]`` of the video and of the audio
+        tokens and replaces ``t_expanded`` / ``sigma_next`` for models that denoise them on different sigma grids.
         """
         loss_cfg = config.diffusion_loss
         sigma = t_expanded.reshape(t_expanded.shape[0], -1)[:, 0]
@@ -2522,12 +2526,16 @@ class DiffusionARTLoss(DiffusionLossFn):
         per_item_loss = torch.zeros_like(sigma, dtype=torch.float32)
         metrics: dict[str, Any] = {}
         for index, (name, tokens) in enumerate(segments):
+            if art_segment_times is None:
+                segment_sigma, segment_sigma_next = sigma, sigma_next
+            else:
+                segment_sigma, segment_sigma_next = art_segment_times[:, index].unbind(dim=-1)
             terms = cls.loss_terms(
                 forward_prediction[:, tokens],
                 old_prediction[:, tokens],
                 art_guidance[:, tokens],
-                sigma,
-                sigma_next,
+                segment_sigma,
+                segment_sigma_next,
                 guidance_gain=loss_cfg.art_guidance_gain,
                 mask_threshold=loss_cfg.art_mask_threshold,
                 reference_noise_level=loss_cfg.art_reference_noise_level,
@@ -2536,7 +2544,7 @@ class DiffusionARTLoss(DiffusionLossFn):
             per_item_loss = per_item_loss + terms["per_item_loss"] / len(segments)
             prefix = f"actor/{name}/" if name else "actor/"
             metrics.update(cls._drift_metrics(prefix, terms, art_guidance[:, tokens]))
-            metrics.update(cls._bucket_metrics(prefix, terms, sigma))
+            metrics.update(cls._bucket_metrics(prefix, terms, segment_sigma))
             if name:
                 metrics[f"{prefix}policy_loss"] = terms["per_item_loss"].detach().mean().item()
         loss = per_item_loss.mean()
@@ -3059,8 +3067,10 @@ class DiffusionARTLoss(DiffusionLossFn):
         ties, or constant-reward groups with ``algorithm.art_restore_zero_signal``), and ``advantages`` /
         ``returns`` / ``sample_level_rewards`` for logging. With ``video_seq_len`` in the batch, the guidance
         of the video and of the audio tokens comes from their own routed reward (``_segment_rewards``) and
-        ``art_anchor`` has one column per modality. The raw trajectory tensors are dropped afterwards
-        so the worker batch stays as small as DiffusionNFT's. Finally, with
+        ``art_anchor`` has one column per modality; ``all_segment_timesteps`` ``(B, T, 2)``, the video and audio
+        schedules of a model that denoises them on different sigma grids, is gathered at the same positions into
+        ``train_segment_timesteps`` / ``train_segment_timesteps_next``. The raw trajectory tensors are dropped
+        afterwards so the worker batch stays as small as DiffusionNFT's. Finally, with
         ``algorithm.art_split_groups_across_updates`` the rows are reordered so every optimizer update gets
         ``n / updates`` trajectories of every prompt.
         """
@@ -3118,6 +3128,17 @@ class DiffusionARTLoss(DiffusionLossFn):
         batch.batch["train_latents"] = states.gather(1, latent_index)
         batch.batch["train_timesteps"] = all_timesteps.gather(1, step_index)
         batch.batch["train_timesteps_next"] = next_timesteps.gather(1, step_index)
+        if "all_segment_timesteps" in batch.batch.keys():
+            segment_timesteps = batch.batch["all_segment_timesteps"]
+            if segment_timesteps.shape != (batch_size, num_steps, len(segments)):
+                raise ValueError(
+                    f"`all_segment_timesteps` must have shape {(batch_size, num_steps, len(segments))} (one schedule "
+                    f"per modality of `video_seq_len`), got {tuple(segment_timesteps.shape)}."
+                )
+            segment_next = torch.cat([segment_timesteps[:, 1:], torch.zeros_like(segment_timesteps[:, :1])], dim=1)
+            segment_index = step_index[:, :, None].expand(-1, -1, len(segments))
+            batch.batch["train_segment_timesteps"] = segment_timesteps.gather(1, segment_index)
+            batch.batch["train_segment_timesteps_next"] = segment_next.gather(1, segment_index)
         batch.batch["art_guidance"] = guidance
         if pairwise or restore_zero_signal:
             batch.batch["art_anchor"] = anchors[0] if len(anchors) == 1 else torch.stack(anchors, dim=1)
@@ -3125,7 +3146,7 @@ class DiffusionARTLoss(DiffusionLossFn):
         batch.batch["advantages"] = advantages[:, None].expand(-1, num_train)
         batch.batch["returns"] = batch.batch["advantages"]
         batch.batch["sample_level_rewards"] = reward_tensor[:, None].expand(-1, num_train)
-        for key in ("all_latents", "all_log_probs"):
+        for key in ("all_latents", "all_log_probs", "all_segment_timesteps"):
             if key in batch.batch.keys():
                 del batch.batch[key]
         if algorithm_cfg.get("art_split_groups_across_updates", True):

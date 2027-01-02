@@ -852,6 +852,78 @@ def test_prepare_actor_batch_rejects_audio_video_latents_without_routed_scores()
         DiffusionARTLoss.prepare_actor_batch(not_finite, torch.zeros(len(AV_UID)), make_av_config())
 
 
+def test_loss_uses_each_modality_flow_time_when_the_adapter_publishes_segment_times():
+    inputs = make_inputs()
+    inputs["video_seq_len"] = torch.full((4,), VIDEO_TOKENS)
+    video_time, video_next = inputs["t_expanded"].flatten(), inputs["sigma_next"]
+    # The audio tokens sit on another sigma grid: a different flow time and a different step length.
+    audio_time, audio_next = 0.5 * video_time, 0.25 * video_next
+    times = {"video": (video_time, video_next), "audio": (audio_time, audio_next)}
+    model_output = {key: inputs[key] for key in DiffusionARTLoss.required_model_output_keys}
+    keys = ("art_guidance", "sigma_next", "video_seq_len")
+
+    def loss_with(segment_times):
+        data = TensorDict({key: inputs[key] for key in keys}, batch_size=[4])
+        if segment_times is not None:
+            data["art_segment_times"] = segment_times
+        return get_diffusion_loss_fn("diffusion_art")(config=make_actor(), model_output=model_output, data=data)
+
+    result = loss_with(torch.stack([torch.stack(times[name], dim=-1) for name in ("video", "audio")], dim=1))
+
+    expected = {}
+    for name, tokens in (("video", slice(0, VIDEO_TOKENS)), ("audio", slice(VIDEO_TOKENS, C))):
+        expected[name] = DiffusionARTLoss.loss_terms(
+            inputs["forward_prediction"][:, tokens],
+            inputs["old_prediction"][:, tokens],
+            inputs["art_guidance"][:, tokens],
+            *times[name],
+            mask_threshold=1e-5,
+        )["per_item_loss"].mean()
+        assert result.metrics[f"actor/{name}/policy_loss"] == pytest.approx(expected[name].item())
+    torch.testing.assert_close(result.loss, (expected["video"] + expected["audio"]) / 2)
+
+    # Without the field, and with both modalities on the shared flow time, the loss is the shared-time loss.
+    shared = loss_with(None)
+    same = loss_with(torch.stack([video_time, video_next], dim=-1)[:, None].expand(-1, 2, -1))
+    assert shared.loss.item() == same.loss.item() and shared.metrics == same.metrics
+    assert shared.loss.item() != pytest.approx(result.loss.item())
+
+
+def test_prepare_actor_batch_gathers_segment_timesteps_at_the_selected_states():
+    batch = make_av_rollout_batch()
+    all_timesteps = batch.batch["all_timesteps"].clone()
+    batch.batch["all_segment_timesteps"] = torch.stack([all_timesteps, 0.5 * all_timesteps], dim=-1)
+
+    result = DiffusionARTLoss.prepare_actor_batch(batch, torch.zeros(len(AV_UID)), make_av_config())
+
+    current, following = result.batch["train_segment_timesteps"], result.batch["train_segment_timesteps_next"]
+    assert current.shape == following.shape == (len(AV_UID), all_timesteps.shape[1], 2)
+    torch.testing.assert_close(current[..., 0], result.batch["train_timesteps"])
+    torch.testing.assert_close(current[..., 1], 0.5 * result.batch["train_timesteps"])
+    torch.testing.assert_close(following[..., 0], result.batch["train_timesteps_next"])
+    torch.testing.assert_close(following[..., 1], 0.5 * result.batch["train_timesteps_next"])
+    assert "all_segment_timesteps" not in result.batch.keys()
+
+    # A rollout that also carries DiffusionNFT's endpoint and full-schedule fields has them replaced.
+    carried = make_av_rollout_batch()
+    carried.batch["all_segment_timesteps"] = torch.stack([all_timesteps, 0.5 * all_timesteps], dim=-1)
+    carried.batch["train_timesteps"] = all_timesteps.clone()
+    carried.batch["latents_clean"] = torch.zeros_like(carried.batch["all_latents"][:, 0])
+    endpoints = carried.batch["all_latents"][:, -1].clone()
+    result = DiffusionARTLoss.prepare_actor_batch(
+        carried, torch.zeros(len(AV_UID)), make_av_config(art_exclude_final_step=True)
+    )
+    kept = all_timesteps.shape[1] - 1
+    assert result.batch["train_timesteps"].shape == (len(AV_UID), kept)
+    assert result.batch["train_segment_timesteps"].shape == (len(AV_UID), kept, 2)
+    torch.testing.assert_close(result.batch["latents_clean"], endpoints)
+
+    wrong = make_av_rollout_batch()
+    wrong.batch["all_segment_timesteps"] = all_timesteps[..., None]
+    with pytest.raises(ValueError, match="one schedule per modality"):
+        DiffusionARTLoss.prepare_actor_batch(wrong, torch.zeros(len(AV_UID)), make_av_config())
+
+
 def routing_overrides(**weights):
     """Hydra overrides declaring ``routing_weights`` for reward functions; ``None`` leaves a function unrouted."""
     overrides = []
