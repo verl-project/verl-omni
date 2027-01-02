@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU contracts for excluding driver-only pixels and named media artifacts from diffusion worker RPCs."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -27,6 +28,7 @@ from verl_omni.protocol.rollout_media import ARTIFACT_CONTEXT, ARTIFACT_SPECS, P
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import MEDIA_ARTIFACT_METADATA_FIELDS
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import _to_diffusion_worker_tensordict
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
+from verl_omni.trainer.diffusion.v1 import trainer_base
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 
 ARTIFACT_METADATA_KEYS = frozenset({ARTIFACT_SPECS, PRIMARY_ARTIFACT, PREVIEW_ARTIFACT, ARTIFACT_CONTEXT})
@@ -137,6 +139,38 @@ def test_worker_projection_preserves_driver_batch_and_shared_tensor_storage(incl
     assert worker_batch["latents"].data_ptr() == driver_batch.batch["latents"].data_ptr()
     _assert_artifact_metadata_projection(worker_batch, driver_batch)
     assert tu.get(worker_batch, "driver_tag") == "keep-me"
+
+
+def test_direct_preference_releases_driver_media_after_scoring(monkeypatch):
+    batch = _make_batch()
+    stored_media = batch.batch["responses"]
+    latents = batch.batch["latents"]
+    trainer = SimpleNamespace(
+        _prepare_composite_training_batch_meta=lambda meta: meta,
+        _is_distillation=False,
+        _is_direct_preference=True,
+        _is_composite=False,
+        reward_loop_manager=SimpleNamespace(reward_loop_worker_handles=None),
+        use_rm=True,
+    )
+
+    def reward(data):
+        assert data.batch["responses"] is stored_media
+        scores = torch.tensor([0.4, 0.6])
+        return DataProto.from_dict(tensors={"rm_scores": scores})
+
+    def update(metrics, timing, meta, data):
+        assert set(data.batch.keys()) == {"latents", "rm_scores"}
+        assert data.batch["latents"] is latents
+        assert set(data.non_tensor_batch) == {"sample_id"}
+        assert stored_media.numel()
+        return meta
+
+    trainer._compute_reward_colocate = reward
+    trainer._train_direct_preference_batch = update
+    monkeypatch.setattr(trainer_base, "marked_timer", lambda *a, **k: nullcontext())
+    meta = object()
+    assert PolicyGradientDiffusionTrainerV1._train_sampled_batch(trainer, {}, {}, meta, batch) is meta
 
 
 def test_worker_projection_rejects_a_meta_info_key_that_collides_with_a_batch_field():
