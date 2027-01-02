@@ -14,6 +14,7 @@
 
 """Publish a native MAGI-2 teacher by fusing one Stage 1 LoRA adapter."""
 
+import math
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict
@@ -76,6 +77,38 @@ def _architecture(config: dict) -> Magi2Architecture:
     return architecture
 
 
+def _check_components(root: Path, architecture: Magi2Architecture) -> None:
+    for name in (
+        "base/audio_latent_stats.safetensors",
+        "text_encoder/chat_template.jinja",
+        "text_encoder/config.json",
+        "text_encoder/preprocessor_config.json",
+        "text_encoder/tokenizer.json",
+        "text_encoder/tokenizer_config.json",
+        "text_encoder/video_preprocessor_config.json",
+        "turbo_vae/config.json",
+        "turbo_vae/model.safetensors",
+        "vae/Wan2.2_VAE.pth",
+        "ear_vae/pretrained_weight/ear_vae_44k.pyt",
+    ):
+        path = root / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing MAGI-2 pipeline asset: {name}")
+    for component in ("text_encoder", "turbo_vae"):
+        read_json(root / component / "config.json")
+        weight_files(root / component, "model.safetensors")
+    read_json(root / "text_encoder/preprocessor_config.json")
+    read_json(root / "text_encoder/tokenizer_config.json")
+    read_json(root / "text_encoder/video_preprocessor_config.json")
+    with safe_open(root / "base/audio_latent_stats.safetensors", framework="pt", device="cpu") as stats:
+        for name in ("mean", "std"):
+            if name not in stats.keys() or math.prod(stats.get_slice(name).get_shape()) != architecture.audio_channels:
+                raise ValueError(f"Invalid MAGI-2 audio latent statistics: {name}")
+            tensor = stats.get_tensor(name)
+            if not torch.isfinite(tensor).all() or (name == "std" and not (tensor > 0).all()):
+                raise ValueError(f"Invalid MAGI-2 audio latent statistics: {name}")
+
+
 def _native_weights(root: Path, architecture: Magi2Architecture) -> tuple[dict[str, Path], dict[str, tuple[int, ...]]]:
     """Check indexed names, dtypes and shapes on meta before reading tensor data."""
     from verl_omni.models.magi2.transformer import Magi2ForTraining
@@ -104,7 +137,7 @@ def _native_weights(root: Path, architecture: Magi2Architecture) -> tuple[dict[s
 
 def plan_native_export(
     merger: "FSDPModelMerger",
-    _base: Path,
+    base: Path,
     model_root: Path,
     source_config_path: Path,
     lora_metadata: Mapping | None,
@@ -112,6 +145,7 @@ def plan_native_export(
     """Reconstruct LoRA factors from FSDP ranks and stream the frozen tensors in shard order."""
     if lora_metadata is None or merger.config.dtype != "preserve":
         raise ValueError("MAGI-2 requires --fuse-lora and --dtype preserve")
+    pipeline = merger.config.output_format == "pipeline"
     actor = read_json(source_config_path)
     identity = magi2_checkpoint_identity(model_root / _INDEX)
     if actor.get("base_identity") != identity:
@@ -119,6 +153,8 @@ def plan_native_export(
     architecture = _architecture(read_json(model_root / "config.json"))
     if canonical_config_value(actor.get("arch_config")) != canonical_config_value(asdict(architecture)):
         raise ValueError("MAGI-2 actor architecture differs from the native base")
+    if pipeline:
+        _check_components(base, architecture)
     mapping, shapes = _native_weights(model_root, architecture)
 
     def weights() -> Iterator[tuple[str, torch.Tensor]]:
@@ -137,7 +173,7 @@ def plan_native_export(
     if revision_file.is_file():
         trained_files.add(revision_file)
     return ExportPlan(
-        artifact_type="magi2_transformer",
+        artifact_type="magi2_pipeline" if pipeline else "magi2_transformer",
         weights_name="model.safetensors",
         trained_weight_files=trained_files,
         fp32_keys=frozenset(),
@@ -148,10 +184,12 @@ def plan_native_export(
 
 def validate_native_export(root: Path, manifest: dict) -> dict[str, Path]:
     """Check the native layout and fusion record without access to the original checkpoint."""
+    pipeline = manifest["artifact_type"] == "magi2_pipeline"
+    directory = "base" if pipeline else "."
     if (
         manifest.get("architecture") != PIPELINE
         or manifest.get("trained_components") != ["base"]
-        or manifest.get("tensor_directory") != "."
+        or manifest.get("tensor_directory") != directory
         or manifest.get("dtype") != "preserve"
     ):
         raise ValueError("Invalid MAGI-2 artifact layout")
@@ -177,7 +215,7 @@ def validate_native_export(root: Path, manifest: dict) -> dict[str, Path]:
         != manifest.get("source_fingerprint")
     ):
         raise ValueError("MAGI-2 source or base fingerprint mismatch")
-    index_digest = base_files.get(_INDEX)
+    index_digest = base_files.get(f"base/{_INDEX}" if pipeline else _INDEX)
     if (
         not isinstance(identity, dict)
         or not re.fullmatch(r"[0-9a-f]{40}", str(identity.get("revision")))
@@ -185,6 +223,9 @@ def validate_native_export(root: Path, manifest: dict) -> dict[str, Path]:
         or identity.get("index_sha256") != index_digest
     ):
         raise ValueError("MAGI-2 base identity conflicts with the manifest")
-    architecture = _architecture(read_json(root / "config.json"))
-    mapping, _ = _native_weights(root, architecture)
+    model_root = root / directory
+    architecture = _architecture(read_json(model_root / "config.json"))
+    if pipeline:
+        _check_components(root, architecture)
+    mapping, _ = _native_weights(model_root, architecture)
     return mapping

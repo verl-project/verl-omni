@@ -26,7 +26,7 @@ The FSDP exporter supports the following layouts.
 | Wan / Wan2.2 | WanTransformer3DModel | Yes | Yes, preserving an optional base `transformer_2` |
 | LTX-2 | LTX2VideoTransformer3DModel | Yes | Yes, including audio VAE, connectors and vocoder |
 | MiniMax H3 | MiniMaxH3Transformer3DModel | Yes | Yes, converted to the native fused H3 package |
-| MAGI-2 482B | Magi2ForTraining | Native indexed DiT with fused LoRA | — |
+| MAGI-2 482B | Magi2ForTraining | Native indexed DiT with fused LoRA | Native base and frozen audio, video and text assets |
 | Boogu-Image | BooguImageTransformer2DModel (`boogu-image`) | Yes | Yes, through the canonical external pipeline |
 
 For Diffusers models, `--output_format transformer` writes a component loadable
@@ -320,7 +320,14 @@ index. The original revision is recorded in the manifest only. Allow at least
 overhead and any copied assets. A single unsplit expert tensor can be 16 GiB
 even with a smaller `--max-shard-size`.
 
-Check the selected adapter and base fingerprint in `merge_manifest.json`.
+For a complete native vLLM-Omni tree, set `--base_model "$MAGI_ROOT"` and
+`--output_format pipeline`. Supply the released `base/audio_latent_stats.safetensors`,
+`text_encoder/`, `turbo_vae/`, `vae/Wan2.2_VAE.pth` and
+`ear_vae/pretrained_weight/ear_vae_44k.pyt`. This puts the merged DiT under
+`base/`. Check the selected adapter and input fingerprints in
+`merge_manifest.json`, then reload the teacher without LoRA in a fresh process
+and compare the 16-step audio and video outputs against the evaluated policy
+before handing it off.
 
 ## Verification and failure semantics
 

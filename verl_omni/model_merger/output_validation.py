@@ -77,7 +77,7 @@ def validate_artifact(target: str | Path) -> dict:
     manifest = read_json(root / MANIFEST_NAME)
     if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
         raise ValueError("Unsupported merge manifest")
-    native_magi2 = manifest.get("artifact_type") == "magi2_transformer"
+    native_magi2 = manifest.get("artifact_type") in ("magi2_pipeline", "magi2_transformer")
     if not native_magi2:
         weights_name = _check_component(root, manifest)
     files = manifest.get("files")

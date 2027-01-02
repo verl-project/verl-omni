@@ -322,9 +322,9 @@ class FSDPModelMerger(BaseModelMerger):
     ) -> tuple[str, Path, dict | None, bool, Path, dict, str, _NativeExportPlanner | None]:
         pipeline_output = self.config.output_format == "pipeline"
         if read_json(source_config_path).get("_class_name") == "Magi2ForTraining":
-            if pipeline_output:
-                raise ValueError("MAGI-2 DiT export requires --output_format transformer")
-            model_root = base
+            model_root = base / "base" if pipeline_output else base
+            if model_root.is_symlink():
+                raise ValueError("Component directory symlinks are unsupported")
             index_path = model_root / "model.safetensors.index.json"
             return (
                 "base",

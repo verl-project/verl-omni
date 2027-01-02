@@ -22,7 +22,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from verl_omni.model_merger import ModelMergerConfig, merge_model, utils, validate_artifact
-from verl_omni.model_merger.utils import read_json, write_json
+from verl_omni.model_merger.utils import fingerprint, read_json, write_json
 from verl_omni.models.magi2.config import Magi2Architecture, Magi2Experts, magi2_checkpoint_identity, magi2_lora_targets
 from verl_omni.models.magi2.transformer import Magi2ForTraining
 
@@ -123,22 +123,59 @@ def case(tmp_path, weights):
     )
 
 
-def test_selected_adapter_round_trip(case, weights):
+def _add_assets(root):
+    for name in (
+        "text_encoder/chat_template.jinja",
+        "text_encoder/config.json",
+        "text_encoder/preprocessor_config.json",
+        "text_encoder/tokenizer.json",
+        "text_encoder/tokenizer_config.json",
+        "text_encoder/video_preprocessor_config.json",
+        "turbo_vae/config.json",
+        "vae/Wan2.2_VAE.pth",
+        "ear_vae/pretrained_weight/ear_vae_44k.pyt",
+    ):
+        (root / name).parent.mkdir(exist_ok=True, parents=True)
+        (root / name).write_bytes(b"{}")
+    for component in ("text_encoder", "turbo_vae"):
+        save_file({"weight": torch.ones(1)}, root / component / "model.safetensors")
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_selected_adapter_round_trip(case, weights, pipeline):
     arch, base, factors = weights
     original = Path(case.base_model)
+    if pipeline:
+        _add_assets(original.parent)
+        case = replace(
+            case,
+            base_model=str(original.parent),
+            output_format="pipeline",
+            adapter_name="default",
+            max_shard_size=65536,
+        )
     out = merge_model(case).output_dir
     manifest = read_json(out / "merge_manifest.json")
     fusion = manifest["lora_fusion"]
     assert fusion["base_identity"] == magi2_checkpoint_identity(original / _INDEX)
     assert fusion["adapter_name"] == case.adapter_name
     assert len(fusion["fused_modules"]) == 88
-    root = out
+    root = out / "base" if pipeline else out
     assert not (root / "revision.txt").exists()
-    assert not (root / "audio_latent_stats.safetensors").exists()
+    if pipeline:
+        for relative in (
+            "base/audio_latent_stats.safetensors",
+            "text_encoder/model.safetensors",
+            "turbo_vae/model.safetensors",
+            "ear_vae/pretrained_weight/ear_vae_44k.pyt",
+        ):
+            assert manifest["files"][relative] == manifest["base_files"][relative]
+    else:
+        assert not (root / "audio_latent_stats.safetensors").exists()
     index = read_json(root / _INDEX)
     assert index["metadata"]["total_size"] == sum(t.nbytes for t in base.values())
     shards = set(index["weight_map"].values())
-    assert len(shards) == 1
+    assert (len(shards) > 1) == pipeline
     actual = {k: v for name in shards for k, v in load_file(root / name).items()}
     with torch.device("meta"):
         teacher = Magi2ForTraining(arch)
@@ -154,6 +191,13 @@ def test_selected_adapter_round_trip(case, weights):
         key = module + ".weight"
         expected = torch.add(base[key], b @ a, alpha=2).bfloat16()
         assert torch.equal(actual[key].view(torch.uint8), expected.view(torch.uint8))
+    if pipeline:
+        inventory = manifest["base_files"]
+        inventory[_INDEX] = inventory.pop(f"base/{_INDEX}")
+        manifest["base_fingerprint"] = fingerprint(inventory)
+        write_json(out / "merge_manifest.json", manifest)
+        with pytest.raises(ValueError, match="base identity"):
+            validate_artifact(out)
 
 
 def test_incomplete_or_wrong_base_rejected(case):
@@ -190,6 +234,15 @@ def test_frozen_expert_dtype_must_match_native(case):
         merge_model(case)
     with pytest.raises(ValueError, match="preserve"):
         merge_model(replace(case, dtype="bfloat16"))
+
+
+def test_pipeline_requires_media_assets(case):
+    root = Path(case.base_model).parent
+    _add_assets(root)
+    (root / "text_encoder/chat_template.jinja").unlink()
+    config = replace(case, base_model=str(root), output_format="pipeline")
+    with pytest.raises(ValueError, match=r"text_encoder/chat_template\.jinja"):
+        merge_model(config)
 
 
 def test_failed_second_shard_never_publishes_and_can_retry(case, monkeypatch):
