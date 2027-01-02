@@ -121,6 +121,7 @@ class ExportPlan:
     fp32_keys: frozenset[str]
     # Closeable iterator over complete schema-checked tensors, read lazily while the checkpoint stays mmapped.
     weights: Iterator[tuple[str, torch.Tensor]]
+    require_index: bool = False
 
 
 class BaseModelMerger(ABC):
