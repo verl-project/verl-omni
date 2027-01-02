@@ -36,6 +36,7 @@ from verl.trainer.config import CheckpointConfig
 from verl.utils.distributed.determinism import enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.misc import hdfs_io
 from verl.utils.misc.fs import copy_to_local
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.profiler import log_gpu_memory_usage
@@ -111,6 +112,19 @@ def _require_named_lora_state(module: torch.nn.Module) -> Iterator[None]:
     for rank, key in enumerate(missing_by_rank):
         if key is not None:
             raise ValueError(f"Cannot resume named LoRA policies: rank {rank} is missing {key}")
+
+
+def _validate_checkpoint_base(module: torch.nn.Module, checkpoint_path: str) -> None:
+    config = getattr(module, "config", None)
+    if not hasattr(config, "base_identity"):
+        return
+    config_path = f"{checkpoint_path.rstrip('/')}/huggingface/config.json"
+    if not hdfs_io.exists(config_path):
+        return
+    with open(copy_to_local(config_path), encoding="utf-8") as file:
+        saved_identity = json.load(file).get("base_identity")
+    if saved_identity is not None and saved_identity != config.base_identity:
+        raise ValueError("Cannot resume from a different or unpinned base checkpoint")
 
 
 def _cast_loaded_diffusers_module(
@@ -1050,8 +1064,6 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
         if save_aux and hdfs_path is not None:
-            from verl.utils.misc import hdfs_io
-
             hdfs_io.makedirs(hdfs_path, exist_ok=True)
             hdfs_io.copy(src=state_path, dst=os.path.join(hdfs_path, os.path.basename(state_path)))
         torch.distributed.barrier()
@@ -1068,6 +1080,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         """
         import torch
 
+        _validate_checkpoint_base(self.module, local_path)
         local_state_path = self._aux_optimizer_state_path(local_path)
         remote_state_path = self._aux_optimizer_state_path(hdfs_path) if hdfs_path is not None else None
         requires_aux = bool(self.aux_optimizers) or bool(self.expected_aux_optimizers)
