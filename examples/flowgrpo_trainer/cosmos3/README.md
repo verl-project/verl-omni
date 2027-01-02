@@ -1,6 +1,6 @@
 # Train Cosmos3 with FlowGRPO (V1 Sync Trainer)
 
-Last updated: 12/30/2026
+Last updated: 01/01/2027
 
 Online LoRA FlowGRPO recipes for NVIDIA Cosmos3 visual world models covering
 Text-to-Image (T2I) and first-frame Image-to-Video (I2V) through the shared
@@ -16,9 +16,9 @@ Text-to-Image (T2I) and first-frame Image-to-Video (I2V) through the shared
 | --- | ---: | --- | --- | --- |
 | `nvidia/Cosmos3-Edge` | 4B | `512x512`, `shift=3.0`, `sde` | `480x832`, `shift=12.0`, `cps` | T2I & First-Frame I2V converged (4x B200: 120-step T2I, 60-step I2V) |
 | `nvidia/Cosmos3-Nano` | 16B | `1024x1024`, `shift=3.0`, `sde` | `480x832` (`720x1280` parity verified), `shift=10.0`, `cps` | T2I & First-Frame I2V converged (4x B200: 80-step T2I, 60-step I2V) |
-| `nvidia/Cosmos3-Super-Text2Image` | 64B | `1024x1024`, `shift=3.0`, `sde` | Unsupported (rejected) | Pending qualification |
-| `nvidia/Cosmos3-Super` | 64B | `1024x1024`, `shift=3.0`, `sde` | `720x1280`, `shift=10.0`, `cps` | Pending qualification |
-| `nvidia/Cosmos3-Super-Image2Video` | 64B | Unsupported (rejected) | `480x832`, `base_fps=16`, `shift=5.0` | Pending qualification |
+| `nvidia/Cosmos3-Super-Text2Image` | 64B | `1024x1024`, `shift=3.0`, `sde`, `CFG=4.0` | Unsupported (rejected) | T2I converged (4x B200: 50-step PickScore; OCR `TP=4` gate `0.9005` & 64B save/restore verified) |
+| `nvidia/Cosmos3-Super` | 64B | `1024x1024`, `shift=3.0`, `sde`, `CFG=5.0` | `480x832` (`720x1280` `TP=4` parity verified), `shift=10.0`, `cps` | T2I & First-Frame I2V converged (4x B200: 50-step T2I, 60-step I2V) |
+| `nvidia/Cosmos3-Super-Image2Video` | 64B | Unsupported (rejected) | `480x832`, `base_fps=16`, `shift=5.0`, `cps` | First-Frame I2V converged (4x B200: 40-step VideoAlign, `base_fps=16` @ 24 fps) |
 
 Distilled `4Step` checkpoints and quantized `*-FP8` variants are intentionally
 rejected at capability-inspection time.
@@ -140,6 +140,49 @@ PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True` on 80 GB GPUs. On compact I2V
 datasets (`< 500` prompts), you can restrict `target_modules` to attention-only
 (`['add_q_proj','add_k_proj','add_v_proj','to_add_out']`) to avoid overfitting.
 
+### Cosmos3-Super (64B) T2I with PickScore (`Super` & `Super-Text2Image`)
+
+Default launcher settings match the verified 50-step 4x B200 convergence run on
+`nvidia/Cosmos3-Super` (`1024x1024`, `ROLLOUT_TP=2`, `FSDP_SIZE=4`,
+`RESHARD_AFTER_FORWARD=True`, `ENABLE_GRADIENT_CHECKPOINTING=False`, `batch=8`,
+`mini_batch=4`, `n=16`, `guidance_scale=5.0`, `lora_rank=64`, `lora_alpha=128`,
+`lora_dtype=float32`, generation-only attention LoRA, cosine `lr=2e-4`,
+`min_lr_ratio=0.15`, `weight_decay=5e-4`, `eps=1e-9`, `kl_loss_coef=0.0005`,
+`global_std=False`, `sde` `noise_level=1.0`, `sde_window_range="[2,9]"`):
+
+```bash
+MODEL_PATH=/path/to/Cosmos3-Super \
+    bash examples/flowgrpo_trainer/cosmos3/run_cosmos3_super_t2i_pickscore_lora_v1.sh
+```
+
+For `nvidia/Cosmos3-Super-Text2Image`, override
+`MODEL_PATH=/path/to/Cosmos3-Super-Text2Image GUIDANCE_SCALE=4.0`. On 4-8x
+80 GB GPUs, pass `ROLLOUT_TP=4 ENABLE_GRADIENT_CHECKPOINTING=True
+PARAM_OFFLOAD=True OPTIMIZER_OFFLOAD=True`.
+
+### Cosmos3-Super (64B) First-Frame I2V with VideoAlign (`Super` & `Super-Image2Video`)
+
+Default launcher settings match the verified 60-step 4x B200 convergence run on
+`nvidia/Cosmos3-Super` (`480x832`, 25 frames @ 24 fps, `video_flow_shift=10.0`,
+`ROLLOUT_TP=2`, `FSDP_SIZE=4`, `RESHARD_AFTER_FORWARD=True`,
+`ENABLE_GRADIENT_CHECKPOINTING=True`, `batch=8`, `mini_batch=4`, `n=12`,
+`lora_rank=64`, `lora_alpha=128`, `lora_dtype=float32`, generation-only
+attention LoRA, `global_std=False`, cosine `lr=2.5e-4`, `min_lr_ratio=0.2`,
+`weight_decay=5e-4`, `eps=1e-9`, `kl_loss_coef=0.0002`, `sde_type=cps`,
+`noise_level=0.9`, sparse `sde_window_range="[3,9]"`):
+
+```bash
+MODEL_PATH=/path/to/Cosmos3-Super \
+VIDEOALIGN_MODEL_PATH=/path/to/VideoReward/checkpoint-11352/model.pth \
+VIDEOALIGN_BASE_MODEL_PATH=/path/to/Qwen2-VL-2B-Instruct \
+    bash examples/flowgrpo_trainer/cosmos3/run_cosmos3_super_i2v_videoalign_lora_v1.sh
+```
+
+For `nvidia/Cosmos3-Super-Image2Video` (`base_fps=16.0`), override
+`MODEL_PATH=/path/to/Cosmos3-Super-Image2Video VIDEO_FLOW_SHIFT=5.0`. For 720p
+on `nvidia/Cosmos3-Super`, pass `HEIGHT=720 WIDTH=1280 ROLLOUT_TP=4`
+(parity-verified at `86.66 GiB`/GPU).
+
 ## Cosmos3-Edge (4B) Convergence & Qualitative Results
 
 ### T2I PickScore Convergence (4× NVIDIA B200 180 GB, 120 steps / 15,360 images)
@@ -221,11 +264,74 @@ parity on `1024x1024` T2I and `720x1280` I2V (`logprob_abs_diff <= 2.43e-4`,
 `58.01 GiB` @ `FSDP_SIZE=4`), and bit-exact LoRA weight sync and checkpoint
 save/restore.
 
+## Cosmos3-Super (64B) Convergence & Qualitative Results
+
+### T2I PickScore Convergence (`1024x1024`, 4× NVIDIA B200 180 GB, 50 steps / 6,400 images)
+
+Verified with `run_cosmos3_super_t2i_pickscore_lora_v1.sh` defaults on
+`nvidia/Cosmos3-Super@db2775806006` (`CFG=5.0`) and the identical
+`CarperAI/pickapic_v1_no_images_training_sfw` split (`4,096` train / `32`
+held-out val prompts, 20-step deterministic ODE): held-out Val PickScore
+climbed from **`0.83248 → 0.83929`** (**`+0.00682`** mean / monotonic
+**`+0.01607`** median, **`24/32 = 75.0%` wins**, peaking at step 50 — `2.0×`
+the specialist `Super-Text2Image` mean gain `0.85077 → 0.85417` and `8.4×` its
+median gain; on matched JPEGs, Step-50 20-step ODE reached `0.83248` mean /
+`0.84433` median, surpassing 35-step Native UniPC Karras median `0.83701` by
+`+0.00732` in `1.75×` fewer steps) with mean
+`rollout_corr/logprob_abs_diff_mean = 1.23e-4` (max `2.11e-4`), `0/50`
+nonfinite grad steps, bounded 256-module `s_max` (`1.732`, median `0.540`),
+`334.8 s/step`, and `105.15 GiB` peak VRAM/GPU. The raw 32-prompt mean delta
+(`+0.00682`) looks flatter than 16B Nano (`+0.02504`) due to nonlinear PickScore
+saturation above `0.83` (`group_std = 0.0174` vs. Edge `0.0210`), 3 single-prompt
+outliers (`#28/#25/#22`) dragging the 32-prompt mean down by `-0.0025` while
+`24/32` (`75.0%`) prompts improve (`+0.01607` median), and a `3.2×` smaller
+KL-anchored budget (`6,400` vs. `20,480` images) that is still climbing at step
+50.
+
+![Cosmos3-Super 64B T2I 1024x1024 PickScore convergence metrics on 4x B200](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/9b1b255660e750842f745a06c2eb72d1427f09e2/cosmos3_super_b200_t2i_convergence.png)
+
+![Cosmos3-Super 64B T2I 1024x1024 held-out Before vs After visual grid](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/9b1b255660e750842f745a06c2eb72d1427f09e2/cosmos3_super_b200_t2i_val_grid.jpg)
+
+### First-Frame I2V VideoAlign Convergence (`480x832`, 25f, 4× NVIDIA B200 180 GB, 60 steps / 5,760 clips)
+
+Verified with `run_cosmos3_super_i2v_videoalign_lora_v1.sh` defaults on
+`nvidia/Cosmos3-Super@db2775806006` (`video_flow_shift=10.0`) and the identical
+filtered, image-disjoint `WenhaoWang/TIP-I2V` split (`3,968` train / `64`
+unseen landscape val pairs, 20-step deterministic ODE): keeping the exact
+256-module generation-only attention LoRA with `lr=2.5e-4`, `kl_loss_coef=0.0002`,
+`noise_level=0.9`, and sparse `sde_window_range="[3,9]"` lifted held-out Val
+VideoAlign from **`-0.08355 → +0.08546`** peaking at the final checkpoint
+(**`+0.16901`** mean / **`+0.19598`** median / strictly monotonic `+0.14747`
+trimmed mean, **`49/64 = 76.6%` wins**) with offline decomposed gains in `MQ_z`
+(`-0.0484 → +0.1831`, `+0.2315`) and `TA_z` (`-0.7043 → -0.6002`, `+0.1041`),
+`+32.3%` richer Farneback optical flow (`0.984 → 1.302 px/f`), rock-steady
+`19.14 → 19.15 dB` Frame-0 PSNR, `-0.2826` static-repeat plunge, positive
+zero-shot transfer on 24 unseen VBench-I2V clips (`+0.99625 → +1.00167`,
+`14/24 = 58.3%` wins), mean `rollout_corr/logprob_abs_diff_mean = 1.31e-4` (max
+`2.36e-4`), `0/60` nonfinite grad steps, bounded 256-module `s_max` (`2.486`,
+median `0.873`), `571.2 s/step`, and `109.91 GiB` peak VRAM/GPU.
+
+![Cosmos3-Super 64B First-Frame I2V VideoAlign convergence metrics on 4x B200](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/9b1b255660e750842f745a06c2eb72d1427f09e2/cosmos3_super_b200_i2v_convergence.png)
+
+![Cosmos3-Super 64B First-Frame I2V held-out Before vs After keyframe filmstrip](https://gist.githubusercontent.com/MarkGaox/520daf17aab75895358008d643676584/raw/9b1b255660e750842f745a06c2eb72d1427f09e2/cosmos3_super_b200_i2v_filmstrip.jpg)
+
+Pre-training qualification gates across all three 64B checkpoints
+(`Cosmos3-Super@db2775806006`, `Cosmos3-Super-Text2Image@67f2635037e7`,
+`Cosmos3-Super-Image2Video@aff3063f8684`) also verified `0` missing/unexpected
+keys, exact `256` generation-only LoRA modules (`159.38M` FP32 params, `0`
+leakage to unused `lm_head` / `action_proj_*` / `audio_proj_*`), `TP=2` and
+`TP=4` rollout parity (`logprob_abs_diff <= 2.22e-4`, including `Cosmos3-Super`
+720p I2V at `86.66 GiB`/GPU under `TP=4, FSDP=4`, `Super-Text2Image` Step-0
+OCR `0.9005` on 16 unseen `flow_grpo/ocr` prompts, and `Super-Image2Video`
+40-step VBench-I2V convergence `+0.94339 → +1.00201` peak / `+0.97843` final),
+and bit-exact 64B FSDP2 checkpoint save/restore (`122 GiB` checkpoint
+reproduced Step-2 metrics to 16 significant digits).
+
 ## Key Architecture Notes
 
-- **Local checkpoint required:** Load `nvidia/Cosmos3-Edge` or `nvidia/Cosmos3-Nano` from a local path so `text_tokenizer/chat_template.jinja` resolves properly.
-- **FP32 LoRA:** Keep `actor_rollout_ref.model.lora_dtype=float32` to prevent BF16 ratcheting and preserve rollout-to-actor parity.
+- **Local checkpoint required:** Load `nvidia/Cosmos3-Edge`, `nvidia/Cosmos3-Nano`, or `nvidia/Cosmos3-Super*` from a local path so `text_tokenizer/chat_template.jinja` resolves properly.
+- **FP32 LoRA & 64B Adam `eps`:** Keep `actor_rollout_ref.model.lora_dtype=float32` to prevent BF16 ratcheting and preserve rollout-to-actor parity. On 16B/64B checkpoints (`144`–`256` LoRA modules), use `override_optimizer_config="{eps: 1e-9}"` and low weight decay (`5e-4`–`2e-3`) so small per-parameter gradients (`~5e-8` RMS on 64B) are not damped by AdamW `eps=1e-8`.
 - **Unbatched forward (`B=1`):** `Cosmos3OmniTransformer` requires `ppo_micro_batch_size_per_gpu=1` and `ulysses_sequence_parallel_size=1`.
-- **Generation-only LoRA:** Restrict `target_modules` to `['add_q_proj', 'add_k_proj', 'add_v_proj', 'to_add_out']` (attention-only, default for Edge `relu2`) plus optional `['mlp_moe_gen.gate_proj', 'mlp_moe_gen.up_proj', 'mlp_moe_gen.down_proj']` (SwiGLU generation MLP, default for Nano T2I and Nano I2V) to exclude frozen understanding layers, understanding MLPs, and unused sound/action heads.
+- **Generation-only LoRA:** Restrict `target_modules` to `['add_q_proj', 'add_k_proj', 'add_v_proj', 'to_add_out']` (attention-only, default for Edge `relu2` and 64B Super where `mlp_moe_gen` hits an early Layer-7 `down_proj` rank-1 spike) plus optional `['mlp_moe_gen.gate_proj', 'mlp_moe_gen.up_proj', 'mlp_moe_gen.down_proj']` (SwiGLU generation MLP, default for 16B Nano T2I and Nano I2V) to exclude frozen understanding layers, understanding MLPs, and unused sound/action heads.
 - **Attention backend:** Default to `attn_backend=native` + `rollout_attn_backend=TORCH_SDPA` (required on Blackwell `sm_100`/B200). Hopper (`sm_90`) can override to `_flash_3_varlen_hub` + `FLASH_ATTN_3_HUB`.
-- **FSDP2 `no_sync` with `fsdp_size=1`:** Keep `actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation=False` when running unsharded `fsdp_size=1` on models with unused sound/action heads (`Cosmos3-Nano` / `Cosmos3-Super`).
+- **Rollout TP & FSDP2 `no_sync`:** On 64B `Cosmos3-Super*`, vLLM-Omni natively supports `ROLLOUT_TP=2` (`DP=2`, `1.78×` faster rollout on 4× B200) and `ROLLOUT_TP=4` (`86.66 GiB`/GPU for 720p I2V). Keep `actor_rollout_ref.actor.use_no_sync_for_gradient_accumulation=False` on models with unused sound/action heads (`Cosmos3-Nano` / `Cosmos3-Super*`).

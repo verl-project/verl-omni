@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 12/31/2026.
+Last updated: 01/01/2027.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -208,11 +208,11 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 
 ## Diffusion Video and Audio Models
 
-### Cosmos3 (Edge 4B & Nano 16B)
+### Cosmos3 (Edge 4B, Nano 16B & Super 64B)
 
 | Property | Detail |
 |----------|--------|
-| **Hugging Face ID** | `nvidia/Cosmos3-Edge` (4B) and `nvidia/Cosmos3-Nano` (16B; shared adapter package also inspects `Cosmos3-Super*` 64B) |
+| **Hugging Face ID** | `nvidia/Cosmos3-Edge` (4B), `nvidia/Cosmos3-Nano` (16B), and `nvidia/Cosmos3-Super` / `nvidia/Cosmos3-Super-Text2Image` / `nvidia/Cosmos3-Super-Image2Video` (64B) |
 | **Architecture** | Mixture-of-Transformers (`Cosmos3OmniTransformer`, Nemotron/Qwen3 understanding backbone + generation DiT stream with 3D M-RoPE) |
 | **Modality** | Text → Image and Text + First-Frame Image → Video (`Cosmos3OmniPipeline` / `Cosmos3OmniDiffusersPipeline`) |
 | **Pipeline** | Flow-matching with `[1→0]` shifted schedule, CFG guidance interval gating, and generation-only LoRA (`add_q_proj`, `add_k_proj`, `add_v_proj`, `to_add_out`, plus optional `mlp_moe_gen.{gate_proj,up_proj,down_proj}`) |
@@ -226,6 +226,8 @@ See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diff
 | FlowGRPO I2V LoRA — Edge 4B (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh` | 4×GPU (1×GPU with FSDP offload) |
 | FlowGRPO T2I LoRA — Nano 16B (`1024×1024` PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_nano_t2i_pickscore_lora_v1.sh` | 4×GPU (`FSDP_SIZE=1` on B200; `FSDP_SIZE=4` on 80 GB) |
 | FlowGRPO I2V LoRA — Nano 16B (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_nano_i2v_videoalign_lora_v1.sh` | 4×GPU (`FSDP_SIZE=1` on B200; `FSDP_SIZE=4` + offload on 80 GB) |
+| FlowGRPO T2I LoRA — Super 64B (`1024×1024` PickScore, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_super_t2i_pickscore_lora_v1.sh` | 4×B200 (`TP=2, FSDP=4`; `TP=4` + offload on 4–8× 80 GB) |
+| FlowGRPO I2V LoRA — Super 64B (VideoAlign, V1 sync) | `examples/flowgrpo_trainer/cosmos3/run_cosmos3_super_i2v_videoalign_lora_v1.sh` | 4×B200 (`TP=2, FSDP=4`; `TP=4` for 720p / 80 GB offload) |
 
 See [Examples - Cosmos3 FlowGRPO training](../examples/cosmos3/flowgrpo_trainer_cosmos3.md) for data preparation, checkpoint license notes, B200 convergence plots, and H100 parity notes.
 
@@ -474,7 +476,7 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 | Qwen-Image-Edit | MM-DiT (I2I concat) | Qwen2.5-VL |
 | SD3.5 Medium | MM-DiT | CLIP-L + CLIP-G + T5 |
 | Boogu-Image | Double/single-stream DiT | Qwen3-VL |
-| Cosmos3 (Edge 4B / Nano 16B) | Mixture-of-Transformers (DiT + Nemotron/Qwen3) | Nemotron / Qwen3-VL |
+| Cosmos3 (Edge 4B / Nano 16B / Super 64B) | Mixture-of-Transformers (DiT + Nemotron/Qwen3) | Nemotron / Qwen3-VL |
 | Wan2.2-TI2V-5B | Wan DiT | T5 |
 | LTX-2.3 | LTX-2 DiT | LTX text encoder |
 | MiniMax-H3 | MiniMax H3 transformer | H3 text encoder |
@@ -493,9 +495,9 @@ reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`)
 |-------------|---------------|----------|---------|------------|
 | Qwen3-VL-8B-Instruct | `Qwen/Qwen3-VL-8B-Instruct` | Vision-Language | Qwen-Image (all trainers) | vLLM, TP=4, colocated |
 | Qwen2.5-VL-3B-Instruct | `Qwen/Qwen2.5-VL-3B-Instruct` | Vision-Language | SD3.5 (Flow-GRPO, DGPO, DiffusionOPD) | vLLM, TP=1, dedicated pool |
-| PickScore | `yuvalkirstain/PickScore_v1` | Vision (preference) | Qwen-Image-Edit (Flow-GRPO), BAGEL (PickScore recipe), Cosmos3 Edge/Nano (T2I Flow-GRPO), SD3.5 (MOPD monitor) | Local CLIP load, async workers |
+| PickScore | `yuvalkirstain/PickScore_v1` | Vision (preference) | Qwen-Image-Edit (Flow-GRPO), BAGEL (PickScore recipe), Cosmos3 Edge/Nano/Super (T2I Flow-GRPO), SD3.5 (MOPD monitor) | Local CLIP load, async workers |
 | HPSv3 | Local `.safetensors` | Vision (aesthetic) | Wan2.2 (DanceGRPO) | Local safetensors load |
-| VideoAlign | OmniNFT VideoReward checkpoint + Qwen2-VL-2B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART), Cosmos3 Edge/Nano (I2V Flow-GRPO) | Native named-model workers |
+| VideoAlign | OmniNFT VideoReward checkpoint + Qwen2-VL-2B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART), Cosmos3 Edge/Nano/Super (I2V Flow-GRPO) | Native named-model workers |
 | HPSv3 (OmniNFT definition) | Local `.safetensors` + Qwen2-VL-7B | Video + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
 | AudioBox Aesthetics | Local `audiobox-aesthetics` checkpoint | Audio + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
 | CLAP (OmniNFT definition) | Local HTSAT-unfused checkpoint | Audio + Text | LTX-2.3 (OmniNFT, DiffusionART) | Native named-model workers |
