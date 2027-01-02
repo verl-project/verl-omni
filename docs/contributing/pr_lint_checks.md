@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/23/2026.
+Last updated: 01/02/2027.
 
 Apply `ready-for-ci` or any targeted GPU/NPU smoke label (`ci-core`, `ci-e2e-*`,
 `ci-npu*`) to run the `Lint` reusable workflow (`.github/workflows/pr-lint.yml`)
@@ -38,14 +38,20 @@ merge of those parents. That commit only joins upstream history. The trailer
 is a self-reported declaration.
 
 The `check_pr_format` workflow (`check-pr-format.yml`) runs `check_pr_title.py` and then
-`check_pr_description.py` on every open pull request on open, push, reopen or edit.
+`check_pr_description.py` on every open pull request on open, push, reopen, edit, or draft-state change
+(`ready_for_review`, `converted_to_draft`).
 It runs on `pull_request_target` from the base branch with a read-only token and
 executes no pull request code, so fork pull requests get the verdict without the maintainer approval a
 `pull_request` run needs.
-A description fails when it lacks any section heading of the template, spelled as the template spells it, or
-when the overview still holds only the template's placeholder. Every template section stays in the description;
-write `N/A` where one does not apply. The AI-assistance statement is asked for by the template's checklist
-and enforced in review, not by the check.
+A description fails when it lacks any section heading of the template, spelled as the template spells it,
+when the overview still holds only the template's placeholder, or when any template checklist item is dropped
+or rewritten. Every template section and checklist item stays in the description; write `N/A` where a
+non-checklist section does not apply, and append notes after a checklist item or as indented sub-bullets.
+Draft pull requests may leave checklist boxes unchecked and `: ...` placeholders unfilled until ready for
+review; once ready, every checkbox in the template's checklist sections (including any indented
+sub-checkboxes) must be checked (`[x]`) and every `: ...` placeholder (such as the similar-PR query link and
+AI-assistance statement) must be filled in. Truthfulness and accuracy of those declarations remain enforced
+in review.
 
 ## Running Locally
 

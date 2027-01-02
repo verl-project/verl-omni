@@ -2,21 +2,13 @@
 
 > Add **concise** overview of what this PR aims to achieve or accomplish. Reference related GitHub issues and PRs that help with the review.
 
-> Keep every `###` section of this template in the description: the PR format check rejects a description that drops one. Write `N/A` where a section does not apply.
+> PR title format (checked automatically by CI): `[{modules}] {type}: {description}` (prepend `[BREAKING]` for breaking API/config/CLI changes, or `[N/N]` for stacked PRs; e.g. `[BREAKING][diffusion, fsdp] feat: new rollout scheduler`). Allowed `{modules}`: `fsdp`, `vllm_omni`, `rollout`, `trainer`, `ci`, `training_utils`, `recipe`, `ray`, `worker`, `single_controller`, `misc`, `perf`, `model`, `algo`, `env`, `tool`, `ckpt`, `doc`, `data`, `cfg`, `reward`, `diffusion`, `omni`, `tests`, `docker`. Allowed `{type}`: `feat`, `fix`, `refactor`, `chore`, `test`.
 
-### Checklist Before Starting
-
-- [ ] Search for similar PRs. Paste at least one query link here: ...
-- [ ] Format the PR title as `[{modules}] {type}: {description}` (This will be checked by the CI)
-  - `{modules}` include `fsdp`, `vllm_omni`, `rollout`, `trainer`, `ci`, `training_utils`, `recipe`, `ray`, `worker`, `single_controller`, `misc`, `perf`, `model`, `algo`, `env`, `tool`, `ckpt`, `doc`, `data`, `cfg`, `reward`, `diffusion`, `omni`, `tests`, `docker`
-  - If this PR involves multiple modules, separate them with `,` like `[diffusion, doc]`
-  - `{type}` is in `feat`, `fix`, `refactor`, `chore`, `test`
-  - If this PR breaks any API (CLI arguments, config, function signature, etc.), add `[BREAKING]` to the beginning of the title.
-  - Example: `[BREAKING][diffusion, fsdp] feat: new rollout scheduler`
+> Keep every `###` section and every checklist item of this template in the description: the PR format check rejects a description that drops one, and once the PR is ready for review it rejects unchecked boxes and unfilled `...` placeholders. Write `N/A` where a non-checklist section does not apply, and append notes after a checklist item or as indented sub-bullets.
 
 ### Test
 
-> List the test commands you ran and their results. If the change touches `verl_omni/trainer/`, `verl_omni/workers/` or `verl_omni/agent_loop/`, name the models and algorithms that exercise it.
+> List the test commands you ran and their results. Add CPU unit tests as `tests/<module>/test_*_on_cpu.py` (auto-collected by CI; do not edit `.github/workflows/`); add a GPU/NPU smoke test only when a reviewer asks, since every registered script spends accelerator time on each smoke run. If the change touches `verl_omni/trainer/`, `verl_omni/workers/` or `verl_omni/agent_loop/`, name the models and algorithms that exercise it.
 
 > Attach figures with `gh pr comment <pr> --body-file <notes.md> --attach '<figure.png#Alt text>'` (GitHub CLI 2.99 or newer; a `![alt](./figure.png)` reference in the notes is rewritten to the hosted asset, and `gh pr edit --attach` attaches to the description) or by dragging them into the web UI. Never commit images, videos or arrays (the lint rejects them). A curve, a chart or a before/after grid is strongly preferred over plain text.
 
@@ -40,14 +32,15 @@
 
 > Demonstrate the high-level design if this PR is complex, and list the specific changes.
 
-### Checklist Before Submitting
+### Checklist
 
 > [!IMPORTANT]
-> Please check all the following items before requesting a review, otherwise the reviewer might deprioritize this PR for review.
+> Read the [Contribute Guide](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md). Keep every item below and check every box before marking this PR ready for review (append notes inline or as indented sub-bullets; do not delete or rewrite items).
 
-- [ ] Read the [Contribute Guide](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md).
-- [ ] Apply [pre-commit checks](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#code-linting-and-formatting): `pre-commit install && pre-commit run --all-files --show-diff-on-failure --color=always`
-- [ ] Add / Update the documentation.
-- [ ] Add unit test(s) to [the CI workflow](https://github.com/verl-project/verl-omni/tree/main/.github/workflows) to cover the code. A GPU/NPU smoke test is not required with an integration: add one when a reviewer asks, since every registered script spends accelerator time on each smoke run. If tests are not feasible, explain why: ...
-- [ ] State whether AI assistance was used, which tool, and what it did.
-- [ ] Disclose AI-assisted comments, replies, and reviews clearly. Human-written posts stay unmarked. See the [AI collaboration](https://github.com/verl-project/verl-omni/blob/main/docs/community/ai-collaboration.md) guide.
+- [ ] Search for similar PRs. Paste at least one query link here: ...
+- [ ] Apply [pre-commit checks](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#code-linting-and-formatting).
+  - Run `pre-commit install && pre-commit run --all-files --show-diff-on-failure --color=always`, or note any skipped hook under `### Test`.
+- [ ] Confirm a human submitter reviewed every changed line and takes responsibility for this PR.
+- [ ] State whether AI assistance was used, which tool, and what it did: ...
+- [ ] Disclose AI-assisted comments, replies, and reviews clearly; human-written posts stay unmarked.
+  - See the [AI collaboration](https://github.com/verl-project/verl-omni/blob/main/docs/community/ai-collaboration.md) guide.

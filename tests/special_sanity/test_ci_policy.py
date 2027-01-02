@@ -620,6 +620,8 @@ def test_pull_request_target_workflows_stay_on_the_base_branch() -> None:
         "synchronize",
         "reopened",
         "edited",
+        "ready_for_review",
+        "converted_to_draft",
     ]
 
     state_cases = [
