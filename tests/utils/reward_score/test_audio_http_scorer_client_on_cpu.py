@@ -72,7 +72,7 @@ def test_invalid_request_is_rejected(solution_audio, message):
         client._serialize_request(solution_audio, "text", {})
 
 
-async def _run_retry_e2e():
+async def _run_retry_e2e(status):
     state = {"attempts": 0, "always_fail": False, "invalid_body_once": False}
 
     async def score(request):
@@ -83,7 +83,7 @@ async def _run_retry_e2e():
         if state["invalid_body_once"] and state["attempts"] == 1:
             return web.Response(body=b"\xff", status=503, content_type="text/plain")
         if state["always_fail"] or (not state["invalid_body_once"] and state["attempts"] <= 2):
-            return web.json_response({"error": "temporary"}, status=503)
+            return web.json_response({"error": "temporary"}, status=status)
         return web.json_response({"score": 3.5, "raw_score": 3.5})
 
     app = web.Application()
@@ -118,17 +118,13 @@ async def _run_retry_e2e():
             await client.compute_score(**kwargs)
         assert state["attempts"] == 3
     finally:
-        session = getattr(client.compute_score, "_session", None)
-        if session is not None and not session.closed:
-            await session.close()
-        for name in ("_session", "_session_loop"):
-            if hasattr(client.compute_score, name):
-                delattr(client.compute_score, name)
+        await client._session_manager.close()
         await runner.cleanup()
 
 
-def test_retryable_http_errors_are_bounded():
-    asyncio.run(_run_retry_e2e())
+@pytest.mark.parametrize("status", [408, 429, 503])
+def test_retryable_http_errors_are_bounded(status):
+    asyncio.run(_run_retry_e2e(status))
 
 
 @pytest.mark.parametrize(
@@ -181,21 +177,14 @@ def test_unknown_reward_configuration_is_not_silently_swallowed():
 
 
 def test_open_session_from_another_event_loop_fails_closed():
-    class Session:
-        closed = False
-
-    client.compute_score._session = Session()
-    client.compute_score._session_loop = object()
-    try:
-
-        async def get_session():
+    with asyncio.Runner() as owner, asyncio.Runner() as other:
+        session = owner.run(client._session_manager.get_session())
+        try:
             with pytest.raises(RuntimeError, match="cannot be shared across event loops"):
-                await client._session()
-
-        asyncio.run(get_session())
-    finally:
-        del client.compute_score._session
-        del client.compute_score._session_loop
+                other.run(client._session_manager.get_session())
+            assert owner.run(client._session_manager.get_session()) is session
+        finally:
+            owner.run(client._session_manager.close())
 
 
 def test_compute_score_serializes_waveform_off_the_event_loop(monkeypatch):

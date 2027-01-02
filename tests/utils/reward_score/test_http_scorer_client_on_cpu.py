@@ -36,13 +36,15 @@ def _load_client_module():
 client = _load_client_module()
 
 
-async def _run_retry_e2e():
+async def _run_retry_e2e(status):
     if hasattr(client.compute_score, "_session"):
         del client.compute_score._session
 
     state = {"attempts": 0, "always_fail": False}
+    connections = set()
 
     async def score(request):
+        connections.add(request.transport)
         payload = pickle.loads(await request.read())
         assert payload["prompts"] == ["prompt"]
         assert len(payload["images"]) == 1
@@ -50,7 +52,7 @@ async def _run_retry_e2e():
         state["attempts"] += 1
         if state["always_fail"] or state["attempts"] <= 2:
             body = pickle.dumps({"error": "temporary scorer failure"})
-            return web.Response(body=body, status=503)
+            return web.Response(body=body, status=status)
         return web.Response(body=pickle.dumps({"scores": [0.75]}))
 
     app = web.Application()
@@ -79,6 +81,7 @@ async def _run_retry_e2e():
         with pytest.raises(RuntimeError, match="failed after 3 attempts:.*temporary scorer failure"):
             await client.compute_score(**kwargs)
         assert state["attempts"] == 3
+        assert len(connections) == 1
     finally:
         session = getattr(client.compute_score, "_session", None)
         if session is not None and not session.closed:
@@ -86,9 +89,10 @@ async def _run_retry_e2e():
         await runner.cleanup()
 
 
-def test_http_scorer_retry_e2e():
-    """Verify recovery after two 503s and failure after retry exhaustion."""
-    asyncio.run(_run_retry_e2e())
+@pytest.mark.parametrize("status", [408, 429, 503])
+def test_http_scorer_retry_e2e(status):
+    """Verify recovery after two transient failures and failure after retry exhaustion."""
+    asyncio.run(_run_retry_e2e(status))
 
 
 @pytest.mark.asyncio

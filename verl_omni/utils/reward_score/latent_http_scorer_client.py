@@ -25,6 +25,10 @@ import aiohttp
 import torch
 from safetensors.torch import save as save_tensors
 
+from verl_omni.utils.reward_score.http_transport import SessionManager, retry_request
+
+_session_manager = SessionManager()
+
 PROTOCOL_VERSION = "1"
 PROTOCOL_HEADER = "x-drm-protocol-version"
 
@@ -74,21 +78,8 @@ def _serialize_request(
     return save_tensors(tensors)
 
 
-async def _session() -> aiohttp.ClientSession:
-    loop = asyncio.get_running_loop()
-    session = getattr(compute_score, "_session", None)
-    session_loop = getattr(compute_score, "_session_loop", None)
-    if session is None or session.closed or session_loop is not loop:
-        if session is not None and not session.closed:
-            await session.close()
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
-        compute_score._session = session
-        compute_score._session_loop = loop
-    return session
-
-
 async def _request_score(server_url: str, payload: bytes, timeout: float) -> float:
-    session = await _session()
+    session = await _session_manager.get_session()
     headers = {
         "content-type": "application/octet-stream",
         PROTOCOL_HEADER: PROTOCOL_VERSION,
@@ -154,16 +145,16 @@ async def compute_score(
     # Tensor copies and safetensors packing are synchronous, so keep them off
     # the reward worker's event loop.
     payload = await asyncio.to_thread(_serialize_request, solution_image, extra_info, noise_level, noise_seed)
-    last_error = None
-    for attempt in range(max_retries + 1):
-        try:
-            raw_score = await _request_score(server_url, payload, timeout)
-            score = raw_score * score_scale + score_bias
-            return {"score": score, "drm_raw_score": raw_score}
-        except (TimeoutError, aiohttp.ClientError, RuntimeError) as exc:
-            last_error = exc
-            if attempt < max_retries:
-                await asyncio.sleep(retry_backoff * (2**attempt))
 
-    message = f"DRM scoring failed after {max_retries + 1} attempts: {last_error}"
-    raise RuntimeError(message) from last_error
+    async def request() -> dict:
+        raw_score = await _request_score(server_url, payload, timeout)
+        score = raw_score * score_scale + score_bias
+        return {"score": score, "drm_raw_score": raw_score}
+
+    return await retry_request(
+        request,
+        scorer="DRM",
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        retry_on=(TimeoutError, aiohttp.ClientError, RuntimeError),
+    )

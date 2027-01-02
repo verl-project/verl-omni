@@ -16,6 +16,7 @@
 import asyncio
 import importlib.util
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -130,16 +131,14 @@ def test_request_score_sends_protocol_header_and_parses_score(monkeypatch):
     response = _FakeResponse({"protocol_version": client.PROTOCOL_VERSION, "raw_scores": [2.5]})
     session = _FakeSession(response)
 
-    async def fake_session():
-        return session
-
-    monkeypatch.setattr(client, "_session", fake_session)
+    monkeypatch.setattr(client._session_manager, "get_session", AsyncMock(return_value=session))
     score = asyncio.run(client._request_score("http://drm.test/v1/score", b"payload", timeout=3.0))
 
     assert score == pytest.approx(2.5)
     url, request = session.requests[0]
     assert url == "http://drm.test/v1/score"
     assert request["data"] == b"payload"
+    assert request["timeout"].total == 3.0
     assert request["headers"][client.PROTOCOL_HEADER] == client.PROTOCOL_VERSION
 
 
@@ -152,16 +151,33 @@ def test_request_score_sends_protocol_header_and_parses_score(monkeypatch):
     ],
 )
 def test_request_score_rejects_invalid_responses(monkeypatch, result, message):
-    async def fake_session():
-        return _FakeSession(_FakeResponse(result))
-
-    monkeypatch.setattr(client, "_session", fake_session)
+    session = _FakeSession(_FakeResponse(result))
+    monkeypatch.setattr(client._session_manager, "get_session", AsyncMock(return_value=session))
     with pytest.raises(RuntimeError, match=message):
         asyncio.run(client._request_score("http://drm.test/v1/score", b"payload", timeout=3.0))
 
 
+@pytest.mark.parametrize(("status", "message"), [(404, "HTTP 404"), (200, "protocol mismatch")])
+def test_compute_score_retries_http_and_protocol_errors(monkeypatch, status, message):
+    session = _FakeSession(_FakeResponse({"protocol_version": "wrong"}, status=status))
+
+    monkeypatch.setattr(client._session_manager, "get_session", AsyncMock(return_value=session))
+    with pytest.raises(RuntimeError, match=f"failed after 3 attempts.*{message}"):
+        asyncio.run(client.compute_score(**_reward_inputs(), max_retries=2, retry_backoff=0))
+    assert len(session.requests) == 3
+
+
+def test_compute_score_propagates_cancellation_without_retry(monkeypatch):
+    request = AsyncMock(side_effect=asyncio.CancelledError)
+    monkeypatch.setattr(client, "_request_score", request)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(client.compute_score(**_reward_inputs(), max_retries=2, retry_backoff=0))
+    request.assert_awaited_once()
+
+
 def test_compute_score_retries_and_applies_scale_and_bias(monkeypatch):
     attempts = 0
+    delays = []
 
     async def fake_request_score(server_url, payload, timeout):
         nonlocal attempts
@@ -170,11 +186,11 @@ def test_compute_score_retries_and_applies_scale_and_bias(monkeypatch):
             raise aiohttp.ClientConnectionError("temporary failure")
         return 3.0
 
-    async def no_sleep(delay):
-        return None
+    async def record_sleep(delay):
+        delays.append(delay)
 
     monkeypatch.setattr(client, "_request_score", fake_request_score)
-    monkeypatch.setattr(client.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(client.asyncio, "sleep", record_sleep)
 
     result = asyncio.run(
         client.compute_score(
@@ -186,4 +202,5 @@ def test_compute_score_retries_and_applies_scale_and_bias(monkeypatch):
     )
 
     assert attempts == 3
+    assert delays == [0.5, 1.0]
     assert result == {"score": pytest.approx(1.3), "drm_raw_score": pytest.approx(3.0)}

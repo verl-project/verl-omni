@@ -105,10 +105,7 @@ async def _score(server_url, **kwargs):
             "geneval", image, json.dumps(GOOD), {"media_kind": "image"}, server_url=server_url, **kwargs
         )
     finally:
-        # The client keeps one session per event loop; close it on this test's loop.
-        if client._SESSION is not None:
-            await client._SESSION.close()
-        client._SESSION = client._SESSION_LOOP = None
+        await client._session_manager.close()
 
 
 @pytest.mark.asyncio
@@ -150,17 +147,26 @@ async def test_compute_score_retries_server_errors_then_gives_up():
 
 
 @pytest.mark.asyncio
-async def test_compute_score_does_not_retry_client_errors():
+@pytest.mark.parametrize(
+    ("status", "body", "message"),
+    [
+        (404, "Not Found", "HTTP 404: Not Found"),
+        (408, "Request Timeout", "HTTP 408"),
+        (429, "Too Many Requests", "HTTP 429"),
+        (200, "bad reply", "not pickled"),
+    ],
+)
+async def test_compute_score_does_not_retry_client_errors_or_malformed_replies(status, body, message):
     attempts = []
 
     async def handle(request):
         attempts.append(request.path)
-        return web.Response(status=404, text="Not Found")
+        return web.Response(status=status, text=body)
 
     async with _fake_server(handle) as url:
-        with pytest.raises(RuntimeError, match="HTTP 404: Not Found"):
+        with pytest.raises(RuntimeError, match=message):
             await _score(url, max_retries=2, retry_backoff=0)
-    assert len(attempts) == 1  # a wrong URL fails the same way every time
+    assert len(attempts) == 1
 
 
 @pytest.mark.asyncio
